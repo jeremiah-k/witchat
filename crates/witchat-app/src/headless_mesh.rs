@@ -17,7 +17,7 @@
 use crate::app_dirs;
 use crate::identity_store;
 use crate::mesh_worker::Radio as RadioOptions;
-use crate::outbound::{FrameSink, Outbound, SendOutcome};
+use crate::outbound::{FrameSink, Outbound, QueueError, SendOutcome};
 use anyhow::Result;
 use rand::Rng;
 use serde_json::{json, Value};
@@ -48,6 +48,9 @@ const MAX_TEXT_BYTES: usize = 32 * 1024;
 /// Public sends offered to the radio at once; further requests are refused
 /// with `overflow`, so the parent process owns the retry policy.
 const MAX_INFLIGHT_SENDS: usize = 16;
+const MAX_OUTBOUND_JOBS: usize = 128;
+/// Give completed writes time to report before starting radio release.
+const SEND_DRAIN: Duration = Duration::from_millis(250);
 /// Relay copies waiting to be re-sent; the oldest is dropped beyond this.
 const MAX_PENDING_RELAYS: usize = 256;
 /// (sender, timestamp) observations waiting to pair with a router event.
@@ -135,6 +138,7 @@ struct HeadlessStats {
     sends_admitted: usize,
     sends_sent_local: usize,
     sends_partial: usize,
+    sends_uncertain: usize,
     sends_no_link: usize,
     sends_refused: usize,
 }
@@ -226,6 +230,8 @@ impl<S: HeadlessRadio> Node<S> {
                 "sends_admitted": self.stats.sends_admitted,
                 "sends_sent_local": self.stats.sends_sent_local,
                 "sends_partial": self.stats.sends_partial,
+                "sends_uncertain": self.stats.sends_uncertain,
+                "outbound_drops": self.out.stats().queue_dropped,
                 "sends_no_link": self.stats.sends_no_link,
                 "sends_refused": self.stats.sends_refused,
             },
@@ -503,16 +509,33 @@ impl<S: HeadlessRadio> Node<S> {
             self.send_result(&request_id, "overflow", None, None, json!({"detail": "too many sends in flight"}));
             return;
         }
+        if self.pending_keys.contains_key(&request_id) {
+            self.stats.sends_refused += 1;
+            self.error(Some(&request_id), "request_id is already in flight");
+            return;
+        }
         let Some(packet) = self.router.build_public_message(text) else {
             self.error(Some(&request_id), "could not build the public message packet");
             return;
         };
         let key = message_key(&hexutil::encode(&packet.sender_id), packet.timestamp, text);
+        let rx = match self.out.send_tracked(&packet) {
+            Ok(rx) => rx,
+            Err(error) => {
+                self.stats.sends_refused += 1;
+                let (state, detail) = match error {
+                    QueueError::NoRadio => ("no_radio", "no radio attached"),
+                    QueueError::Full => ("overflow", "outbound queue is full"),
+                    QueueError::Closed => ("no_radio", "outbound worker has stopped"),
+                };
+                self.send_result(&request_id, state, None, None, json!({"detail": detail}));
+                return;
+            }
+        };
         self.stats.sends_admitted += 1;
         self.inflight += 1;
         self.pending_keys.insert(request_id.clone(), key.clone());
         self.send_result(&request_id, "queued", Some(&key), None, json!({}));
-        let rx = self.out.send_tracked(&packet);
         let results = self.results_tx.clone();
         tokio::spawn(async move {
             let outcome = rx.await.ok();
@@ -521,39 +544,63 @@ impl<S: HeadlessRadio> Node<S> {
     }
 
     fn on_send_result(&mut self, request_id: String, outcome: Option<SendOutcome>) {
-        self.inflight = self.inflight.saturating_sub(1);
-        let key = self.pending_keys.remove(&request_id);
+        let Some(key) = self.pending_keys.remove(&request_id) else { return };
+        self.inflight -= 1;
         let Some(outcome) = outcome else {
-            self.stats.sends_no_link += 1;
-            self.send_result(&request_id, "no_radio", key.as_deref(), None, json!({"detail": "no radio attached"}));
+            self.stats.sends_uncertain += 1;
+            self.send_result(
+                &request_id,
+                "uncertain",
+                Some(&key),
+                None,
+                json!({"detail": "write outcome unavailable"}),
+            );
             return;
         };
         if outcome.handed_off() {
             self.stats.sends_sent_local += 1;
-            self.send_result(&request_id, "sent_local", key.as_deref(), Some(&outcome), json!({}));
-        } else if outcome.split_across_links() {
+            self.send_result(&request_id, "sent_local", Some(&key), Some(&outcome), json!({}));
+        } else if outcome.partial() {
             self.stats.sends_partial += 1;
             self.send_result(
                 &request_id,
                 "partial",
-                key.as_deref(),
+                Some(&key),
                 Some(&outcome),
-                json!({"detail": "frames split across links; delivery uncertain", "links_per_frame": outcome.links_per_frame}),
+                json!({"detail": "no link confirmed all frames; handoff uncertain", "links_per_frame": outcome.links_per_frame}),
             );
         } else {
             self.stats.sends_no_link += 1;
-            self.send_result(&request_id, "no_link", key.as_deref(), Some(&outcome), json!({}));
+            self.send_result(&request_id, "no_link", Some(&key), Some(&outcome), json!({}));
         }
     }
 
-    async fn goodbye(&mut self, reason: ShutdownReason) {
+    async fn goodbye(
+        &mut self,
+        reason: ShutdownReason,
+        results: &mut mpsc::UnboundedReceiver<(String, Option<SendOutcome>)>,
+    ) {
         for (_, (handle, _)) in self.pending_relays.drain() {
             handle.abort();
         }
+        let deadline = tokio::time::Instant::now() + STOP_WAIT;
+        let _ = tokio::time::timeout(SEND_DRAIN, async {
+            while !self.pending_keys.is_empty() {
+                let Some((request_id, outcome)) = results.recv().await else { break };
+                self.on_send_result(request_id, outcome);
+            }
+        })
+        .await;
+        let mut pending: Vec<_> = self.pending_keys.keys().cloned().collect();
+        pending.sort();
+        for request_id in pending {
+            self.on_send_result(request_id, None);
+        }
+        self.out.stop();
         let mut released = self.out.central().is_none();
         let mut os_held = Vec::new();
         if let Some(radio) = self.out.central().cloned() {
-            if let Ok(held) = tokio::time::timeout(STOP_WAIT, radio.release()).await {
+            if let Ok(held) = tokio::time::timeout_at(deadline, radio.release()).await {
                 released = true;
                 os_held = held;
             }
@@ -581,12 +628,8 @@ async fn run_node<S: HeadlessRadio>(
     mut results_rx: mpsc::UnboundedReceiver<(String, Option<SendOutcome>)>,
     mut interrupt: Option<oneshot::Receiver<()>>,
 ) -> ShutdownReason {
-    // The outbound lanes report to the worker's UI channel; the headless
-    // loop gets its evidence through send_tracked, so UI events are drained
-    // and dropped.
-    let (ui_tx, ui_rx) = std::sync::mpsc::channel::<crate::mesh_worker::UiEvent>();
-    let _ = std::thread::Builder::new().name("headless-ui-drain".into()).spawn(move || while ui_rx.recv().is_ok() {});
-    let out = Outbound::spawn(central.clone(), ui_tx);
+    let (ui_tx, _) = std::sync::mpsc::channel();
+    let out = Outbound::with_capacity(central.clone(), ui_tx, Some(MAX_OUTBOUND_JOBS));
     let mut node = Node {
         router: MeshRouter::new(identity),
         out,
@@ -605,6 +648,8 @@ async fn run_node<S: HeadlessRadio>(
     };
     let mut announce_tick = tokio::time::interval(ANNOUNCE_EVERY);
     let mut radio_tick = tokio::time::interval(RADIO_REPORT_EVERY);
+    announce_tick.tick().await;
+    radio_tick.tick().await;
 
     node.send_announce();
     node.emit(json!({
@@ -663,7 +708,7 @@ async fn run_node<S: HeadlessRadio>(
         }
     };
     node.evt_tx.stop.request(report);
-    node.goodbye(report).await;
+    node.goodbye(report, &mut results_rx).await;
     report
 }
 
@@ -825,10 +870,6 @@ mod tests {
             let _ = self.events_tx.send(event);
         }
 
-        fn frame_count(&self) -> usize {
-            self.state.lock().unwrap().frames.len()
-        }
-
         /// Broadcasts that carry a public message packet.
         fn message_frames(&self) -> usize {
             self.state
@@ -845,8 +886,8 @@ mod tests {
         }
     }
 
-    impl FrameSink for FakeRadio {
-        async fn broadcast(&self, frame: &[u8], skip: &[String]) -> Vec<String> {
+    impl FakeRadio {
+        async fn write(&self, frame: &[u8], skip: &[String]) -> Vec<String> {
             let (accept, gate) = {
                 let mut state = self.state.lock().unwrap();
                 state.frames.push((frame.to_vec(), skip.to_vec()));
@@ -860,9 +901,26 @@ mod tests {
                 (accept, gate)
             };
             if let Some(gate) = gate {
-                let _ = gate.acquire().await;
+                gate.acquire().await.unwrap().forget();
             }
             accept.into_iter().filter(|id| !skip.contains(id)).collect()
+        }
+    }
+
+    impl FrameSink for FakeRadio {
+        async fn broadcast(&self, frame: &[u8], skip: &[String]) -> usize {
+            self.write(frame, skip).await.len()
+        }
+
+        async fn broadcast_tracked(&self, frame: &[u8], skip: &[String]) -> Vec<witchat_ble::LinkHandoff> {
+            self.write(frame, skip)
+                .await
+                .into_iter()
+                .map(|id| witchat_ble::LinkHandoff {
+                    link: witchat_ble::LinkKey { id, generation: 1 },
+                    handed_off: true,
+                })
+                .collect()
         }
 
         async fn write_limit(&self) -> Option<usize> {
@@ -1191,8 +1249,7 @@ mod tests {
         let mut h = harness(&[LINK_OUT]).await;
         h.radio.gated();
         h.wait_for("radio_state").await;
-        // Announces also wait behind the gate; free them plus the sends.
-        let announce_frames = h.radio.frame_count();
+        // The initial announce runs on the same writer.
         for n in 0..MAX_INFLIGHT_SENDS {
             let line = format!(r#"{{"v":1,"type":"send_public","request_id":"g{n}","text":"burst {n}"}}"#);
             h.line(&line).await;
@@ -1205,16 +1262,49 @@ mod tests {
         let refused = h.wait_for("send_result").await;
         assert_eq!(refused["state"], "overflow");
         assert_eq!(refused["request_id"], "extra");
-        h.radio.release_broadcasts(MAX_INFLIGHT_SENDS + announce_frames);
+        h.radio.release_broadcasts(1 + MAX_INFLIGHT_SENDS);
         for _ in 0..MAX_INFLIGHT_SENDS {
             let done = h.wait_for_matching("send_result", |v| v["state"] != "queued").await;
             assert_eq!(done["state"], "sent_local");
         }
         // The in-flight slots are free again.
+        h.radio.release_broadcasts(1);
         h.line(r#"{"v":1,"type":"send_public","request_id":"after","text":"fits now"}"#).await;
         let queued = h.wait_for_matching("send_result", |v| v["request_id"] == "after").await;
         assert_eq!(queued["state"], "queued");
         h.stop().await;
+    }
+
+    #[tokio::test]
+    async fn duplicate_request_id_cannot_replace_an_outstanding_send() {
+        let mut h = harness(&[LINK_OUT]).await;
+        h.radio.gated();
+        h.wait_for("radio_state").await;
+        h.line(r#"{"v":1,"type":"send_public","request_id":"same","text":"first"}"#).await;
+        let queued = h.wait_for("send_result").await;
+        h.line(r#"{"v":1,"type":"send_public","request_id":"same","text":"second"}"#).await;
+        let error = h.wait_for("error").await;
+        assert_eq!(error["request_id"], "same");
+        h.radio.release_broadcasts(2);
+        let terminal = h.wait_for("send_result").await;
+        assert_eq!(terminal["state"], "sent_local");
+        assert_eq!(terminal["key"], queued["key"]);
+        h.stop().await;
+    }
+
+    #[tokio::test]
+    async fn shutdown_marks_a_pending_write_uncertain_before_goodbye() {
+        let mut h = harness(&[LINK_OUT]).await;
+        h.radio.gated();
+        h.wait_for("radio_state").await;
+        h.line(r#"{"v":1,"type":"send_public","request_id":"pending","text":"maybe"}"#).await;
+        let queued = h.wait_for("send_result").await;
+        h.line(r#"{"v":1,"type":"shutdown"}"#).await;
+        let terminal = h.wait_for("send_result").await;
+        assert_eq!(terminal["state"], "uncertain");
+        assert_eq!(terminal["key"], queued["key"]);
+        h.wait_for("goodbye").await;
+        assert_eq!(h.finish().await, ShutdownReason::Requested);
     }
 
     #[tokio::test]

@@ -83,6 +83,7 @@ mod server {
     use super::{adapter_peripheral_support, inbound_link_id, PeripheralError};
     use crate::central::{BleEvent, Link};
     use crate::link_limit::LinkLimit;
+    use crate::write_frame::WriteFrame;
     use crate::writer::LINK_QUEUE;
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex as StdMutex};
@@ -366,14 +367,15 @@ mod server {
         characteristic: GattLocalCharacteristic,
         client: GattSubscribedClient,
         ctx: Arc<Ctx>,
-    ) -> mpsc::Sender<Vec<u8>> {
-        let (tx, mut rx) = mpsc::channel::<Vec<u8>>(LINK_QUEUE);
+    ) -> mpsc::Sender<WriteFrame> {
+        let (tx, mut rx) = mpsc::channel::<WriteFrame>(LINK_QUEUE);
         let spawned = std::thread::Builder::new().name(format!("witchat-notify-{id}")).spawn(move || {
             while let Some(frame) = rx.blocking_recv() {
                 // Phones reassemble a notification stream, so a frame larger
                 // than one notification is split rather than dropped.
                 let max = client.MaxNotificationSize().map(usize::from).unwrap_or(20).max(20);
-                for chunk in frame.chunks(max) {
+                let mut handed_off = true;
+                for chunk in frame.data.chunks(max) {
                     match notify(&characteristic, &client, chunk) {
                         Ok(GattCommunicationStatus::Success) => {}
                         Ok(status) if status == GattCommunicationStatus::Unreachable => {
@@ -382,10 +384,17 @@ mod server {
                             let _ = ctx.events.send(BleEvent::Disconnected(id.clone()));
                             return;
                         }
-                        Ok(status) => warn!(%id, status = status.0, "notification refused"),
-                        Err(err) => warn!(%id, %err, "notification failed"),
+                        Ok(status) => {
+                            handed_off = false;
+                            warn!(%id, status = status.0, "notification refused");
+                        }
+                        Err(err) => {
+                            handed_off = false;
+                            warn!(%id, %err, "notification failed");
+                        }
                     }
                 }
+                frame.complete(handed_off);
             }
             debug!(%id, "notify thread stopped");
         });

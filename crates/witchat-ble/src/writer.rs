@@ -10,6 +10,7 @@ use crate::backoff::AttachBackoff;
 use crate::central::{BleEvent, Link};
 use crate::link_limit::LinkLimit;
 use crate::scan_error::{explain_write_error, is_closed_link_error, is_transient_write_error};
+use crate::write_frame::WriteFrame;
 use btleplug::api::{CharPropFlags, Characteristic, Peripheral as _, WriteType};
 use btleplug::platform::Peripheral;
 use std::collections::HashMap;
@@ -38,8 +39,8 @@ pub(crate) fn spawn(
     characteristic: Characteristic,
     limit: Arc<LinkLimit>,
     ctx: WriterCtx,
-) -> mpsc::Sender<Vec<u8>> {
-    let (tx, mut rx) = mpsc::channel::<Vec<u8>>(LINK_QUEUE);
+) -> mpsc::Sender<WriteFrame> {
+    let (tx, mut rx) = mpsc::channel::<WriteFrame>(LINK_QUEUE);
     let reliable = reliable_write_type(&characteristic);
     let fast_ok = characteristic.properties.contains(CharPropFlags::WRITE_WITHOUT_RESPONSE);
     tokio::spawn(async move {
@@ -51,19 +52,22 @@ pub(crate) fn spawn(
                 info!(%id, max_write, fast_ok, "BLE link write size");
                 logged_limit = max_write;
             }
-            let kind = pick_write_type(frame.len(), fast_ok, max_write, reliable);
-            let mut result = write_frame(&peripheral, &characteristic, kind, &frame).await;
+            let kind = pick_write_type(frame.data.len(), fast_ok, max_write, reliable);
+            let mut result = write_frame(&peripheral, &characteristic, kind, &frame.data).await;
             if matches!(&result, Err(msg) if is_transient_write_error(msg)) {
                 debug!(%id, "transient GATT write error; retrying once");
                 tokio::time::sleep(Duration::from_millis(150)).await;
-                result = write_frame(&peripheral, &characteristic, kind, &frame).await;
+                result = write_frame(&peripheral, &characteristic, kind, &frame.data).await;
             }
             let Err(msg) = result else {
+                frame.complete(true);
                 if kind == WriteType::WithoutResponse {
                     tokio::time::sleep(FAST_WRITE_GAP).await;
                 }
                 continue;
             };
+            let size = frame.data.len();
+            frame.complete(false);
             if is_closed_link_error(&msg) {
                 // Expected when a phone walks away; the scan loop reattaches.
                 info!(%id, "BLE link closed by the peer; dropping it");
@@ -73,7 +77,7 @@ pub(crate) fn spawn(
                 peer_closed = true;
                 break;
             }
-            warn!(%id, bytes = frame.len(), error = %msg, "GATT write failed");
+            warn!(%id, bytes = size, error = %msg, "GATT write failed");
             // Mesh traffic is retried at the protocol layer; only
             // surface errors that need the user to do something.
             if !is_transient_write_error(&msg) {

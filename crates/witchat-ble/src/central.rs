@@ -6,6 +6,7 @@ use crate::report::{LinkEntry, RadioReport, ScanEntry};
 use crate::scan_error::{
     explain_scan_error, is_already_scanning, is_expected_attach_error, is_retryable_scan_error, radio_off_hint,
 };
+use crate::write_frame::WriteFrame;
 use crate::writer::{self, WriterCtx};
 use btleplug::api::{Central, CentralState, CharPropFlags, Characteristic, Manager as _, Peripheral as _, ScanFilter};
 use btleplug::platform::{Adapter, Manager, Peripheral};
@@ -14,7 +15,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::{broadcast, Mutex};
+use tokio::sync::{broadcast, mpsc, Mutex};
 use tracing::{debug, info, trace, warn};
 use uuid::Uuid;
 use witchat_protocol::constants::{CHARACTERISTIC_UUID, SERVICE_UUID_MAINNET, SERVICE_UUID_TESTNET};
@@ -141,7 +142,8 @@ fn next_scan_step(low_power: bool, scanned_for: Duration) -> ScanStep {
 /// A live GATT link with its own writer task: one we opened to a phone
 /// (see `writer`), or a phone subscribed to our server (see `peripheral`).
 pub(crate) struct Link {
-    tx: tokio::sync::mpsc::Sender<Vec<u8>>,
+    tx: tokio::sync::mpsc::Sender<WriteFrame>,
+    generation: u64,
     limit: Arc<LinkLimit>,
     since: Instant,
     /// When the phone last sent. None for BlueZ's shared link, which
@@ -154,12 +156,23 @@ pub(crate) struct Link {
 }
 
 impl Link {
-    pub(crate) fn new(tx: tokio::sync::mpsc::Sender<Vec<u8>>, limit: Arc<LinkLimit>) -> Self {
-        Self { tx, limit, since: Instant::now(), heard: None, peripheral: None, frames_out: 0, bytes_out: 0 }
+    pub(crate) fn new(tx: tokio::sync::mpsc::Sender<WriteFrame>, limit: Arc<LinkLimit>) -> Self {
+        static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
+        let generation = NEXT_GENERATION.fetch_add(1, Ordering::Relaxed);
+        Self {
+            tx,
+            generation,
+            limit,
+            since: Instant::now(),
+            heard: None,
+            peripheral: None,
+            frames_out: 0,
+            bytes_out: 0,
+        }
     }
 
     fn outbound(
-        tx: tokio::sync::mpsc::Sender<Vec<u8>>,
+        tx: tokio::sync::mpsc::Sender<WriteFrame>,
         limit: Arc<LinkLimit>,
         heard: Arc<Heard>,
         peripheral: Peripheral,
@@ -169,7 +182,7 @@ impl Link {
 
     /// A phone subscribed to our server; [`Self::touch`] on each write.
     #[cfg_attr(not(windows), allow(dead_code))]
-    pub(crate) fn inbound(tx: tokio::sync::mpsc::Sender<Vec<u8>>, limit: Arc<LinkLimit>) -> Self {
+    pub(crate) fn inbound(tx: tokio::sync::mpsc::Sender<WriteFrame>, limit: Arc<LinkLimit>) -> Self {
         Self { heard: Some(Arc::new(Heard::new())), ..Self::new(tx, limit) }
     }
 
@@ -214,6 +227,19 @@ impl Heard {
     fn quiet_for(&self) -> Duration {
         self.start.elapsed().saturating_sub(Duration::from_millis(self.last_ms.load(Ordering::Relaxed)))
     }
+}
+
+/// An address can reconnect while a fragmented packet is in flight.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct LinkKey {
+    pub id: String,
+    pub generation: u64,
+}
+
+#[derive(Debug)]
+pub struct LinkHandoff {
+    pub link: LinkKey,
+    pub handed_off: bool,
 }
 
 pub struct BleCentral {
@@ -616,42 +642,59 @@ impl BleCentral {
         Ok(())
     }
 
-    /// Queue a frame on every live link not in `skip`, waiting while a
-    /// queue is full so long files are paced by the radio. Returns the ids
-    /// of the links that took it, in link-id order.
-    pub async fn broadcast_links(&self, frame: &[u8], skip: &[String]) -> Vec<String> {
-        let links: Vec<(String, tokio::sync::mpsc::Sender<Vec<u8>>)> = self
+    async fn link_writers(&self, skip: &[String]) -> Vec<(LinkKey, mpsc::Sender<WriteFrame>)> {
+        let mut writers: Vec<_> = self
             .links
             .lock()
             .await
             .iter()
             .filter(|(id, _)| !skip.contains(id))
-            .map(|(id, l)| (id.clone(), l.tx.clone()))
+            .map(|(id, link)| (LinkKey { id: id.clone(), generation: link.generation }, link.tx.clone()))
             .collect();
-        let mut queued = Vec::new();
-        for (id, tx) in links {
-            match tx.send_timeout(frame.to_vec(), LINK_STALL).await {
+        writers.sort_by(|(a, _), (b, _)| a.cmp(b));
+        writers
+    }
+
+    async fn count_queued(&self, key: &LinkKey, size: usize) {
+        if let Some(link) = self.links.lock().await.get_mut(&key.id).filter(|l| l.generation == key.generation) {
+            link.frames_out += 1;
+            link.bytes_out += size as u64;
+        }
+    }
+
+    /// Collect local write/notify results on the exact link generations used.
+    /// A queued frame without a positive result remains uncertain.
+    pub async fn broadcast_tracked(&self, frame: &[u8], skip: &[String]) -> Vec<LinkHandoff> {
+        let writers = self.link_writers(skip).await;
+        let results = futures::future::join_all(writers.into_iter().map(|(link, tx)| async move {
+            let (write, receipt) = WriteFrame::tracked(frame.to_vec());
+            if tx.send_timeout(write, LINK_STALL).await.is_err() {
+                return None;
+            }
+            self.count_queued(&link, frame.len()).await;
+            let handed_off = matches!(tokio::time::timeout(LINK_STALL, receipt).await, Ok(Ok(true)));
+            Some(LinkHandoff { link, handed_off })
+        }))
+        .await;
+        results.into_iter().flatten().collect()
+    }
+
+    /// Queue a frame on every live link not in `skip` and count admissions.
+    pub async fn broadcast(&self, frame: &[u8], skip: &[String]) -> Result<usize, String> {
+        let mut queued = 0;
+        for (link, tx) in self.link_writers(skip).await {
+            match tx.send_timeout(WriteFrame::untracked(frame.to_vec()), LINK_STALL).await {
                 Ok(()) => {
-                    queued.push(id.clone());
-                    if let Some(link) = self.links.lock().await.get_mut(&id) {
-                        link.frames_out += 1;
-                        link.bytes_out += frame.len() as u64;
-                    }
+                    queued += 1;
+                    self.count_queued(&link, frame.len()).await;
                 }
                 Err(tokio::sync::mpsc::error::SendTimeoutError::Timeout(_)) => {
-                    warn!(%id, "link stalled; frame dropped");
+                    warn!(id = %link.id, "link stalled; frame dropped");
                 }
                 Err(tokio::sync::mpsc::error::SendTimeoutError::Closed(_)) => {}
             }
         }
-        queued
-    }
-
-    /// Queue a frame on every live link not in `skip`, waiting while a
-    /// queue is full so long files are paced by the radio. Returns how many
-    /// links took it.
-    pub async fn broadcast(&self, frame: &[u8], skip: &[String]) -> Result<usize, String> {
-        Ok(self.broadcast_links(frame, skip).await.len())
+        Ok(queued)
     }
 
     /// The smallest negotiated single-write size across live links, so

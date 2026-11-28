@@ -53,6 +53,7 @@ mod server {
     use crate::central::{BleEvent, Link};
     use crate::link_limit::LinkLimit;
     use crate::peripheral::PeripheralError;
+    use crate::write_frame::WriteFrame;
     use crate::writer::LINK_QUEUE;
     use bluer::adv::{Advertisement, AdvertisementHandle, Type};
     use bluer::gatt::local::{
@@ -203,7 +204,7 @@ mod server {
         /// BlueZ starts one notify session when the first phone subscribes
         /// and stops it when the last one leaves.
         async fn serve(&self, mut notifier: CharacteristicNotifier) {
-            let (tx, mut rx) = mpsc::channel::<Vec<u8>>(LINK_QUEUE);
+            let (tx, mut rx) = mpsc::channel::<WriteFrame>(LINK_QUEUE);
             let limit = Arc::new(LinkLimit::shared(self.payload.clone()));
             self.ctx.links.lock().await.insert(SHARED_LINK.into(), Link::new(tx, limit));
             info!("phone subscribed to our GATT server");
@@ -216,12 +217,13 @@ mod server {
                     frame = rx.recv() => {
                         let Some(frame) = frame else { break };
                         let max = self.payload.load(Ordering::Relaxed);
-                        for chunk in frame.chunks(max) {
+                        for chunk in frame.data.chunks(max) {
                             if let Err(err) = notifier.notify(chunk.to_vec()).await {
                                 warn!(%err, "notification failed; closing inbound link");
                                 break 'session;
                             }
                         }
+                        frame.complete(true);
                     }
                 }
             }

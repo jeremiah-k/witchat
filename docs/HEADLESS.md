@@ -26,6 +26,7 @@ bad input.
 | stdout backlog | 128 lines | stop with a failing exit status |
 | public text body | 32 KiB | `send_result` state `too_large` |
 | sends in flight | 16 | `send_result` state `overflow` |
+| shared outbound queue | 128 jobs | `overflow` for sends, counted drop for mesh traffic |
 | pending relay copies | 256 | oldest dropped |
 | observed frame identities | 1024 | oldest dropped |
 | shutdown | 3 s shutdown plus 1 s process slack | exit code 3 if exceeded |
@@ -42,13 +43,15 @@ Router-level dedup and fragment tables keep their existing caps.
   `links`, `link_ids`, `neighbors` (distinct peers reachable on live links),
   and `stats`: `frames_in`, `messages_in`, `relay_scheduled`,
   `relay_cancelled`, `dedup_drops`, `channel_lagged`, `sends_admitted`,
-  `sends_sent_local`, `sends_partial`, `sends_no_link`, `sends_refused`.
+  `sends_sent_local`, `sends_partial`, `sends_uncertain`, `sends_no_link`,
+  `sends_refused`, `outbound_drops`.
   A working idle radio and a controller or registration failure differ in
   `ready`/`reason`; overflow and refused work are counted, not hidden.
 - `message` — one public text received.
 - `send_result` — one per send, see below.
 - `goodbye` — last line: `reason` (`eof`, `requested`, `interrupt`, `input_failed`, `output_failed`),
-  `radio_released`, `os_held_links`.
+  `radio_released`, `os_held_links`. Pending sends get a terminal
+  `uncertain` result before `goodbye` if they cannot finish within the drain budget.
 - `error` — refused input: `reason`, `request_id` when one was supplied.
 
 SIGINT (`Ctrl-C`) takes the `interrupt` path; SIGTERM is not caught and
@@ -96,31 +99,37 @@ Request on stdin:
 ```json
 {"v":1,"type":"send_public","request_id":"r-7","text":"hello mesh"}
 {"v":1,"type":"radio_state"}
-{"v":1,"type":"shutdown"}
 ```
 
-Results on stdout, each correlated by `request_id` and carrying the message
-`key`:
+Results on stdout correlate by `request_id`. Use a unique ID for each
+in-flight request. Reusing an active ID returns an `error` and leaves the
+original request active. A send that entered the lane carries its message
+`key` through its terminal result.
 
 | State | Meaning |
 | --- | --- |
 | `queued` | admitted to the outbound lane; nothing proved yet |
-| `sent_local` | **every frame of the packet was accepted on at least one common link's write boundary**; `links` names the consistent links, `frames` the frame count |
-| `partial` | some frames went out on links that did not all carry the rest; delivery uncertain; `links_per_frame` shows each frame's links |
-| `no_link` | no live link accepted a frame |
+| `sent_local` | every frame completed a local write or notify on at least one common link generation; `links` gives the link IDs |
+| `partial` | some frames completed or may have been written, with no common link generation confirmed for all of them; `links_per_frame` shows confirmed local handoffs |
+| `uncertain` | shutdown or writer failure prevented a terminal BLE result |
+| `no_link` | no link writer took any frame |
 | `no_radio` | no radio attached at all |
-| `overflow` | more than 16 sends in flight; not admitted |
+| `overflow` | all 16 slots are in use or the outbound queue is full |
 | `too_large` | body over 32 KiB; not admitted |
 | `invalid` | empty body; not admitted |
 
-The evidence for `sent_local` is the intersection of per-frame accepted
-links, not the outbound queue count: the existing `broadcast()` counts
-per-frame queue admissions and the app's `send_all` takes the largest of
-them, which does not prove one link carried everything. Here the radio
-reports the link ids that accepted each frame (`BleCentral::broadcast_links`)
-and the loop intersects them. Public broadcast still carries no recipient
-acknowledgement: `sent_local` means the local BLE handoff completed, nothing
-about what happened beyond the first hop.
+The evidence for `sent_local` comes from native write or notify completion
+on the same writer generation for every frame. A reconnect at the same address
+has a new generation. On Linux the peripheral writer is BlueZ's shared
+notification session. It reports local D-Bus submission and cannot identify
+which phone received a notification. Public broadcast has no recipient
+acknowledgement.
+
+Wait for the terminal result for `r-7` before asking the node to stop.
+
+```json
+{"v":1,"type":"shutdown"}
+```
 
 Relaying follows the existing router policy (TTL caps, randomized delay,
 duplicate cancellation). Announces go out on start, on link-up, and every

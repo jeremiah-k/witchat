@@ -84,6 +84,7 @@ pub fn split_packet(packet: &Packet, chunk_size: Option<usize>) -> Option<Vec<Pa
                 out.recipient_id = packet.recipient_id;
                 out.timestamp = packet.timestamp;
                 out.ttl = packet.ttl;
+                out.is_rsr = packet.is_rsr;
                 out
             })
             .collect(),
@@ -103,6 +104,7 @@ struct Assembly {
     /// Addressed to everyone, so any neighbor may hold the missing pieces.
     broadcast: bool,
     resync_asked: Option<Instant>,
+    has_replay: bool,
 }
 
 impl FragmentAssembler {
@@ -117,7 +119,13 @@ impl FragmentAssembler {
     /// `broadcast`: the fragment packet had no recipient (or the broadcast
     /// address), so its stream can be recovered through gossip sync.
     pub fn ingest_from(&mut self, fragment: Fragment, broadcast: bool) -> Option<Packet> {
-        if fragment.total == 0 || fragment.index >= fragment.total {
+        self.ingest_observed(fragment, broadcast, false).map(|(packet, _)| packet)
+    }
+
+    /// A replayed piece makes the completed stream historical even if its
+    /// last piece was live. Only pieces used in the assembly count.
+    pub fn ingest_observed(&mut self, fragment: Fragment, broadcast: bool, replay: bool) -> Option<(Packet, bool)> {
+        if fragment.total == 0 || fragment.total as usize > MAX_FRAGMENTS || fragment.index >= fragment.total {
             return None;
         }
         let max_frame = payload_limits::max_frame_bytes(fragment.original_type);
@@ -133,8 +141,12 @@ impl FragmentAssembler {
             seen: Instant::now(),
             broadcast,
             resync_asked: None,
+            has_replay: false,
         });
         if entry.total != fragment.total || entry.original_type != fragment.original_type {
+            return None;
+        }
+        if entry.chunks.contains_key(&fragment.index) {
             return None;
         }
         let assembled_so_far: usize = entry.chunks.values().map(|c| c.len()).sum();
@@ -142,6 +154,7 @@ impl FragmentAssembler {
             self.assemblies.remove(&fragment.id);
             return None;
         }
+        entry.has_replay |= replay;
         entry.chunks.insert(fragment.index, fragment.data);
         entry.seen = Instant::now();
         if entry.chunks.len() as u16 != entry.total {
@@ -151,8 +164,9 @@ impl FragmentAssembler {
         for i in 0..entry.total {
             full.extend_from_slice(entry.chunks.get(&i)?);
         }
+        let has_replay = entry.has_replay;
         self.assemblies.remove(&fragment.id);
-        Packet::decode(&full)
+        Packet::decode(&full).map(|packet| (packet, has_replay))
     }
 
     pub fn gc(&mut self, max_age: Duration) {

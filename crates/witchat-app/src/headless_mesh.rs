@@ -22,16 +22,17 @@ use anyhow::Result;
 use rand::Rng;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, mpsc, oneshot};
 use witchat_ble::{BleCentral, BleEvent};
 use witchat_core::relay_policy;
+use witchat_core::router::PublicMessageEvidence;
 use witchat_core::{ChatLine, MeshEvent, MeshRouter};
-use witchat_crypto::{verify_packet_with, Identity};
-use witchat_protocol::{hexutil, MessageType, Packet, PeerId};
+use witchat_crypto::Identity;
+use witchat_protocol::{hexutil, Packet};
 
 mod process;
 
@@ -53,10 +54,8 @@ const MAX_OUTBOUND_JOBS: usize = 128;
 const SEND_DRAIN: Duration = Duration::from_millis(250);
 /// Relay copies waiting to be re-sent; the oldest is dropped beyond this.
 const MAX_PENDING_RELAYS: usize = 256;
-/// (sender, timestamp) observations waiting to pair with a router event.
-const MAX_PENDING_FRAMES: usize = 1024;
-/// Pending relays and frame observations older than this are dropped.
-const PENDING_TTL: Duration = Duration::from_secs(60);
+/// Recent normalized message identities retained for local deduplication.
+const MAX_MESSAGE_KEYS: usize = 4096;
 
 const ANNOUNCE_EVERY: Duration = Duration::from_secs(15);
 const RADIO_REPORT_EVERY: Duration = Duration::from_secs(30);
@@ -92,39 +91,6 @@ impl HeadlessRadio for BleCentral {
 pub fn message_key(sender_hex: &str, timestamp_ms: u64, content: &str) -> String {
     let digest = Sha256::digest(content.as_bytes());
     format!("bitchat.pub.v1:{sender_hex}:{timestamp_ms}:{}", hexutil::encode(&digest))
-}
-
-/// Where a message came from, as observed on the frames that carried it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Provenance {
-    /// Arrived on a live frame or fragment (not a sync replay).
-    Live,
-    /// Served from a neighbor's stored copy (`is_rsr`).
-    Gossip,
-    /// No frame was observed for this event.
-    Unknown,
-}
-
-impl Provenance {
-    fn as_str(self) -> &'static str {
-        match self {
-            Provenance::Live => "live",
-            Provenance::Gossip => "gossip",
-            Provenance::Unknown => "unknown",
-        }
-    }
-}
-
-#[derive(Debug, Default)]
-struct FrameObservation {
-    any_live: bool,
-    any_rsr: bool,
-    ttl: u8,
-    ingress: Option<String>,
-    /// `true`/`false` when the packet signature was checked against a
-    /// verified announce; `None` when no evidence exists (fragmented
-    /// messages cannot be checked without the reassembled bytes).
-    verified: Option<bool>,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -186,9 +152,10 @@ struct Node<S: HeadlessRadio> {
     stats: HeadlessStats,
     inflight: usize,
     pending_keys: HashMap<String, String>,
-    pending_relays: HashMap<String, (tokio::task::JoinHandle<()>, Instant)>,
-    pending_frames: HashMap<(String, u64), FrameObservation>,
-    pending_frame_order: VecDeque<(String, u64)>,
+    pending_relays: HashMap<String, (Packet, String, tokio::time::Instant)>,
+    seen_messages: HashSet<String>,
+    message_order: VecDeque<String>,
+    last_public_timestamp: u64,
     shutdown: Option<ShutdownReason>,
 }
 
@@ -270,40 +237,8 @@ impl<S: HeadlessRadio> Node<S> {
         self.emit(value);
     }
 
-    fn observe_frame(&mut self, packet: &Packet, ingress: &str) {
-        let sender = hexutil::encode(&packet.sender_id);
-        let key = (sender.clone(), packet.timestamp);
-        let new = !self.pending_frames.contains_key(&key);
-        {
-            let entry = self.pending_frames.entry(key.clone()).or_default();
-            entry.any_live |= !packet.is_rsr;
-            entry.any_rsr |= packet.is_rsr;
-            entry.ttl = packet.ttl;
-            entry.ingress = Some(ingress.to_string());
-            // Authorship evidence: the sender announced with a key that
-            // derives to its peer id, and this exact packet carries a valid
-            // signature over itself.
-            if packet.type_id == MessageType::Message as u8 && entry.verified.is_none() {
-                if let Some(peer_id) = PeerId::from_routing_bytes(&packet.sender_id) {
-                    if let Some(peer) = self.router.peers.get(&peer_id).filter(|p| p.verified) {
-                        entry.verified = Some(verify_packet_with(packet, &peer.signing_public_key));
-                    }
-                }
-            }
-        }
-        if new {
-            self.pending_frame_order.push_back(key);
-        }
-        while self.pending_frame_order.len() > MAX_PENDING_FRAMES {
-            if let Some(oldest) = self.pending_frame_order.pop_front() {
-                self.pending_frames.remove(&oldest);
-            }
-        }
-    }
-
     fn cancel_relay(&mut self, key: &str) {
-        if let Some((handle, _)) = self.pending_relays.remove(key) {
-            handle.abort();
+        if self.pending_relays.remove(key).is_some() {
             self.stats.relay_cancelled += 1;
         }
     }
@@ -312,33 +247,26 @@ impl<S: HeadlessRadio> Node<S> {
         let range = relay_policy::relay_delay_ms(&packet, self.router.link_degree);
         let delay = rand::thread_rng().gen_range(range);
         let key = MeshRouter::dedup_key(&packet);
-        let out = self.out.clone();
-        let ingress = ingress.to_string();
-        let handle = tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(delay)).await;
-            out.relay(&packet, &ingress);
-        });
         if self.pending_relays.len() >= MAX_PENDING_RELAYS {
-            let oldest = self.pending_relays.iter().min_by_key(|(_, (_, at))| *at).map(|(k, _)| k.clone());
+            let oldest = self.pending_relays.iter().min_by_key(|(_, (_, _, at))| *at).map(|(k, _)| k.clone());
             if let Some(oldest) = oldest {
                 self.cancel_relay(&oldest);
             }
         }
-        self.pending_relays.insert(key, (handle, Instant::now()));
+        let due = tokio::time::Instant::now() + Duration::from_millis(delay);
+        self.pending_relays.insert(key, (packet, ingress.to_string(), due));
         self.stats.relay_scheduled += 1;
     }
 
-    fn prune_pending(&mut self) {
-        let now = Instant::now();
-        let stale: Vec<String> = self
-            .pending_relays
-            .iter()
-            .filter(|(_, (_, at))| now.duration_since(*at) > PENDING_TTL)
-            .map(|(k, _)| k.clone())
-            .collect();
-        for key in stale {
-            self.cancel_relay(&key);
-        }
+    fn send_due_relays(&mut self) {
+        let now = tokio::time::Instant::now();
+        self.pending_relays.retain(|_, (packet, ingress, due)| {
+            if *due > now {
+                return true;
+            }
+            self.out.relay(packet, ingress);
+            false
+        });
     }
 
     fn bind_link(&mut self, link: &str, peer: &str) {
@@ -402,17 +330,12 @@ impl<S: HeadlessRadio> Node<S> {
 
     fn on_frame(&mut self, from: &str, data: &[u8]) {
         self.stats.frames_in += 1;
-        if let Some(packet) = Packet::decode(data) {
-            let ty = packet.type_id;
-            if ty == MessageType::Message as u8 || ty == MessageType::Fragment as u8 {
-                self.observe_frame(&packet, from);
-            }
-        }
-        if let Some(peer) = self.router.direct_announcer(data) {
+        let Some(packet) = Packet::decode(data) else { return };
+        if let Some(peer) = self.router.direct_announcer_packet(&packet) {
             self.bind_link(from, &peer.hex);
         }
         self.router.link_degree = self.out.links().degree();
-        let mut ingest = self.router.ingest(data);
+        let mut ingest = self.router.ingest_packet(packet);
         if let Some(key) = ingest.duplicate.take() {
             self.stats.dedup_drops += 1;
             self.cancel_relay(&key);
@@ -423,40 +346,38 @@ impl<S: HeadlessRadio> Node<S> {
         if let Some(relay) = ingest.relay.take() {
             self.schedule_relay(relay, from);
         }
-        for event in ingest.events.drain(..) {
-            if let MeshEvent::PublicMessage(line) = event {
-                self.stats.messages_in += 1;
-                self.emit_message(line);
+        for event in ingest.events {
+            if let (MeshEvent::PublicMessage(line), Some(evidence)) = (event, ingest.public_message.take()) {
+                self.emit_message(line, evidence, from);
             }
         }
     }
 
-    fn emit_message(&mut self, line: ChatLine) {
-        let (peer_hex, observation) = match &line.peer_id {
-            Some(peer) => {
-                let key = (peer.hex.clone(), line.timestamp_ms);
-                let observed = self.pending_frames.remove(&key);
-                (peer.hex.clone(), observed)
+    fn emit_message(&mut self, line: ChatLine, evidence: PublicMessageEvidence, ingress: &str) {
+        let Some(peer) = line.peer_id else { return };
+        let key = message_key(&peer.hex, line.timestamp_ms, &line.content);
+        if !self.seen_messages.insert(key.clone()) {
+            self.stats.dedup_drops += 1;
+            return;
+        }
+        self.message_order.push_back(key.clone());
+        if self.message_order.len() > MAX_MESSAGE_KEYS {
+            if let Some(oldest) = self.message_order.pop_front() {
+                self.seen_messages.remove(&oldest);
             }
-            None => (String::new(), None),
-        };
-        let provenance = match &observation {
-            Some(observed) if observed.any_live => Provenance::Live,
-            Some(observed) if observed.any_rsr => Provenance::Gossip,
-            _ => Provenance::Unknown,
-        };
-        let key = message_key(&peer_hex, line.timestamp_ms, &line.content);
+        }
+        self.stats.messages_in += 1;
         self.emit(json!({
             "type": "message",
             "key": key,
-            "peer_id": peer_hex,
+            "peer_id": peer.hex,
             "display_name": line.from,
             "timestamp_ms": line.timestamp_ms,
             "text": line.content,
-            "provenance": provenance.as_str(),
-            "verified": observation.as_ref().and_then(|o| o.verified),
-            "ingress": observation.as_ref().and_then(|o| o.ingress.clone()),
-            "hops_left": observation.as_ref().map(|o| o.ttl),
+            "provenance": if evidence.gossip { "gossip" } else { "live" },
+            "verified": evidence.verified,
+            "ingress": ingress,
+            "hops_left": evidence.ttl,
         }));
     }
 
@@ -514,7 +435,8 @@ impl<S: HeadlessRadio> Node<S> {
             self.error(Some(&request_id), "request_id is already in flight");
             return;
         }
-        let Some(packet) = self.router.build_public_message(text) else {
+        let timestamp = witchat_protocol::packet::now_millis().max(self.last_public_timestamp.saturating_add(1));
+        let Some(packet) = self.router.build_public_message_at(text, timestamp) else {
             self.error(Some(&request_id), "could not build the public message packet");
             return;
         };
@@ -532,6 +454,7 @@ impl<S: HeadlessRadio> Node<S> {
                 return;
             }
         };
+        self.last_public_timestamp = timestamp;
         self.stats.sends_admitted += 1;
         self.inflight += 1;
         self.pending_keys.insert(request_id.clone(), key.clone());
@@ -580,9 +503,8 @@ impl<S: HeadlessRadio> Node<S> {
         reason: ShutdownReason,
         results: &mut mpsc::UnboundedReceiver<(String, Option<SendOutcome>)>,
     ) {
-        for (_, (handle, _)) in self.pending_relays.drain() {
-            handle.abort();
-        }
+        self.stats.relay_cancelled += self.pending_relays.len();
+        self.pending_relays.clear();
         let deadline = tokio::time::Instant::now() + STOP_WAIT;
         let _ = tokio::time::timeout(SEND_DRAIN, async {
             while !self.pending_keys.is_empty() {
@@ -631,7 +553,7 @@ async fn run_node<S: HeadlessRadio>(
     let (ui_tx, _) = std::sync::mpsc::channel();
     let out = Outbound::with_capacity(central.clone(), ui_tx, Some(MAX_OUTBOUND_JOBS));
     let mut node = Node {
-        router: MeshRouter::new(identity),
+        router: MeshRouter::new_public(identity),
         out,
         evt_tx,
         results_tx,
@@ -642,8 +564,9 @@ async fn run_node<S: HeadlessRadio>(
         inflight: 0,
         pending_keys: HashMap::new(),
         pending_relays: HashMap::new(),
-        pending_frames: HashMap::new(),
-        pending_frame_order: VecDeque::new(),
+        seen_messages: HashSet::new(),
+        message_order: VecDeque::new(),
+        last_public_timestamp: 0,
         shutdown: None,
     };
     let mut announce_tick = tokio::time::interval(ANNOUNCE_EVERY);
@@ -666,12 +589,18 @@ async fn run_node<S: HeadlessRadio>(
     node.radio_state();
 
     let report = loop {
+        let relay_at = node.pending_relays.values().map(|(_, _, at)| *at).min();
         tokio::select! {
             _ = announce_tick.tick() => {
                 node.send_announce();
-                node.prune_pending();
             }
             _ = radio_tick.tick() => node.radio_state(),
+            _ = async {
+                match relay_at {
+                    Some(at) => tokio::time::sleep_until(at).await,
+                    None => std::future::pending().await,
+                }
+            } => node.send_due_relays(),
             event = async {
                 match events.as_mut() {
                     Some(rx) => rx.recv().await,
@@ -804,7 +733,7 @@ mod tests {
     use super::*;
     use std::collections::VecDeque;
     use std::sync::Mutex;
-    use witchat_protocol::DEFAULT_TTL;
+    use witchat_protocol::{MessageType, DEFAULT_TTL};
 
     const LINK_OUT: &str = "out:AA";
     const LINK_IN: &str = "in:BB";
@@ -1168,7 +1097,6 @@ mod tests {
         let mut h = harness(&[LINK_OUT]).await;
         h.connect_peer().await;
         let body = incompressible(1200);
-        eprintln!("DEBUG frag body_head={} len={}", &body[..16], body.len());
         let timestamp = 1_700_000_003_000;
         let full = h.node.message(&body, timestamp, DEFAULT_TTL, false);
         let fragments = h.node.fragmented(&body, timestamp);
@@ -1182,6 +1110,39 @@ mod tests {
         let expected = message_key(event["peer_id"].as_str().unwrap(), event["timestamp_ms"].as_u64().unwrap(), &body);
         assert_eq!(event["key"].as_str().unwrap(), expected);
         let _ = full;
+        h.stop().await;
+    }
+
+    #[tokio::test]
+    async fn mixed_fragments_use_their_own_authorship_and_gossip_evidence() {
+        let mut h = harness(&[LINK_OUT]).await;
+        h.connect_peer().await;
+        let timestamp = witchat_protocol::packet::now_millis();
+        let original = h.node.message("first body", timestamp, DEFAULT_TTL, false);
+        h.feed_message(original.clone()).await;
+        let first = h.wait_for("message").await;
+        assert_eq!(first["verified"], true);
+        h.feed_message(original).await;
+        let text = incompressible(1200);
+        let mut unsigned =
+            Packet::new(MessageType::Message as u8, h.node.router.identity.sender_id(), text.as_bytes().to_vec());
+        unsigned.timestamp = timestamp;
+        let mut frames: Vec<_> = witchat_protocol::split_packet(&unsigned, Some(201))
+            .unwrap()
+            .iter()
+            .map(|packet| packet.encode(true).unwrap())
+            .collect();
+        let mut replay = Packet::decode(&frames[0]).unwrap();
+        replay.is_rsr = true;
+        frames[0] = replay.encode(true).unwrap();
+        for frame in frames {
+            h.feed_message(frame).await;
+        }
+        let second = h.wait_for("message").await;
+        assert_eq!(second["text"], text);
+        assert_ne!(second["key"], first["key"]);
+        assert_eq!(second["verified"], false, "the previous signed message cannot verify a different body");
+        assert_eq!(second["provenance"], "gossip");
         h.stop().await;
     }
 

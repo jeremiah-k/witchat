@@ -28,7 +28,7 @@ bad input.
 | sends in flight | 16 | `send_result` state `overflow` |
 | shared outbound queue | 128 jobs | `overflow` for sends, counted drop for mesh traffic |
 | pending relay copies | 256 | oldest dropped |
-| observed frame identities | 1024 | oldest dropped |
+| recent public message keys | 4096 | oldest evicted |
 | shutdown | 3 s shutdown plus 1 s process slack | exit code 3 if exceeded |
 
 Router-level dedup and fragment tables keep their existing caps.
@@ -77,18 +77,13 @@ through `goodbye`.
   same-timestamp messages because the body digest differs. It is
   deliberately not a Rust process hash and not the raw packet payload,
   which compression, padding and legacy envelopes vary.
-- **`provenance`** is `live` when the frames that carried the message were
-  not sync replays (`is_rsr`), `gossip` when they were, `unknown` when no
-  frame was observed. Caveat: a reassembled message reports the provenance
-  of its arriving fragment copies, which cannot distinguish a mix of live
-  and replayed fragments; the live case (all fragments arrived live) is
-  exact.
-- **`verified`** is `true` only when the sender has a verified announce
-  (its announced signing key derives to its peer id) **and** this exact
-  packet carries a valid signature over itself; `false` when that check
-  ran and failed; `null` when no evidence exists (fragmented messages are
-  not re-verified, and senders without a verified announce carry no
-  evidence either way).
+- **`provenance`** is `gossip` if the packet or any fragment used for
+  reassembly carried the replay marker (`is_rsr`). Otherwise it is
+  `live`. A mix of live and replayed fragments is treated as gossip.
+- **`verified`** is `true` when the signature of this exact public packet,
+  including after reassembly, verifies against the sender's verified announce.
+  It is `false` when the check ran and failed and `null` when the router has
+  no verified peer key.
 - `display_name` is the sender's announced nickname, or a short id when
   unknown. `ingress` is the link the completing frame arrived on.
 
@@ -133,8 +128,9 @@ Wait for the terminal result for `r-7` before asking the node to stop.
 
 Relaying follows the existing router policy (TTL caps, randomized delay,
 duplicate cancellation). Announces go out on start, on link-up, and every
-15 s. Prekey bundles, private sessions, files, voice and Nostr-backed
-features are out of scope for this mode and their commands do not exist.
+15 s. The router accepts broadcast text, announces, leaves, and eligible
+public sync traffic. Private handshakes, directed text, prekey bundles,
+files, and voice are discarded before dispatch.
 
 ## Running it
 

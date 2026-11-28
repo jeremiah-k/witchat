@@ -133,7 +133,10 @@ Relaying follows the existing router policy (TTL caps, randomized delay,
 duplicate cancellation). Announces go out on start, on link-up, and every
 15 s. The router accepts broadcast text, announces, leaves, and eligible
 public sync traffic. Private handshakes, directed text, prekey bundles,
-files, and voice are discarded before dispatch.
+files, and voice are discarded before dispatch. The node asks live neighbors
+for missing public fragments. It serves successfully handed-off local text
+to public sync requesters. Failed and uncertain local sends stay out of the
+sync cache, leaving the next send decision with the parent.
 
 ## Running it
 

@@ -59,6 +59,8 @@ const MAX_MESSAGE_KEYS: usize = 4096;
 
 const ANNOUNCE_EVERY: Duration = Duration::from_secs(15);
 const RADIO_REPORT_EVERY: Duration = Duration::from_secs(30);
+/// Poll within the router's five-second stall and thirty-second expiry limits.
+const FRAGMENT_REPAIR_EVERY: Duration = Duration::from_secs(2);
 /// The whole shutdown, including the radio release, fits in this budget.
 const STOP_WAIT: Duration = Duration::from_secs(3);
 
@@ -164,13 +166,17 @@ struct Node<S: HeadlessRadio> {
     advertising: bool,
     advertising_error: Option<String>,
     stats: HeadlessStats,
-    inflight: usize,
-    pending_keys: HashMap<String, String>,
+    pending_sends: HashMap<String, PendingSend>,
     pending_relays: HashMap<String, (Packet, String, tokio::time::Instant)>,
     seen_messages: HashSet<String>,
     message_order: VecDeque<String>,
     last_public_timestamp: u64,
     shutdown: Option<ShutdownReason>,
+}
+
+struct PendingSend {
+    key: String,
+    packet: Packet,
 }
 
 impl<S: HeadlessRadio> Node<S> {
@@ -481,12 +487,12 @@ impl<S: HeadlessRadio> Node<S> {
             self.send_result(&request_id, "too_large", None, None, json!({"detail": "text too long"}));
             return;
         }
-        if self.inflight >= MAX_INFLIGHT_SENDS {
+        if self.pending_sends.len() >= MAX_INFLIGHT_SENDS {
             self.stats.sends_refused += 1;
             self.send_result(&request_id, "overflow", None, None, json!({"detail": "too many sends in flight"}));
             return;
         }
-        if self.pending_keys.contains_key(&request_id) {
+        if self.pending_sends.contains_key(&request_id) {
             self.stats.sends_refused += 1;
             self.error(Some(&request_id), "request_id is already in flight");
             return;
@@ -512,8 +518,7 @@ impl<S: HeadlessRadio> Node<S> {
         };
         self.last_public_timestamp = timestamp;
         self.stats.sends_admitted += 1;
-        self.inflight += 1;
-        self.pending_keys.insert(request_id.clone(), key.clone());
+        self.pending_sends.insert(request_id.clone(), PendingSend { key: key.clone(), packet });
         self.send_result(&request_id, "queued", Some(&key), None, json!({}));
         let results = self.results_tx.clone();
         tokio::spawn(async move {
@@ -523,8 +528,7 @@ impl<S: HeadlessRadio> Node<S> {
     }
 
     fn on_send_result(&mut self, request_id: String, outcome: Option<SendOutcome>) {
-        let Some(key) = self.pending_keys.remove(&request_id) else { return };
-        self.inflight -= 1;
+        let Some(PendingSend { key, packet }) = self.pending_sends.remove(&request_id) else { return };
         let Some(outcome) = outcome else {
             self.stats.sends_uncertain += 1;
             self.send_result(
@@ -537,6 +541,9 @@ impl<S: HeadlessRadio> Node<S> {
             return;
         };
         if outcome.handed_off() {
+            // A failed or uncertain send remains the parent's decision. Do
+            // not publish it later in response to a sync request.
+            self.router.remember_public(&packet);
             self.stats.sends_sent_local += 1;
             self.send_result(&request_id, "sent_local", Some(&key), Some(&outcome), json!({}));
         } else if outcome.partial() {
@@ -563,13 +570,13 @@ impl<S: HeadlessRadio> Node<S> {
         self.pending_relays.clear();
         let deadline = tokio::time::Instant::now() + STOP_WAIT;
         let _ = tokio::time::timeout(SEND_DRAIN, async {
-            while !self.pending_keys.is_empty() {
+            while !self.pending_sends.is_empty() {
                 let Some((request_id, outcome)) = results.recv().await else { break };
                 self.on_send_result(request_id, outcome);
             }
         })
         .await;
-        let mut pending: Vec<_> = self.pending_keys.keys().cloned().collect();
+        let mut pending: Vec<_> = self.pending_sends.keys().cloned().collect();
         pending.sort();
         for request_id in pending {
             self.on_send_result(request_id, None);
@@ -618,8 +625,7 @@ async fn run_node<S: HeadlessRadio>(
         advertising: startup.advertising,
         advertising_error: startup.advertising_error,
         stats: HeadlessStats::default(),
-        inflight: 0,
-        pending_keys: HashMap::new(),
+        pending_sends: HashMap::new(),
         pending_relays: HashMap::new(),
         seen_messages: HashSet::new(),
         message_order: VecDeque::new(),
@@ -628,6 +634,7 @@ async fn run_node<S: HeadlessRadio>(
     };
     let mut announce_tick = tokio::time::interval(ANNOUNCE_EVERY);
     let mut radio_tick = tokio::time::interval(RADIO_REPORT_EVERY);
+    let mut fragment_tick = tokio::time::interval(FRAGMENT_REPAIR_EVERY);
     announce_tick.tick().await;
     radio_tick.tick().await;
 
@@ -652,6 +659,11 @@ async fn run_node<S: HeadlessRadio>(
                 node.send_announce();
             }
             _ = radio_tick.tick() => node.radio_state(),
+            _ = fragment_tick.tick() => {
+                for packet in node.router.resync_fragments() {
+                    node.out.send(&packet);
+                }
+            },
             _ = async {
                 match relay_at {
                     Some(at) => tokio::time::sleep_until(at).await,
@@ -1237,6 +1249,50 @@ mod tests {
         assert_eq!(done["links"], json!([LINK_OUT]));
         assert_eq!(done["frames"], 1);
         assert_eq!(h.radio.message_frames(), 1, "exactly one message frame went out");
+        h.stop().await;
+    }
+
+    #[tokio::test]
+    async fn public_sync_serves_only_locally_confirmed_sends() {
+        let mut h = harness(&[]).await;
+        h.wait_for("radio_state").await;
+        h.line(r#"{"v":1,"type":"send_public","request_id":"missed","text":"no writer"}"#).await;
+        let missed = h.wait_for_matching("send_result", |v| v["state"] != "queued").await;
+        assert_eq!(missed["state"], "no_link");
+        h.radio.set_default_links(&[LINK_OUT]);
+        h.line(r#"{"v":1,"type":"send_public","request_id":"ok","text":"confirmed"}"#).await;
+        let ok = h.wait_for_matching("send_result", |v| v["state"] != "queued").await;
+        assert_eq!(ok["state"], "sent_local");
+
+        let sync = Packet::new(
+            MessageType::RequestSync as u8,
+            h.node.router.identity.sender_id(),
+            witchat_protocol::RequestSync::empty_ask().encode(),
+        );
+        h.feed_message(sync.encode(true).unwrap()).await;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let replays: Vec<_> = h
+                    .radio
+                    .state
+                    .lock()
+                    .unwrap()
+                    .frames
+                    .iter()
+                    .filter_map(|(frame, _)| {
+                        let packet = Packet::decode(frame)?;
+                        (packet.type_id == MessageType::Message as u8 && packet.is_rsr).then_some(packet.payload)
+                    })
+                    .collect();
+                if !replays.is_empty() {
+                    assert_eq!(replays, [b"confirmed".to_vec()]);
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
         h.stop().await;
     }
 

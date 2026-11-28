@@ -14,19 +14,21 @@ carries protocol lines only**.
 
 Protocol version: `1`. Every line — both directions — is one JSON object
 with a `"v"` field. Unknown `type` values, missing/wrong `v`, malformed
-JSON, and oversized lines get an `error` event; the process never crashes on
+JSON, invalid UTF-8, and oversized lines get an `error` event; the process never crashes on
 bad input.
 
 ## Bounds
 
 | Bound | Value | Behavior beyond it |
 | --- | --- | --- |
-| stdin line | 64 KiB | refused, `error`, not parsed |
+| stdin line | 64 KiB | refused, `error`, then read the next line |
+| command backlog | 32 lines | input backpressure |
+| stdout backlog | 128 lines | stop with a failing exit status |
 | public text body | 32 KiB | `send_result` state `too_large` |
 | sends in flight | 16 | `send_result` state `overflow` |
 | pending relay copies | 256 | oldest dropped |
 | observed frame identities | 1024 | oldest dropped |
-| shutdown | 3 s radio release (10 s process slack) | exit code 3 if exceeded |
+| shutdown | 3 s shutdown plus 1 s process slack | exit code 3 if exceeded |
 
 Router-level dedup and fragment tables keep their existing caps.
 
@@ -45,13 +47,16 @@ Router-level dedup and fragment tables keep their existing caps.
   `ready`/`reason`; overflow and refused work are counted, not hidden.
 - `message` — one public text received.
 - `send_result` — one per send, see below.
-- `goodbye` — last line: `reason` (`eof`, `requested`, `interrupt`),
+- `goodbye` — last line: `reason` (`eof`, `requested`, `interrupt`, `input_failed`, `output_failed`),
   `radio_released`, `os_held_links`.
 - `error` — refused input: `reason`, `request_id` when one was supplied.
 
 SIGINT (`Ctrl-C`) takes the `interrupt` path; SIGTERM is not caught and
 kills the process — a parent that owns the child should prefer stdin EOF or
-the `shutdown` command, both of which release the radio before exit.
+the `shutdown` command. The shutdown deadline starts on EOF, a shutdown
+command, interrupt, or pipe failure. After a shutdown command the parent
+can keep stdin open while waiting for the child to exit. Keep draining stdout
+through `goodbye`.
 
 ## `message`
 

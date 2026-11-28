@@ -33,6 +33,10 @@ use witchat_core::{ChatLine, MeshEvent, MeshRouter};
 use witchat_crypto::{verify_packet_with, Identity};
 use witchat_protocol::{hexutil, MessageType, Packet, PeerId};
 
+mod process;
+
+use process::{CommandLine, ProtocolOutput};
+
 pub const PROFILE: &str = "headless";
 /// Bumped when a line of this contract changes meaning; see docs/HEADLESS.md.
 pub const PROTOCOL_VERSION: u32 = 1;
@@ -140,6 +144,8 @@ pub enum ShutdownReason {
     Eof,
     Requested,
     Interrupt,
+    InputFailed,
+    OutputFailed,
 }
 
 impl ShutdownReason {
@@ -148,6 +154,8 @@ impl ShutdownReason {
             ShutdownReason::Eof => "eof",
             ShutdownReason::Requested => "requested",
             ShutdownReason::Interrupt => "interrupt",
+            ShutdownReason::InputFailed => "input_failed",
+            ShutdownReason::OutputFailed => "output_failed",
         }
     }
 }
@@ -166,7 +174,7 @@ pub(crate) struct RadioStartup {
 struct Node<S: HeadlessRadio> {
     router: MeshRouter,
     out: Outbound<S>,
-    evt_tx: mpsc::UnboundedSender<String>,
+    evt_tx: ProtocolOutput,
     results_tx: mpsc::UnboundedSender<(String, Option<SendOutcome>)>,
     ready: bool,
     reason: Option<String>,
@@ -184,7 +192,7 @@ impl<S: HeadlessRadio> Node<S> {
     fn emit(&self, mut value: Value) {
         value["v"] = json!(PROTOCOL_VERSION);
         if let Ok(line) = serde_json::to_string(&value) {
-            let _ = self.evt_tx.send(line);
+            self.evt_tx.send(line);
         }
     }
 
@@ -562,13 +570,13 @@ impl<S: HeadlessRadio> Node<S> {
 /// One node run over any [`HeadlessRadio`]. Production passes the real
 /// [`BleCentral`]; tests pass a fake and drive `cmd_rx` directly.
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn run_node<S: HeadlessRadio>(
+async fn run_node<S: HeadlessRadio>(
     identity: Identity,
     startup: RadioStartup,
     central: Option<Arc<S>>,
     mut events: Option<broadcast::Receiver<BleEvent>>,
-    mut cmd_rx: mpsc::UnboundedReceiver<String>,
-    evt_tx: mpsc::UnboundedSender<String>,
+    mut cmd_rx: mpsc::Receiver<CommandLine>,
+    evt_tx: ProtocolOutput,
     results_tx: mpsc::UnboundedSender<(String, Option<SendOutcome>)>,
     mut results_rx: mpsc::UnboundedReceiver<(String, Option<SendOutcome>)>,
     mut interrupt: Option<oneshot::Receiver<()>>,
@@ -633,13 +641,16 @@ pub(crate) async fn run_node<S: HeadlessRadio>(
                 Err(broadcast::error::RecvError::Closed) => events = None,
             },
             line = cmd_rx.recv() => match line {
-                Some(line) => node.handle_line(&line),
+                Some(CommandLine::Text(line)) => node.handle_line(&line),
+                Some(CommandLine::TooLong) => node.error(None, "line too long"),
+                Some(CommandLine::InvalidUtf8) => node.error(None, "invalid utf-8"),
                 None => break ShutdownReason::Eof,
             },
             result = results_rx.recv() => match result {
                 Some((request_id, outcome)) => node.on_send_result(request_id, outcome),
                 None => break ShutdownReason::Interrupt,
             },
+            reason = node.evt_tx.stop.wait() => break reason,
             _ = async {
                 match interrupt.as_mut() {
                     Some(rx) => rx.await,
@@ -651,6 +662,7 @@ pub(crate) async fn run_node<S: HeadlessRadio>(
             break reason;
         }
     };
+    node.evt_tx.stop.request(report);
     node.goodbye(report).await;
     report
 }
@@ -659,73 +671,40 @@ pub(crate) async fn run_node<S: HeadlessRadio>(
 /// radio. The parent owns this process; closing stdin or sending
 /// `{"v":1,"type":"shutdown"}` stops it within [`STOP_WAIT`] plus slack.
 pub fn run(radio: RadioOptions, nickname: Option<String>) -> Result<()> {
-    let (evt_tx, mut evt_rx) = mpsc::unbounded_channel::<String>();
-    let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<String>();
-    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
-
-    let printer = std::thread::Builder::new().name("headless-out".into()).spawn(move || {
-        use std::io::Write;
-        let mut stdout = std::io::stdout().lock();
-        while let Some(line) = evt_rx.blocking_recv() {
-            let _ = writeln!(stdout, "{line}");
-            let _ = stdout.flush();
-        }
-    })?;
-
-    let input = std::thread::Builder::new().name("headless-in".into()).spawn(move || {
-        use std::io::BufRead;
-        let stdin = std::io::stdin();
-        for line in stdin.lock().lines() {
-            match line {
-                Ok(line) => {
-                    if cmd_tx.send(line).is_err() {
-                        break;
-                    }
-                }
-                Err(_) => break,
-            }
-        }
-    })?;
-
-    let node = std::thread::Builder::new().name("witchat-headless".into()).spawn(move || {
-        let rt =
-            tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().expect("tokio runtime");
-        rt.block_on(node_process(radio, nickname, cmd_rx, evt_tx));
-        let _ = done_tx.send(());
-    })?;
-
-    let stopped = done_rx.recv_timeout(Duration::from_secs(STOP_WAIT.as_secs() + 10)).is_ok();
-    if !stopped {
+    let result =
+        process::run_with(std::io::BufReader::new(std::io::stdin()), std::io::stdout(), move |commands, output| {
+            node_process(radio, nickname, commands, output)
+        });
+    if result.as_ref().is_err_and(|err| err.is::<process::ShutdownDeadline>()) {
         eprintln!("witchat --headless-mesh: shutdown exceeded its bound; exiting");
         std::process::exit(3);
     }
-    let _ = input.join();
-    let _ = node.join();
-    let _ = printer.join();
-    Ok(())
+    result
 }
 
 async fn node_process(
     radio: RadioOptions,
     nickname: Option<String>,
-    cmd_rx: mpsc::UnboundedReceiver<String>,
-    evt_tx: mpsc::UnboundedSender<String>,
-) {
+    cmd_rx: mpsc::Receiver<CommandLine>,
+    evt_tx: ProtocolOutput,
+) -> Result<()> {
     let identity = match identity_store::load_or_create(nickname) {
         Ok(identity) => identity,
-        Err(err) => {
-            let _ = evt_tx.send(
-                json!({"v": PROTOCOL_VERSION, "type": "error", "request_id": null, "reason": format!("identity: {err}")})
+        Err(_) => {
+            evt_tx.send(
+                json!({"v": PROTOCOL_VERSION, "type": "error", "request_id": null, "reason": "identity setup failed"})
                     .to_string(),
             );
-            return;
+            anyhow::bail!("headless identity setup failed");
         }
     };
     let (results_tx, results_rx) = mpsc::unbounded_channel();
-    let (stop_tx, stop_rx) = oneshot::channel();
+    let stop = evt_tx.stop.clone();
     tokio::spawn(async move {
-        let _ = tokio::signal::ctrl_c().await;
-        let _ = stop_tx.send(());
+        match tokio::signal::ctrl_c().await {
+            Ok(()) => stop.request(ShutdownReason::Interrupt),
+            Err(_) => tracing::warn!("headless: could not register Ctrl-C handler"),
+        }
     });
     let Ok(mut central) = BleCentral::connect_adapter().await else {
         let _ = run_node(
@@ -737,13 +716,15 @@ async fn node_process(
             evt_tx,
             results_tx,
             results_rx,
-            Some(stop_rx),
+            None,
         )
         .await;
-        return;
+        return Ok(());
     };
     central.include_testnet(radio.testnet);
+    central.set_low_power(radio.low_power);
     let scan = Arc::new(central);
+    let events = scan.subscribe();
     let scan_c = scan.clone();
     tokio::spawn(async move { scan_c.maintain_scan().await });
     let pump_c = scan.clone();
@@ -758,19 +739,19 @@ async fn node_process(
             Err(err) => (false, Some(format!("central-only: {err}"))),
         }
     };
-    let events = scan.subscribe();
     let _ = run_node(
         identity,
-        RadioStartup { ready: true, advertising, reason },
+        RadioStartup { ready: false, advertising, reason },
         Some(scan.clone()),
         Some(events),
         cmd_rx,
         evt_tx,
         results_tx,
         results_rx,
-        Some(stop_rx),
+        None,
     )
     .await;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -905,8 +886,8 @@ mod tests {
     struct Harness {
         radio: Arc<FakeRadio>,
         node: PeerNode,
-        cmd_tx: mpsc::UnboundedSender<String>,
-        evt_rx: mpsc::UnboundedReceiver<String>,
+        cmd_tx: mpsc::Sender<CommandLine>,
+        evt_rx: mpsc::Receiver<String>,
         /// Held so the interrupt channel stays open until the test ends.
         _stop_tx: Option<oneshot::Sender<()>>,
         task: Option<tokio::task::JoinHandle<ShutdownReason>>,
@@ -951,8 +932,8 @@ mod tests {
     async fn harness(default_links: &[&str]) -> Harness {
         let radio = Arc::new(FakeRadio::new(default_links));
         let node = PeerNode::new();
-        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
-        let (evt_tx, evt_rx) = mpsc::unbounded_channel();
+        let (cmd_tx, cmd_rx) = mpsc::channel(32);
+        let (evt_tx, evt_rx) = ProtocolOutput::for_test();
         let (results_tx, results_rx) = mpsc::unbounded_channel();
         let (stop_tx, stop_rx) = oneshot::channel();
         let events = radio.events();
@@ -972,7 +953,7 @@ mod tests {
 
     impl Harness {
         async fn line(&mut self, line: &str) {
-            self.cmd_tx.send(line.to_string()).unwrap();
+            self.cmd_tx.send(CommandLine::Text(line.to_string())).await.unwrap();
         }
 
         /// The next event of one type, failing the test after 5 s.
@@ -1010,7 +991,7 @@ mod tests {
 
         /// End stdin (EOF) and join the node task.
         async fn stop(mut self) -> ShutdownReason {
-            self.cmd_tx = mpsc::unbounded_channel().0; // replacing the field drops the real sender
+            self.cmd_tx = mpsc::channel(1).0; // replacing the field drops the real sender
             drop(self.cmd_tx);
             let task = self.task.take().expect("task");
             let report = task.await.expect("node task");
@@ -1287,6 +1268,56 @@ mod tests {
         h.stop().await;
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn process_stays_alive_past_the_former_shutdown_budget() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixStream;
+
+        let (mut client, input) = UnixStream::pair().unwrap();
+        let (output, events) = UnixStream::pair().unwrap();
+        events.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut events = BufReader::new(events);
+        let (finished, completion) = std::sync::mpsc::channel();
+        let process = std::thread::spawn(move || {
+            let result = process::run_with(BufReader::new(input), output, |commands, events| async move {
+                let radio = Arc::new(FakeRadio::new(&[LINK_OUT]));
+                let (results_tx, results_rx) = mpsc::unbounded_channel();
+                run_node(
+                    Identity::generate("headless-test"),
+                    RadioStartup { ready: true, advertising: false, reason: None },
+                    Some(radio.clone()),
+                    Some(radio.events()),
+                    commands,
+                    events,
+                    results_tx,
+                    results_rx,
+                    None,
+                )
+                .await;
+                Ok(())
+            });
+            let _ = finished.send(result);
+        });
+        let mut line = String::new();
+        events.read_line(&mut line).unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&line).unwrap()["type"], "hello");
+        std::thread::sleep(Duration::from_millis(13_100));
+        let exited_early = process.is_finished();
+        assert!(!exited_early, "process stopped while stdin and radio were healthy");
+        writeln!(client, r#"{{"v":1,"type":"shutdown"}}"#).unwrap();
+        loop {
+            line.clear();
+            assert_ne!(events.read_line(&mut line).unwrap(), 0, "expected goodbye");
+            if serde_json::from_str::<Value>(&line).unwrap()["type"] == "goodbye" {
+                break;
+            }
+        }
+        completion.recv_timeout(Duration::from_secs(5)).expect("process exits with stdin still open").unwrap();
+        process.join().unwrap();
+        drop(client);
+    }
+
     #[tokio::test]
     async fn shutdown_command_releases_the_radio_within_bounds() {
         let mut h = harness(&[LINK_OUT]).await;
@@ -1311,8 +1342,8 @@ mod tests {
     #[tokio::test]
     async fn interrupt_shuts_down_cleanly() {
         let radio = Arc::new(FakeRadio::new(&[LINK_OUT]));
-        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
-        let (evt_tx, mut evt_rx) = mpsc::unbounded_channel();
+        let (cmd_tx, cmd_rx) = mpsc::channel(32);
+        let (evt_tx, mut evt_rx) = ProtocolOutput::for_test();
         let (results_tx, results_rx) = mpsc::unbounded_channel();
         let (stop_tx, stop_rx) = oneshot::channel();
         let events = radio.events();

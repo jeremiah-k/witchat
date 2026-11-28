@@ -1,0 +1,233 @@
+use super::{ShutdownReason, MAX_LINE_BYTES, STOP_WAIT};
+use anyhow::{Context, Result};
+use std::future::Future;
+use std::io::{self, BufRead, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc as sync, Arc};
+use std::thread;
+use std::time::{Duration, Instant};
+use tokio::sync::{mpsc, watch};
+
+const COMMAND_BACKLOG: usize = 32;
+const OUTPUT_BACKLOG: usize = 128;
+const SHUTDOWN_SLACK: Duration = Duration::from_secs(1);
+
+#[derive(Debug)]
+pub(super) struct ShutdownDeadline;
+
+impl std::fmt::Display for ShutdownDeadline {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("headless shutdown deadline exceeded")
+    }
+}
+
+impl std::error::Error for ShutdownDeadline {}
+
+enum Lifecycle {
+    Stopping(Instant),
+    Worker(Result<()>),
+    Printer(io::Result<()>),
+}
+
+#[derive(Clone)]
+pub(super) struct Stop {
+    reason: watch::Sender<Option<ShutdownReason>>,
+    notices: sync::Sender<Lifecycle>,
+    output_failed: Arc<AtomicBool>,
+}
+
+impl Stop {
+    pub(super) fn request(&self, reason: ShutdownReason) {
+        if reason == ShutdownReason::OutputFailed {
+            self.output_failed.store(true, Ordering::Relaxed);
+        }
+        if self.reason.send_if_modified(|current| {
+            if current.is_some() {
+                return false;
+            }
+            *current = Some(reason);
+            true
+        }) {
+            let _ = self.notices.send(Lifecycle::Stopping(Instant::now()));
+        }
+    }
+
+    pub(super) async fn wait(&self) -> ShutdownReason {
+        let mut changes = self.reason.subscribe();
+        loop {
+            if let Some(reason) = *changes.borrow_and_update() {
+                return reason;
+            }
+            let _ = changes.changed().await;
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct ProtocolOutput {
+    lines: mpsc::Sender<String>,
+    pub(super) stop: Stop,
+}
+
+impl ProtocolOutput {
+    pub(super) fn send(&self, line: String) {
+        if self.lines.try_send(line).is_err() {
+            self.stop.request(ShutdownReason::OutputFailed);
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn for_test() -> (Self, mpsc::Receiver<String>) {
+        let (lines, rx) = mpsc::channel(OUTPUT_BACKLOG);
+        let stop =
+            Stop { reason: watch::channel(None).0, notices: sync::channel().0, output_failed: Default::default() };
+        (Self { lines, stop }, rx)
+    }
+}
+
+pub(super) enum CommandLine {
+    Text(String),
+    TooLong,
+    InvalidUtf8,
+}
+
+fn read_command(input: &mut impl BufRead) -> io::Result<Option<CommandLine>> {
+    let mut line = Vec::new();
+    let mut too_long = false;
+    loop {
+        let bytes = input.fill_buf()?;
+        if bytes.is_empty() {
+            if line.is_empty() && !too_long {
+                return Ok(None);
+            }
+            break;
+        }
+        let newline = bytes.iter().position(|&byte| byte == b'\n');
+        let data = newline.unwrap_or(bytes.len());
+        if !too_long && line.len() + data <= MAX_LINE_BYTES {
+            line.extend_from_slice(&bytes[..data]);
+        } else {
+            too_long = true;
+        }
+        input.consume(data + usize::from(newline.is_some()));
+        if newline.is_some() {
+            break;
+        }
+    }
+
+    if too_long {
+        return Ok(Some(CommandLine::TooLong));
+    }
+    Ok(Some(match String::from_utf8(line) {
+        Ok(line) => CommandLine::Text(line),
+        Err(_) => CommandLine::InvalidUtf8,
+    }))
+}
+
+pub(super) fn run_with<F: Future<Output = Result<()>>>(
+    mut input: impl BufRead + Send + 'static,
+    mut output: impl Write + Send + 'static,
+    worker: impl FnOnce(mpsc::Receiver<CommandLine>, ProtocolOutput) -> F + Send + 'static,
+) -> Result<()> {
+    let (lines, mut printer_rx) = mpsc::channel::<String>(OUTPUT_BACKLOG);
+    let (cmd_tx, cmd_rx) = mpsc::channel(COMMAND_BACKLOG);
+    let (notices, lifecycle) = sync::channel();
+    let stop = Stop { reason: watch::channel(None).0, notices: notices.clone(), output_failed: Default::default() };
+    let protocol = ProtocolOutput { lines, stop: stop.clone() };
+
+    let printer_stop = stop.clone();
+    let printer = thread::Builder::new().name("headless-out".into()).spawn(move || {
+        let result = (|| {
+            while let Some(line) = printer_rx.blocking_recv() {
+                writeln!(output, "{line}")?;
+                output.flush()?;
+            }
+            Ok(())
+        })();
+        if result.is_err() {
+            printer_stop.request(ShutdownReason::OutputFailed);
+        }
+        let _ = printer_stop.notices.send(Lifecycle::Printer(result));
+    })?;
+
+    let input_stop = stop.clone();
+    // An OS pipe read cannot be cancelled portably. The reader owns only
+    // stdin and a bounded channel, and exits with the process.
+    thread::Builder::new().name("headless-in".into()).spawn(move || loop {
+        match read_command(&mut input) {
+            Ok(Some(line)) if !cmd_tx.is_closed() => {
+                if cmd_tx.blocking_send(line).is_err() {
+                    return;
+                }
+            }
+            Ok(Some(_)) => return,
+            Ok(None) => {
+                input_stop.request(ShutdownReason::Eof);
+                return;
+            }
+            Err(_) => {
+                input_stop.request(ShutdownReason::InputFailed);
+                return;
+            }
+        }
+    })?;
+
+    let node = thread::Builder::new().name("witchat-headless".into()).spawn(move || {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
+            let result = runtime.block_on(worker(cmd_rx, protocol));
+            runtime.shutdown_timeout(SHUTDOWN_SLACK);
+            result
+        }))
+        .unwrap_or_else(|_| Err(anyhow::anyhow!("headless worker panicked")));
+        let _ = notices.send(Lifecycle::Worker(result));
+    })?;
+
+    let mut deadline: Option<Instant> = None;
+    let mut worker_result = None;
+    let mut printer_result = None;
+    while worker_result.is_none() || printer_result.is_none() {
+        let notice = match deadline {
+            None => lifecycle.recv().context("headless supervision disconnected")?,
+            Some(at) => {
+                lifecycle.recv_timeout(at.saturating_duration_since(Instant::now())).map_err(|err| match err {
+                    sync::RecvTimeoutError::Timeout => anyhow::Error::new(ShutdownDeadline),
+                    sync::RecvTimeoutError::Disconnected => anyhow::anyhow!("headless supervision disconnected"),
+                })?
+            }
+        };
+        match notice {
+            Lifecycle::Stopping(started) => {
+                deadline.get_or_insert(started + STOP_WAIT + SHUTDOWN_SLACK);
+            }
+            Lifecycle::Worker(result) => {
+                worker_result = Some(result);
+                deadline.get_or_insert_with(|| Instant::now() + SHUTDOWN_SLACK);
+            }
+            Lifecycle::Printer(result) => printer_result = Some(result),
+        }
+    }
+    node.join().map_err(|_| anyhow::anyhow!("headless worker panicked"))?;
+    printer.join().map_err(|_| anyhow::anyhow!("headless output panicked"))?;
+    worker_result.expect("worker reported completion")?;
+    printer_result.expect("printer reported completion").context("headless output failed")?;
+    anyhow::ensure!(!stop.output_failed.load(Ordering::Relaxed), "headless output unavailable");
+    anyhow::ensure!(*stop.reason.borrow() != Some(ShutdownReason::InputFailed), "headless input failed");
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oversized_and_invalid_lines_leave_the_next_command_intact() {
+        let mut bytes = vec![b'x'; MAX_LINE_BYTES * 4];
+        bytes.extend_from_slice(b"\n\xff\n{}\n");
+        let mut input = io::BufReader::with_capacity(17, bytes.as_slice());
+        assert!(matches!(read_command(&mut input).unwrap(), Some(CommandLine::TooLong)));
+        assert!(matches!(read_command(&mut input).unwrap(), Some(CommandLine::InvalidUtf8)));
+        assert!(matches!(read_command(&mut input).unwrap(), Some(CommandLine::Text(line)) if line == "{}"));
+        assert!(read_command(&mut input).unwrap().is_none());
+    }
+}

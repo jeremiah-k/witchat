@@ -99,7 +99,18 @@ pub fn encode(packet: &Packet, do_padding: bool) -> Option<Vec<u8>> {
     let mut payload = packet.payload.clone();
     let mut is_compressed = false;
     let mut original_payload_size = None;
-    if compression::should_compress(&payload) {
+    // Re-encode of a decoded packet: reuse the originator's wire bytes (see
+    // `WirePayload`). DEFLATE output is not canonical and clients use
+    // different encoders, so re-compressing can change the preimage a
+    // signature covers, and a relay re-encode on TTL decrement must not
+    // substitute its own encoding.
+    if let Some(wire) = &packet.wire_payload {
+        if wire.compressed {
+            payload = wire.bytes.clone();
+            original_payload_size = Some(packet.payload.len());
+            is_compressed = true;
+        }
+    } else if compression::should_compress(&payload) {
         let max_representable = if version == 2 { u32::MAX as usize } else { u16::MAX as usize };
         if payload.len() <= max_representable {
             if let Some(compressed) = compression::compress(&payload) {
@@ -265,6 +276,7 @@ fn decode_core(raw: &[u8]) -> Option<Packet> {
     };
 
     let max_payload = payload_limits::max_payload_bytes(type_id);
+    let wire_payload;
     let payload = if is_compressed {
         let length_field_bytes = length_field_size(version);
         if payload_length < length_field_bytes {
@@ -279,11 +291,17 @@ fn decode_core(raw: &[u8]) -> Option<Packet> {
             return None;
         }
         let compressed = r.read_exact(compressed_size)?;
+        // Keep the originator's compressed bytes so re-encodes and signature
+        // preimages reuse them (`WirePayload`).
+        wire_payload = Some(crate::packet::WirePayload { bytes: compressed.to_vec(), compressed: true });
         compression::decompress(compressed, original_size)?
     } else {
         if payload_length > max_payload {
             return None;
         }
+        // Uncompressed on the wire: mark it so re-encodes keep it that way
+        // even when the local policy would compress (`WirePayload`).
+        wire_payload = Some(crate::packet::WirePayload { bytes: Vec::new(), compressed: false });
         r.read_exact(payload_length)?.to_vec()
     };
 
@@ -296,7 +314,19 @@ fn decode_core(raw: &[u8]) -> Option<Packet> {
         None
     };
 
-    Some(Packet { version, type_id, sender_id, recipient_id, timestamp, payload, signature, ttl, route, is_rsr })
+    Some(Packet {
+        version,
+        type_id,
+        sender_id,
+        recipient_id,
+        timestamp,
+        payload,
+        signature,
+        ttl,
+        route,
+        is_rsr,
+        wire_payload,
+    })
 }
 
 pub fn fixed_id(bytes: &[u8]) -> [u8; SENDER_ID_SIZE] {

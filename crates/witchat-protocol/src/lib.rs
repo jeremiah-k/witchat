@@ -36,7 +36,7 @@ pub use fragment::{split_packet, Fragment, FragmentAssembler};
 pub use message::ChatMessage;
 pub use message_type::{MessageType, NoisePayloadType};
 pub use notify_stream::NotificationStreamAssembler;
-pub use packet::Packet;
+pub use packet::{Packet, WirePayload};
 pub use peer_id::{fingerprint_hex, format_fingerprint, PeerId};
 pub use peer_state::AuthenticatedPeerState;
 pub use prekey_bundle::{Prekey, PrekeyBundle};

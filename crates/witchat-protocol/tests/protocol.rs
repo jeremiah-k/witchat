@@ -31,6 +31,7 @@ fn v1_packet_roundtrip() {
         ttl: 3,
         route: None,
         is_rsr: false,
+        wire_payload: None,
     };
     let encoded = packet.encode(true).expect("encode");
     let decoded = Packet::decode(&encoded).expect("decode");
@@ -79,6 +80,7 @@ fn v2_route_roundtrip() {
         ttl: 6,
         route: Some(route.to_vec()),
         is_rsr: false,
+        wire_payload: None,
     };
     let encoded = packet.encode(false).unwrap();
     assert_ne!(encoded[FLAGS_OFFSET] & FLAG_HAS_ROUTE, 0);
@@ -101,6 +103,7 @@ fn v1_packet_ignores_route_on_encode() {
         ttl: 6,
         route: Some(route.to_vec()),
         is_rsr: false,
+        wire_payload: None,
     };
     let encoded = packet.encode(false).unwrap();
     assert_eq!(encoded[FLAGS_OFFSET] & FLAG_HAS_ROUTE, 0);
@@ -228,6 +231,7 @@ fn fragments_fit_the_link_and_get_fresh_ids() {
         ttl: 7,
         route: None,
         is_rsr: false,
+        wire_payload: None,
     };
     let full = packet.encode(false).unwrap().len();
     let chunk = chunk_for_link(Some(244), full);
@@ -257,6 +261,7 @@ fn fragment_split_and_reassemble() {
         ttl: 3,
         route: None,
         is_rsr: false,
+        wire_payload: None,
     };
     let parts = split_packet(&packet, Some(128)).unwrap();
     assert!(parts.len() > 1);
@@ -315,6 +320,7 @@ fn compressed_payload_roundtrip() {
         ttl: 7,
         route: Some(vec![sender("0101010101010101"), sender("0202020202020202")]),
         is_rsr: false,
+        wire_payload: None,
     };
     let encoded = packet.encode(false).unwrap();
     let decoded = Packet::decode(&encoded).unwrap();

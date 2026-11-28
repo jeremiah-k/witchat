@@ -52,6 +52,10 @@ impl Stop {
         }
     }
 
+    pub(super) fn reason(&self) -> Option<ShutdownReason> {
+        *self.reason.borrow()
+    }
+
     pub(super) async fn wait(&self) -> ShutdownReason {
         let mut changes = self.reason.subscribe();
         loop {
@@ -173,13 +177,14 @@ pub(super) fn run_with<F: Future<Output = Result<()>>>(
     })?;
 
     let node = thread::Builder::new().name("witchat-headless".into()).spawn(move || {
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let result = (|| {
             let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
-            let result = runtime.block_on(worker(cmd_rx, protocol));
+            let result =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| runtime.block_on(worker(cmd_rx, protocol))))
+                    .unwrap_or_else(|_| Err(anyhow::anyhow!("headless worker panicked")));
             runtime.shutdown_timeout(SHUTDOWN_SLACK);
             result
-        }))
-        .unwrap_or_else(|_| Err(anyhow::anyhow!("headless worker panicked")));
+        })();
         let _ = notices.send(Lifecycle::Worker(result));
     })?;
 
@@ -229,5 +234,45 @@ mod tests {
         assert!(matches!(read_command(&mut input).unwrap(), Some(CommandLine::InvalidUtf8)));
         assert!(matches!(read_command(&mut input).unwrap(), Some(CommandLine::Text(line)) if line == "{}"));
         assert!(read_command(&mut input).unwrap().is_none());
+    }
+
+    #[test]
+    fn stalled_stdout_cannot_hold_the_supervisor_past_shutdown() {
+        struct StalledOutput {
+            release: sync::Receiver<()>,
+            exited: sync::Sender<()>,
+        }
+
+        impl Write for StalledOutput {
+            fn write(&mut self, _bytes: &[u8]) -> io::Result<usize> {
+                let _ = self.release.recv();
+                Err(io::ErrorKind::BrokenPipe.into())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        impl Drop for StalledOutput {
+            fn drop(&mut self) {
+                let _ = self.exited.send(());
+            }
+        }
+
+        let (release, wait) = sync::channel();
+        let (exited, done) = sync::channel();
+        let result = run_with(
+            io::Cursor::new(Vec::new()),
+            StalledOutput { release: wait, exited },
+            |_commands, output| async move {
+                output.send("hello".into());
+                assert_eq!(output.stop.wait().await, ShutdownReason::Eof);
+                Ok(())
+            },
+        );
+        let _ = release.send(());
+        done.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(result.unwrap_err().is::<ShutdownDeadline>());
     }
 }

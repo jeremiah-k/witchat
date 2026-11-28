@@ -35,7 +35,8 @@ Router-level dedup and fragment tables keep their existing caps.
 - `hello` — first line. `protocol`, `app_version`, `node` (`peer_id`, `nickname`),
   `identity` path, `advertise`.
 - `radio_state` — on adapter/role/link change, on demand, and every 30 s.
-  `ready` (working radio), `reason` (failure detail or null), `advertising`,
+  `ready` (working radio), `reason` (adapter info or failure detail, null when
+  nothing to report), `advertising`,
   `links`, `link_ids`, `neighbors` (distinct peers reachable on live links),
   and `stats`: `frames_in`, `messages_in`, `relay_scheduled`,
   `relay_cancelled`, `dedup_drops`, `channel_lagged`, `sends_admitted`,

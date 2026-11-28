@@ -151,6 +151,8 @@ fn main() -> Result<()> {
         log_dir = %log_dir.display(),
         mode = if args.relay {
             "relay"
+        } else if args.headless_mesh {
+            "headless"
         } else if args.scan {
             "scan"
         } else if args.geohash.is_some() {

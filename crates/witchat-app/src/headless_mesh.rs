@@ -65,16 +65,28 @@ const STOP_WAIT: Duration = Duration::from_secs(3);
 /// What the headless loop needs from a radio beyond the frame sink: the
 /// lifecycle calls it makes directly. The real radio is [`BleCentral`];
 /// tests drive a fake.
-pub(crate) trait HeadlessRadio: FrameSink {
+trait HeadlessRadio: FrameSink {
     /// Release the radio; returns the ids the OS still holds afterwards.
     fn release(&self) -> impl Future<Output = Vec<String>> + Send;
+    /// Read authoritative link and scan state after losing events.
+    fn snapshot(&self) -> impl Future<Output = RadioSnapshot> + Send;
     /// Drop an outbound link that duplicates a newer one to the same peer.
     fn retire(&self, id: &str) -> impl Future<Output = bool> + Send;
+}
+
+#[derive(Default)]
+struct RadioSnapshot {
+    scan_status: Option<(bool, String)>,
+    writable: Vec<String>,
 }
 
 impl HeadlessRadio for BleCentral {
     async fn release(&self) -> Vec<String> {
         BleCentral::shutdown(self).await
+    }
+
+    async fn snapshot(&self) -> RadioSnapshot {
+        RadioSnapshot { scan_status: self.scan_status(), writable: self.writable_links().await }
     }
 
     async fn retire(&self, id: &str) -> bool {
@@ -136,6 +148,7 @@ pub(crate) struct RadioStartup {
     pub ready: bool,
     pub advertising: bool,
     pub reason: Option<String>,
+    pub advertising_error: Option<String>,
 }
 
 /// Mutable node state. The loop keeps the channels as locals so the
@@ -149,6 +162,7 @@ struct Node<S: HeadlessRadio> {
     ready: bool,
     reason: Option<String>,
     advertising: bool,
+    advertising_error: Option<String>,
     stats: HeadlessStats,
     inflight: usize,
     pending_keys: HashMap<String, String>,
@@ -182,8 +196,9 @@ impl<S: HeadlessRadio> Node<S> {
         self.emit(json!({
             "type": "radio_state",
             "ready": self.ready,
-            "reason": self.reason,
+            "reason": self.reason.as_ref().or(self.advertising_error.as_ref()),
             "advertising": self.advertising,
+            "advertising_error": self.advertising_error,
             "links": link_count,
             "link_ids": link_ids,
             "neighbors": neighbors,
@@ -270,7 +285,13 @@ impl<S: HeadlessRadio> Node<S> {
     }
 
     fn bind_link(&mut self, link: &str, peer: &str) {
-        let retire = self.out.links().bind(link, peer);
+        let retire = {
+            let mut links = self.out.links();
+            if links.peer_of(link) == Some(peer) || !links.views().iter().any(|view| view.id == link) {
+                return;
+            }
+            links.bind(link, peer)
+        };
         let central = self.out.central().cloned();
         for old in retire {
             self.out.links().down(&old);
@@ -282,6 +303,40 @@ impl<S: HeadlessRadio> Node<S> {
                 });
             }
         }
+        self.radio_state();
+    }
+
+    fn sync_links(&self, known: &[String], reset_bindings: bool) {
+        let mut links = self.out.links();
+        if reset_bindings {
+            *links = Default::default();
+        }
+        let retired: Vec<_> = links
+            .views()
+            .iter()
+            .filter(|view| !known.iter().any(|id| id == view.id))
+            .map(|view| view.id.to_string())
+            .collect();
+        for id in retired {
+            links.down(&id);
+        }
+        for id in known {
+            if !links.views().iter().any(|view| view.id == id) {
+                links.up(id, Instant::now());
+            }
+        }
+    }
+
+    async fn recover_lagged_state(&mut self) {
+        let snapshot = match self.out.central() {
+            Some(radio) => radio.snapshot().await,
+            None => RadioSnapshot::default(),
+        };
+        self.sync_links(&snapshot.writable, true);
+        let (ready, detail) = snapshot.scan_status.unwrap_or_else(|| (false, "BLE state unavailable".into()));
+        self.ready = ready;
+        self.reason = (!ready).then_some(detail);
+        self.radio_state();
     }
 
     fn clear_links(&mut self) {
@@ -293,10 +348,7 @@ impl<S: HeadlessRadio> Node<S> {
 
     fn on_ble(&mut self, event: BleEvent) {
         match event {
-            BleEvent::Adapter(info) => {
-                self.reason = Some(info);
-                self.radio_state();
-            }
+            BleEvent::Adapter(_) => {}
             BleEvent::Radio { ready, detail } => {
                 self.ready = ready;
                 self.reason = (!ready).then_some(detail);
@@ -305,7 +357,11 @@ impl<S: HeadlessRadio> Node<S> {
                 }
                 self.radio_state();
             }
-            BleEvent::PeerFound { .. } | BleEvent::Report(_) => {}
+            BleEvent::PeerFound { .. } => {}
+            BleEvent::Report(report) => {
+                let ids: Vec<_> = report.links.into_iter().map(|link| link.id).collect();
+                self.sync_links(&ids, false);
+            }
             BleEvent::Connected { id, .. } => {
                 self.out.links().up(&id, Instant::now());
                 self.send_announce();
@@ -560,6 +616,7 @@ async fn run_node<S: HeadlessRadio>(
         ready: startup.ready,
         reason: startup.reason,
         advertising: startup.advertising,
+        advertising_error: startup.advertising_error,
         stats: HeadlessStats::default(),
         inflight: 0,
         pending_keys: HashMap::new(),
@@ -610,9 +667,15 @@ async fn run_node<S: HeadlessRadio>(
                 Ok(event) => node.on_ble(event),
                 Err(broadcast::error::RecvError::Lagged(n)) => {
                     node.stats.channel_lagged += n;
-                    node.radio_state();
+                    node.recover_lagged_state().await;
                 }
-                Err(broadcast::error::RecvError::Closed) => events = None,
+                Err(broadcast::error::RecvError::Closed) => {
+                    events = None;
+                    node.ready = false;
+                    node.reason = Some("BLE observation stream closed".into());
+                    node.clear_links();
+                    node.radio_state();
+                },
             },
             line = cmd_rx.recv() => match line {
                 Some(CommandLine::Text(line)) => node.handle_line(&line),
@@ -683,7 +746,12 @@ async fn node_process(
     let Ok(mut central) = BleCentral::connect_adapter().await else {
         let _ = run_node(
             identity,
-            RadioStartup { ready: false, advertising: false, reason: Some("no Bluetooth adapter".into()) },
+            RadioStartup {
+                ready: false,
+                advertising: false,
+                reason: Some("no Bluetooth adapter".into()),
+                advertising_error: None,
+            },
             None::<Arc<BleCentral>>,
             None,
             cmd_rx,
@@ -715,7 +783,12 @@ async fn node_process(
     };
     let _ = run_node(
         identity,
-        RadioStartup { ready: false, advertising, reason },
+        RadioStartup {
+            ready: false,
+            advertising,
+            reason: Some("waiting for BLE scan".into()),
+            advertising_error: reason,
+        },
         Some(scan.clone()),
         Some(events),
         cmd_rx,
@@ -858,6 +931,10 @@ mod tests {
     }
 
     impl HeadlessRadio for FakeRadio {
+        async fn snapshot(&self) -> RadioSnapshot {
+            RadioSnapshot::default()
+        }
+
         async fn release(&self) -> Vec<String> {
             self.state.lock().unwrap().released = true;
             Vec::new()
@@ -926,7 +1003,7 @@ mod tests {
         let events = radio.events();
         let task: tokio::task::JoinHandle<ShutdownReason> = tokio::spawn(run_node(
             Identity::generate("headless-node"),
-            RadioStartup { ready: true, advertising: false, reason: None },
+            RadioStartup { ready: true, advertising: false, reason: None, advertising_error: None },
             Some(radio.clone()),
             Some(events),
             cmd_rx,
@@ -1306,6 +1383,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn announce_binding_updates_neighbor_count_immediately() {
+        let mut h = harness(&[LINK_OUT, LINK_IN]).await;
+        h.wait_for("radio_state").await;
+        for link in [LINK_OUT, LINK_IN] {
+            h.radio.send_event(BleEvent::Connected { id: link.into(), name: "peer".into() });
+        }
+        h.wait_for_matching("radio_state", |v| v["links"] == 2 && v["neighbors"] == 2).await;
+        for link in [LINK_OUT, LINK_IN] {
+            h.radio.send_event(BleEvent::Frame { from: link.into(), data: h.node.announce_frame() });
+        }
+        h.wait_for_matching("radio_state", |v| v["links"] == 2 && v["neighbors"] == 1).await;
+        h.stop().await;
+    }
+
+    #[tokio::test]
+    async fn lag_discards_stale_links_when_no_snapshot_is_available() {
+        let mut h = harness(&[LINK_OUT]).await;
+        h.wait_for("radio_state").await;
+        h.radio.send_event(BleEvent::Connected { id: LINK_OUT.into(), name: "peer".into() });
+        h.wait_for_matching("radio_state", |v| v["links"] == 1).await;
+        h.radio.send_event(BleEvent::Disconnected(LINK_OUT.into()));
+        for _ in 0..128 {
+            h.radio.send_event(BleEvent::PeerFound { id: "peer".into(), name: "peer".into() });
+        }
+        let state = h.wait_for_matching("radio_state", |v| v["stats"]["channel_lagged"].as_u64().unwrap() > 0).await;
+        assert_eq!(state["links"], 0);
+        assert_eq!(state["ready"], false);
+        assert_eq!(state["reason"], "BLE state unavailable");
+        h.stop().await;
+    }
+
+    #[tokio::test]
     async fn a_down_radio_reports_honest_reasons_and_send_states() {
         let mut h = harness(&[LINK_OUT]).await;
         h.wait_for("radio_state").await;
@@ -1336,7 +1445,7 @@ mod tests {
                 let (results_tx, results_rx) = mpsc::unbounded_channel();
                 run_node(
                     Identity::generate("headless-test"),
-                    RadioStartup { ready: true, advertising: false, reason: None },
+                    RadioStartup { ready: true, advertising: false, reason: None, advertising_error: None },
                     Some(radio.clone()),
                     Some(radio.events()),
                     commands,
@@ -1400,7 +1509,7 @@ mod tests {
         let events = radio.events();
         let task: tokio::task::JoinHandle<ShutdownReason> = tokio::spawn(run_node(
             Identity::generate("headless-node"),
-            RadioStartup { ready: true, advertising: false, reason: None },
+            RadioStartup { ready: true, advertising: false, reason: None, advertising_error: None },
             Some(radio.clone()),
             Some(events),
             cmd_rx,

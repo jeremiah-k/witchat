@@ -38,15 +38,17 @@ Router-level dedup and fragment tables keep their existing caps.
 - `hello` — first line. `protocol`, `app_version`, `node` (`peer_id`, `nickname`),
   `identity` path, `advertise`.
 - `radio_state` — on adapter/role/link change, on demand, and every 30 s.
-  `ready` (working radio), `reason` (adapter info or failure detail, null when
-  nothing to report), `advertising`,
-  `links`, `link_ids`, `neighbors` (distinct peers reachable on live links),
+  `ready` (scan startup confirmed), `reason` (current status or failure detail),
+  `advertising`, `advertising_error` (peripheral setup failure or null),
+  `links`, `link_ids`, `neighbors` (bound peers plus unbound writable links),
   and `stats`: `frames_in`, `messages_in`, `relay_scheduled`,
   `relay_cancelled`, `dedup_drops`, `channel_lagged`, `sends_admitted`,
   `sends_sent_local`, `sends_partial`, `sends_uncertain`, `sends_no_link`,
   `sends_refused`, `outbound_drops`.
   A working idle radio and a controller or registration failure differ in
-  `ready`/`reason`; overflow and refused work are counted, not hidden.
+  `ready`/`reason`; advertising setup errors survive scan recovery.
+  After dropped observations, the node refreshes scan and writable-link data
+  and relearns peer bindings from signed announces.
 - `message` — one public text received.
 - `send_result` — one per send, see below.
 - `goodbye` — last line: `reason` (`eof`, `requested`, `interrupt`, `input_failed`, `output_failed`),
@@ -116,8 +118,9 @@ original request active. A send that entered the lane carries its message
 The evidence for `sent_local` comes from native write or notify completion
 on the same writer generation for every frame. A reconnect at the same address
 has a new generation. On Linux the peripheral writer is BlueZ's shared
-notification session. It reports local D-Bus submission and cannot identify
-which phone received a notification. Public broadcast has no recipient
+notification session. It uses 20-byte notifications to accommodate
+subscribers whose negotiated MTU is unknown. It reports local D-Bus
+submission and cannot identify which phone received a notification. Public broadcast has no recipient
 acknowledgement.
 
 Wait for the terminal result for `r-7` before asking the node to stop.

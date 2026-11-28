@@ -33,7 +33,8 @@ impl BleCentral {
         };
         #[cfg(windows)]
         {
-            let ctx = server::Ctx { links: self.links.clone(), events: self.events.clone() };
+            let ctx =
+                server::Ctx { links: self.links.clone(), events: self.events.clone(), assemblers: Default::default() };
             let started = tokio::task::spawn_blocking(move || server::Server::start(service, ctx))
                 .await
                 .map_err(|e| PeripheralError::Other(e.to_string()))??;
@@ -87,6 +88,7 @@ mod server {
     use crate::writer::LINK_QUEUE;
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex as StdMutex};
+    use std::time::{Duration, Instant};
     use tokio::sync::{broadcast, mpsc, Mutex};
     use tracing::{debug, info, warn};
     use uuid::Uuid;
@@ -108,6 +110,7 @@ mod server {
     pub(crate) struct Ctx {
         pub links: Arc<Mutex<HashMap<String, Link>>>,
         pub events: broadcast::Sender<BleEvent>,
+        pub assemblers: StdMutex<HashMap<String, (Instant, NotificationStreamAssembler)>>,
     }
 
     /// Keeps the WinRT objects alive; dropping it stops advertising.
@@ -274,7 +277,6 @@ mod server {
     /// then reassemble: a frame may span several writes. A phone whose link
     /// was dropped as silent is linked again here.
     fn on_write(ctx: Arc<Ctx>) -> TypedEventHandler<GattLocalCharacteristic, GattWriteRequestedEventArgs> {
-        let assemblers: StdMutex<HashMap<String, NotificationStreamAssembler>> = StdMutex::new(HashMap::new());
         TypedEventHandler::new(
             move |sender: windows::core::Ref<GattLocalCharacteristic>,
                   args: windows::core::Ref<GattWriteRequestedEventArgs>| {
@@ -300,8 +302,16 @@ mod server {
                     }
                 }
                 let frames = {
-                    let mut map = assemblers.lock().unwrap_or_else(|p| p.into_inner());
-                    map.entry(from.clone()).or_default().append(&data).frames
+                    let mut map = ctx.assemblers.lock().unwrap_or_else(|p| p.into_inner());
+                    let now = Instant::now();
+                    map.retain(|_, (seen, _)| now.duration_since(*seen) < Duration::from_secs(1));
+                    if !map.contains_key(&from) && map.len() >= 16 {
+                        let _ = ctx.events.send(BleEvent::Error("incoming BLE stream capacity exhausted".into()));
+                        return Ok(());
+                    }
+                    let (seen, stream) = map.entry(from.clone()).or_insert_with(|| (now, Default::default()));
+                    *seen = now;
+                    stream.append(&data).frames
                 };
                 for data in frames {
                     debug!(%from, bytes = data.len(), "frame from inbound link");
@@ -344,6 +354,7 @@ mod server {
             links.keys().filter(|id| id.starts_with("in:") && !current.contains_key(*id)).cloned().collect();
         for id in gone {
             links.remove(&id);
+            ctx.assemblers.lock().unwrap_or_else(|p| p.into_inner()).remove(&id);
             info!(%id, "phone unsubscribed from our GATT server");
             let _ = ctx.events.send(BleEvent::Disconnected(id));
         }
@@ -369,6 +380,7 @@ mod server {
         ctx: Arc<Ctx>,
     ) -> mpsc::Sender<WriteFrame> {
         let (tx, mut rx) = mpsc::channel::<WriteFrame>(LINK_QUEUE);
+        let current = tx.downgrade();
         let spawned = std::thread::Builder::new().name(format!("witchat-notify-{id}")).spawn(move || {
             while let Some(frame) = rx.blocking_recv() {
                 // Phones reassemble a notification stream, so a frame larger
@@ -380,8 +392,12 @@ mod server {
                         Ok(GattCommunicationStatus::Success) => {}
                         Ok(status) if status == GattCommunicationStatus::Unreachable => {
                             info!(%id, "phone unreachable; dropping inbound link");
-                            ctx.links.blocking_lock().remove(&id);
-                            let _ = ctx.events.send(BleEvent::Disconnected(id.clone()));
+                            let mut links = ctx.links.blocking_lock();
+                            if links.get(&id).is_some_and(|link| link.is_writer(&current)) {
+                                links.remove(&id);
+                                ctx.assemblers.lock().unwrap_or_else(|p| p.into_inner()).remove(&id);
+                                let _ = ctx.events.send(BleEvent::Disconnected(id.clone()));
+                            }
                             return;
                         }
                         Ok(status) => {

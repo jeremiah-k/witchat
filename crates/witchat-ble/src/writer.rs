@@ -41,6 +41,7 @@ pub(crate) fn spawn(
     ctx: WriterCtx,
 ) -> mpsc::Sender<WriteFrame> {
     let (tx, mut rx) = mpsc::channel::<WriteFrame>(LINK_QUEUE);
+    let current = tx.downgrade();
     let reliable = reliable_write_type(&characteristic);
     let fast_ok = characteristic.properties.contains(CharPropFlags::WRITE_WITHOUT_RESPONSE);
     tokio::spawn(async move {
@@ -71,9 +72,12 @@ pub(crate) fn spawn(
             if is_closed_link_error(&msg) {
                 // Expected when a phone walks away; the scan loop reattaches.
                 info!(%id, "BLE link closed by the peer; dropping it");
-                ctx.links.lock().await.remove(&id);
-                ctx.backoff.lock().await.dropped(&id, Instant::now());
-                let _ = ctx.events.send(BleEvent::Disconnected(id.clone()));
+                let mut links = ctx.links.lock().await;
+                if links.get(&id).is_some_and(|link| link.is_writer(&current)) {
+                    links.remove(&id);
+                    ctx.backoff.lock().await.dropped(&id, Instant::now());
+                    let _ = ctx.events.send(BleEvent::Disconnected(id.clone()));
+                }
                 peer_closed = true;
                 break;
             }
@@ -84,7 +88,7 @@ pub(crate) fn spawn(
                 let _ = ctx.events.send(BleEvent::Error(explain_write_error(&id, &msg)));
             }
         }
-        if !peer_closed {
+        if !peer_closed && !ctx.links.lock().await.contains_key(&id) {
             // The link was removed on our side; do not leave the phone's
             // connection half open.
             let _ = peripheral.disconnect().await;

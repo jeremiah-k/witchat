@@ -1,55 +1,12 @@
-//! Linux peripheral role: the bitchat GATT service published through
-//! BlueZ (`GattManager1`) and advertised with `LEAdvertisingManager1`.
-//!
-//! BlueZ sends a notification to every subscribed phone at once, so all
-//! phones that connected in share one link, `in:bluez`, alive while anyone
-//! is subscribed. Writes still name their sender and are reassembled per
-//! phone. Notifications are cut to the smallest payload any of them has
-//! negotiated; phones reassemble the notification stream.
-
-use std::collections::HashMap;
-use std::time::{Duration, Instant};
-
-/// A phone that stopped writing this long ago no longer limits chunk size.
-const MTU_STALE: Duration = Duration::from_secs(120);
-/// ATT default MTU (23) minus the 3-byte notification header.
-const DEFAULT_PAYLOAD: usize = 20;
-
-/// Per-phone negotiated ATT MTU, as reported with each write.
-#[derive(Default)]
-pub(crate) struct MtuTable {
-    seen: HashMap<String, (u16, Instant)>,
-}
-
-impl MtuTable {
-    /// Records a write; true when this phone was not known yet.
-    pub(crate) fn record(&mut self, phone: &str, mtu: u16, now: Instant) -> bool {
-        self.seen.retain(|_, (_, at)| now.duration_since(*at) < MTU_STALE);
-        self.seen.insert(phone.to_string(), (mtu, now)).is_none()
-    }
-
-    /// Largest notification payload every recent phone can take.
-    pub(crate) fn payload(&self) -> usize {
-        self.seen
-            .values()
-            .map(|(mtu, _)| usize::from(*mtu).saturating_sub(3))
-            .min()
-            .unwrap_or(DEFAULT_PAYLOAD)
-            .max(DEFAULT_PAYLOAD)
-    }
-
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    pub(crate) fn clear(&mut self) {
-        self.seen.clear();
-    }
-}
+//! BlueZ presents one notification session for all subscribers. Incoming
+//! writes name the device, but subscribing clients and their MTUs are not
+//! individually visible to this notification API.
 
 #[cfg(target_os = "linux")]
 pub(crate) use server::{start, Ctx, Server};
 
 #[cfg(target_os = "linux")]
 mod server {
-    use super::MtuTable;
     use crate::central::{BleEvent, Link};
     use crate::link_limit::LinkLimit;
     use crate::peripheral::PeripheralError;
@@ -61,19 +18,35 @@ mod server {
         CharacteristicNotifyMethod, CharacteristicRead, CharacteristicWrite, CharacteristicWriteMethod,
         CharacteristicWriteRequest, Service,
     };
-    use bluer::{ErrorKind, Session};
-    use futures::FutureExt;
+    use bluer::{Adapter, Address, DeviceEvent, DeviceProperty, ErrorKind, Session};
+    use futures::{FutureExt, StreamExt};
     use std::collections::HashMap;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, Mutex as StdMutex};
-    use std::time::Instant;
     use tokio::sync::{broadcast, mpsc, Mutex};
+    use tokio::task::AbortHandle;
     use tracing::{debug, info, warn};
     use uuid::Uuid;
     use witchat_protocol::constants::CHARACTERISTIC_UUID;
     use witchat_protocol::NotificationStreamAssembler;
 
     const SHARED_LINK: &str = "in:bluez";
+    /// ATT default MTU (23) minus the three-byte notification header. A
+    /// subscriber that has never written can still be using this minimum.
+    const NOTIFICATION_PAYLOAD: usize = 20;
+    const MAX_INCOMING_STREAMS: usize = 16;
+
+    struct PeerStream {
+        generation: u64,
+        stream: NotificationStreamAssembler,
+        disconnect_watch: AbortHandle,
+    }
+
+    impl Drop for PeerStream {
+        fn drop(&mut self) {
+            self.disconnect_watch.abort();
+        }
+    }
 
     pub(crate) struct Ctx {
         pub links: Arc<Mutex<HashMap<String, Link>>>,
@@ -95,9 +68,9 @@ mod server {
 
     struct Shared {
         ctx: Ctx,
-        assemblers: StdMutex<HashMap<String, NotificationStreamAssembler>>,
-        mtus: StdMutex<MtuTable>,
-        payload: Arc<AtomicUsize>,
+        adapter: Adapter,
+        assemblers: StdMutex<HashMap<Address, PeerStream>>,
+        next_generation: AtomicU64,
     }
 
     fn bluez(what: &'static str) -> impl Fn(bluer::Error) -> PeripheralError {
@@ -119,9 +92,9 @@ mod server {
         }
         let shared = Arc::new(Shared {
             ctx,
+            adapter: adapter.clone(),
             assemblers: StdMutex::new(HashMap::new()),
-            mtus: StdMutex::new(MtuTable::default()),
-            payload: Arc::new(AtomicUsize::new(super::DEFAULT_PAYLOAD)),
+            next_generation: AtomicU64::new(0),
         });
         let application = Application {
             services: vec![Service {
@@ -178,34 +151,70 @@ mod server {
     }
 
     impl Shared {
-        fn on_write(&self, value: Vec<u8>, request: &CharacteristicWriteRequest) {
-            let from = format!("in:{}", request.device_address.to_string().to_ascii_uppercase());
-            let new_phone = {
-                let mut mtus = self.mtus.lock().unwrap_or_else(|p| p.into_inner());
-                let new_phone = mtus.record(&from, request.mtu, Instant::now());
-                self.payload.store(mtus.payload(), Ordering::Relaxed);
-                new_phone
-            };
-            if new_phone {
-                info!(%from, mtu = request.mtu, "phone writing to our GATT server");
-                // Phones list us once they hear an announce; this asks for one now.
-                let _ = self.ctx.events.send(BleEvent::Connected { name: from.clone(), id: from.clone() });
-            }
+        fn on_write(self: &Arc<Self>, value: Vec<u8>, request: &CharacteristicWriteRequest) {
+            let address = request.device_address;
+            let from = format!("in:{}", address.to_string().to_ascii_uppercase());
             let frames = {
                 let mut map = self.assemblers.lock().unwrap_or_else(|p| p.into_inner());
-                map.entry(from.clone()).or_default().append(&value).frames
+                if !map.contains_key(&address) && map.len() >= MAX_INCOMING_STREAMS {
+                    let _ = self.ctx.events.send(BleEvent::Error("incoming BLE stream capacity exhausted".into()));
+                    return;
+                }
+                let stream = match map.entry(address) {
+                    std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        let Some(stream) = self.watch_device(address) else { return };
+                        info!(%from, mtu = request.mtu, "phone writing to our GATT server");
+                        entry.insert(stream)
+                    }
+                };
+                stream.stream.append(&value).frames
             };
+            self.emit_frames(&from, frames);
+        }
+
+        fn emit_frames(&self, from: &str, frames: Vec<Vec<u8>>) {
             for data in frames {
                 debug!(%from, bytes = data.len(), "frame from inbound link");
-                let _ = self.ctx.events.send(BleEvent::Frame { from: from.clone(), data });
+                let _ = self.ctx.events.send(BleEvent::Frame { from: from.to_string(), data });
             }
+        }
+
+        fn watch_device(self: &Arc<Self>, address: Address) -> Option<PeerStream> {
+            let device = self.adapter.device(address).ok()?;
+            let generation = self.next_generation.fetch_add(1, Ordering::Relaxed);
+            let weak = Arc::downgrade(self);
+            let watch = tokio::spawn(async move {
+                if let Ok(events) = device.events().await {
+                    if matches!(device.is_connected().await, Ok(true)) {
+                        futures::pin_mut!(events);
+                        while let Some(event) = events.next().await {
+                            if matches!(event, DeviceEvent::PropertyChanged(DeviceProperty::Connected(false))) {
+                                break;
+                            }
+                        }
+                    }
+                }
+                if let Some(shared) = weak.upgrade() {
+                    let mut streams = shared.assemblers.lock().unwrap_or_else(|p| p.into_inner());
+                    if streams.get(&address).is_some_and(|s| s.generation == generation) {
+                        streams.remove(&address);
+                    }
+                }
+            });
+            Some(PeerStream {
+                generation,
+                stream: NotificationStreamAssembler::default(),
+                disconnect_watch: watch.abort_handle(),
+            })
         }
 
         /// BlueZ starts one notify session when the first phone subscribes
         /// and stops it when the last one leaves.
         async fn serve(&self, mut notifier: CharacteristicNotifier) {
             let (tx, mut rx) = mpsc::channel::<WriteFrame>(LINK_QUEUE);
-            let limit = Arc::new(LinkLimit::shared(self.payload.clone()));
+            let current = tx.downgrade();
+            let limit = Arc::new(LinkLimit::unknown());
             self.ctx.links.lock().await.insert(SHARED_LINK.into(), Link::new(tx, limit));
             info!("phone subscribed to our GATT server");
             let _ = self.ctx.events.send(BleEvent::Connected { name: SHARED_LINK.into(), id: SHARED_LINK.into() });
@@ -216,8 +225,7 @@ mod server {
                     _ = &mut stopped => break,
                     frame = rx.recv() => {
                         let Some(frame) = frame else { break };
-                        let max = self.payload.load(Ordering::Relaxed);
-                        for chunk in frame.data.chunks(max) {
+                        for chunk in frame.data.chunks(NOTIFICATION_PAYLOAD) {
                             if let Err(err) = notifier.notify(chunk.to_vec()).await {
                                 warn!(%err, "notification failed; closing inbound link");
                                 break 'session;
@@ -227,32 +235,12 @@ mod server {
                     }
                 }
             }
-            self.ctx.links.lock().await.remove(SHARED_LINK);
-            self.mtus.lock().unwrap_or_else(|p| p.into_inner()).clear();
-            self.assemblers.lock().unwrap_or_else(|p| p.into_inner()).clear();
-            info!("last phone unsubscribed from our GATT server");
-            let _ = self.ctx.events.send(BleEvent::Disconnected(SHARED_LINK.into()));
+            let mut links = self.ctx.links.lock().await;
+            if links.get(SHARED_LINK).is_some_and(|link| link.is_writer(&current)) {
+                links.remove(SHARED_LINK);
+                info!("last phone unsubscribed from our GATT server");
+                let _ = self.ctx.events.send(BleEvent::Disconnected(SHARED_LINK.into()));
+            }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn chunks_fit_the_smallest_recent_phone() {
-        let now = Instant::now();
-        let mut table = MtuTable::default();
-        assert_eq!(table.payload(), DEFAULT_PAYLOAD);
-        assert!(table.record("in:A", 517, now));
-        assert!(!table.record("in:A", 517, now));
-        assert_eq!(table.payload(), 514);
-        assert!(table.record("in:B", 185, now));
-        assert_eq!(table.payload(), 182);
-        table.record("in:A", 517, now + MTU_STALE);
-        assert_eq!(table.payload(), 514, "a phone gone quiet stops limiting");
-        table.record("in:C", 10, now + MTU_STALE);
-        assert_eq!(table.payload(), DEFAULT_PAYLOAD, "never below the ATT default");
     }
 }

@@ -116,7 +116,7 @@ struct Args {
 
     /// Headless public-mesh node for another process to own: versioned
     /// newline-delimited JSON on stdin/stdout, Bluetooth only, no WAN.
-    #[arg(long)]
+    #[arg(long, conflicts_with_all = ["relay", "scan", "geohash", "geo_lab", "qr_lab", "diag", "ble_links", "background"])]
     headless_mesh: bool,
 
     /// With --relay: let the PC sleep as usual. By default a relay holds
@@ -245,4 +245,28 @@ fn claim_radio(mode: &str, background: bool) -> Result<Option<instance::Instance
         return Ok(None);
     }
     anyhow::bail!(message)
+}
+
+#[cfg(test)]
+mod mode_tests {
+    use super::*;
+
+    #[test]
+    fn headless_rejects_other_modes_before_startup() {
+        for mode in [
+            "--relay",
+            "--scan",
+            "--geohash=abc",
+            "--geo-lab=abc",
+            "--qr-lab=mine",
+            "--diag",
+            "--ble-links",
+            "--background",
+        ] {
+            let error = Args::try_parse_from(["witchat", "--headless-mesh", mode]).unwrap_err();
+            assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
+        }
+        assert!(Args::try_parse_from(["witchat", "--headless-mesh", "--no-advertise", "--low-power", "--nick=bridge"])
+            .is_ok());
+    }
 }

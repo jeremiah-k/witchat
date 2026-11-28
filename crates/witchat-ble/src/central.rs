@@ -193,6 +193,10 @@ impl Link {
         }
     }
 
+    pub(crate) fn is_writer(&self, writer: &mpsc::WeakSender<WriteFrame>) -> bool {
+        writer.upgrade().is_some_and(|sender| self.tx.same_channel(&sender))
+    }
+
     fn entry(&self, id: &str) -> LinkEntry {
         LinkEntry {
             id: id.to_string(),
@@ -253,6 +257,7 @@ pub struct BleCentral {
     /// Phones that timed out on a connection Windows already held.
     jammed: Mutex<DenialWatch>,
     scan_alive: AtomicBool,
+    scan_status: std::sync::Mutex<Option<(bool, String)>>,
     low_power: AtomicBool,
     /// Set by [`Self::shutdown`]: no more scanning or attaching.
     stopping: AtomicBool,
@@ -292,6 +297,7 @@ impl BleCentral {
             stalls: Mutex::new(DenialWatch::needing(STALLED_PHONES)),
             jammed: Mutex::new(DenialWatch::needing(1)),
             scan_alive: AtomicBool::new(false),
+            scan_status: Default::default(),
             low_power: AtomicBool::new(false),
             stopping: AtomicBool::new(false),
             events,
@@ -360,6 +366,21 @@ impl BleCentral {
         self.start_scan_now().await.map_err(|e| explain_scan_error(&e))
     }
 
+    fn publish_scan_status(&self, ready: bool, detail: String) {
+        *self.scan_status.lock().unwrap_or_else(|poison| poison.into_inner()) = Some((ready, detail.clone()));
+        let _ = self.events.send(BleEvent::Radio { ready, detail });
+    }
+
+    pub fn scan_status(&self) -> Option<(bool, String)> {
+        self.scan_status.lock().unwrap_or_else(|poison| poison.into_inner()).clone()
+    }
+
+    pub async fn writable_links(&self) -> Vec<String> {
+        let mut ids: Vec<_> = self.links.lock().await.keys().cloned().collect();
+        ids.sort();
+        ids
+    }
+
     /// Watch the adapter forever: if the user turns Bluetooth off, wait; when it
     /// comes back, start scanning again without requiring an app restart.
     pub async fn maintain_scan(&self) {
@@ -391,7 +412,7 @@ impl BleCentral {
                 self.drop_all_links().await;
                 if last_ready != Some(false) {
                     last_ready = Some(false);
-                    let _ = self.events.send(BleEvent::Radio { ready: false, detail: radio_off_hint().into() });
+                    self.publish_scan_status(false, radio_off_hint().into());
                 }
                 tokio::time::sleep(Duration::from_secs(2)).await;
                 delay = Duration::from_millis(400);
@@ -421,10 +442,7 @@ impl BleCentral {
                         last_ready = Some(true);
                         let radio = self.radio_state().await;
                         info!(?radio, "scanning for official bitchat service UUID");
-                        let _ = self.events.send(BleEvent::Radio {
-                            ready: true,
-                            detail: "BLE scan started for official service UUID".into(),
-                        });
+                        self.publish_scan_status(true, "BLE scan started for official service UUID".into());
                     }
                 }
                 Err(err) => {
@@ -433,7 +451,7 @@ impl BleCentral {
                     self.drop_all_links().await;
                     if last_ready != Some(false) {
                         last_ready = Some(false);
-                        let _ = self.events.send(BleEvent::Radio { ready: false, detail: explain_scan_error(&err) });
+                        self.publish_scan_status(false, explain_scan_error(&err));
                     }
                     if !is_retryable_scan_error(&err) {
                         tokio::time::sleep(Duration::from_secs(5)).await;

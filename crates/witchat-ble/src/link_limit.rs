@@ -12,9 +12,6 @@ const NEGOTIATED_MIN: usize = 100;
 pub(crate) struct LinkLimit {
     #[cfg(windows)]
     source: Option<platform::Source>,
-    /// BlueZ GATT server: the smallest payload any subscribed phone negotiated.
-    #[cfg(target_os = "linux")]
-    shared: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
 }
 
 impl LinkLimit {
@@ -39,15 +36,8 @@ impl LinkLimit {
     pub(crate) fn unknown() -> Self {
         #[cfg(windows)]
         return Self { source: None };
-        #[cfg(target_os = "linux")]
-        return Self { shared: None };
-        #[cfg(not(any(windows, target_os = "linux")))]
+        #[cfg(not(windows))]
         return Self {};
-    }
-
-    #[cfg(target_os = "linux")]
-    pub(crate) fn shared(payload: std::sync::Arc<std::sync::atomic::AtomicUsize>) -> Self {
-        Self { shared: Some(payload) }
     }
 
     /// A phone subscribed to our characteristic; size by its notifications.
@@ -63,9 +53,7 @@ impl LinkLimit {
     pub(crate) fn max_write(&self) -> Option<usize> {
         #[cfg(windows)]
         let payload = self.source.as_ref().and_then(|s| s.max_payload());
-        #[cfg(target_os = "linux")]
-        let payload = self.shared.as_ref().map(|n| n.load(std::sync::atomic::Ordering::Relaxed));
-        #[cfg(not(any(windows, target_os = "linux")))]
+        #[cfg(not(windows))]
         let payload: Option<usize> = None;
         payload.filter(|n| *n >= NEGOTIATED_MIN)
     }

@@ -28,21 +28,47 @@ const BULK_BYTES: usize = 16 * 469;
 /// Progress events per transfer (every 5 %).
 const PROGRESS_STEPS: usize = 20;
 
-/// Where frames go: the live BLE links, or a test double.
+/// Where frames go: the live BLE links, or a test double. The port for
+/// deterministic tests of everything above it.
 pub(crate) trait FrameSink: Send + Sync + 'static {
-    /// Send on every link not in `skip`; returns how many accepted.
-    fn broadcast(&self, frame: &[u8], skip: &[String]) -> impl Future<Output = usize> + Send;
+    /// Send on every link not in `skip`; returns the ids of the links that
+    /// accepted the frame into their write queue.
+    fn broadcast(&self, frame: &[u8], skip: &[String]) -> impl Future<Output = Vec<String>> + Send;
     /// Smallest single-write size across links, once negotiated.
     fn write_limit(&self) -> impl Future<Output = Option<usize>> + Send;
 }
 
 impl FrameSink for BleCentral {
-    async fn broadcast(&self, frame: &[u8], skip: &[String]) -> usize {
-        BleCentral::broadcast(self, frame, skip).await.unwrap_or(0)
+    async fn broadcast(&self, frame: &[u8], skip: &[String]) -> Vec<String> {
+        BleCentral::broadcast_links(self, frame, skip).await
     }
 
     async fn write_limit(&self) -> Option<usize> {
         BleCentral::write_limit(self).await
+    }
+}
+
+/// What one queued packet did on the radio. `links_per_frame` names, for
+/// each frame in order, the links that accepted it; `consistent_links` is
+/// the intersection: a link that carried every frame of the packet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SendOutcome {
+    pub frames: usize,
+    pub links_per_frame: Vec<Vec<String>>,
+    pub consistent_links: Vec<String>,
+}
+
+impl SendOutcome {
+    /// Every frame crossed at least one common link's write boundary.
+    pub fn handed_off(&self) -> bool {
+        self.frames > 0 && !self.consistent_links.is_empty()
+    }
+
+    /// Some frames went out but no single link carried them all.
+    pub fn split_across_links(&self) -> bool {
+        !self.links_per_frame.is_empty()
+            && self.links_per_frame.iter().any(|l| !l.is_empty())
+            && self.consistent_links.is_empty()
     }
 }
 
@@ -53,6 +79,8 @@ struct Job {
     report: bool,
     /// Chat line whose send progress the UI shows.
     progress: Option<String>,
+    /// A caller waiting for the radio evidence of this packet.
+    result: Option<tokio::sync::oneshot::Sender<SendOutcome>>,
 }
 
 impl Job {
@@ -77,18 +105,30 @@ pub struct SendStats {
     pub spool_sent: u64,
 }
 
-#[derive(Clone)]
-pub struct Outbound {
+pub struct Outbound<S: FrameSink = BleCentral> {
     lanes: Option<(UnboundedSender<Job>, UnboundedSender<Job>)>,
     evt_tx: Sender<UiEvent>,
-    central: Option<Arc<BleCentral>>,
+    central: Option<Arc<S>>,
     stats: Arc<Mutex<SendStats>>,
     links: Arc<Mutex<LinkBindings>>,
     spool: Arc<Mutex<RelaySpool>>,
 }
 
-impl Outbound {
-    pub fn spawn(central: Option<Arc<BleCentral>>, evt_tx: Sender<UiEvent>) -> Self {
+impl<S: FrameSink> Clone for Outbound<S> {
+    fn clone(&self) -> Self {
+        Self {
+            lanes: self.lanes.clone(),
+            evt_tx: self.evt_tx.clone(),
+            central: self.central.clone(),
+            stats: self.stats.clone(),
+            links: self.links.clone(),
+            spool: self.spool.clone(),
+        }
+    }
+}
+
+impl<S: FrameSink> Outbound<S> {
+    pub fn spawn(central: Option<Arc<S>>, evt_tx: Sender<UiEvent>) -> Self {
         let stats = Arc::new(Mutex::new(SendStats::default()));
         let (links, spool) = (Arc::default(), Arc::default());
         let Some(radio) = central.clone() else {
@@ -100,7 +140,7 @@ impl Outbound {
         Self { lanes: Some((urgent_tx, bulk_tx)), evt_tx, central, stats, links, spool }
     }
 
-    pub fn central(&self) -> Option<&Arc<BleCentral>> {
+    pub fn central(&self) -> Option<&Arc<S>> {
         self.central.as_ref()
     }
 
@@ -129,6 +169,15 @@ impl Outbound {
         self.enqueue(packet, None, true, None);
     }
 
+    /// Queue a packet and get a channel that delivers the radio evidence
+    /// once every frame has been offered to the links. The channel closes
+    /// without a value when there is no radio to write on.
+    pub fn send_tracked(&self, packet: &Packet) -> tokio::sync::oneshot::Receiver<SendOutcome> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.enqueue_full(packet, None, false, None, Some(tx));
+        rx
+    }
+
     /// Queue a file; the UI shows progress on the chat line `line_id`.
     pub fn send_file(&self, packet: &Packet, line_id: &str) {
         self.enqueue(packet, None, true, Some(line_id.to_string()));
@@ -155,6 +204,17 @@ impl Outbound {
     }
 
     fn enqueue(&self, packet: &Packet, ingress: Option<&str>, report: bool, progress: Option<String>) {
+        self.enqueue_full(packet, ingress, report, progress, None)
+    }
+
+    fn enqueue_full(
+        &self,
+        packet: &Packet,
+        ingress: Option<&str>,
+        report: bool,
+        progress: Option<String>,
+        result: Option<tokio::sync::oneshot::Sender<SendOutcome>>,
+    ) {
         let type_name = MessageType::from_u8(packet.type_id).map_or("unknown", |t| t.as_str());
         let plan = fanout::plan(packet, &self.links().views(), ingress);
         if plan.spool {
@@ -174,7 +234,7 @@ impl Outbound {
         };
         let large = packet.encode(false).is_some_and(|b| b.len() > BULK_BYTES);
         let lane = if progress.is_some() || large { bulk } else { urgent };
-        let _ = lane.send(Job { packet: packet.clone(), plan, report, progress });
+        let _ = lane.send(Job { packet: packet.clone(), plan, report, progress, result });
     }
 
     fn hold(&self, packet: &Packet) {
@@ -200,11 +260,20 @@ struct Transfer {
     delivered: usize,
     reported_step: usize,
     started: Instant,
+    links_per_frame: Vec<Vec<String>>,
 }
 
 impl Transfer {
     fn new(job: Job) -> Self {
-        Self { job, frames: None, next: 0, delivered: 0, reported_step: 0, started: Instant::now() }
+        Self {
+            job,
+            frames: None,
+            next: 0,
+            delivered: 0,
+            reported_step: 0,
+            started: Instant::now(),
+            links_per_frame: Vec::new(),
+        }
     }
 }
 
@@ -217,8 +286,8 @@ async fn run<S: FrameSink>(
 ) {
     let mut bulk: VecDeque<Transfer> = VecDeque::new();
     loop {
-        while let Ok(job) = urgent.try_recv() {
-            send_all(&*sink, &job, &evt_tx, &stats).await;
+        while let Ok(mut job) = urgent.try_recv() {
+            send_all(&*sink, &mut job, &evt_tx, &stats).await;
         }
         while let Ok(job) = bulk_rx.try_recv() {
             bulk.push_back(Transfer::new(job));
@@ -232,7 +301,7 @@ async fn run<S: FrameSink>(
         tokio::select! {
             biased;
             job = urgent.recv() => match job {
-                Some(job) => send_all(&*sink, &job, &evt_tx, &stats).await,
+                Some(mut job) => send_all(&*sink, &mut job, &evt_tx, &stats).await,
                 None => break,
             },
             job = bulk_rx.recv() => match job {
@@ -243,13 +312,14 @@ async fn run<S: FrameSink>(
     }
 }
 
-async fn send_all<S: FrameSink>(sink: &S, job: &Job, evt_tx: &Sender<UiEvent>, stats: &Mutex<SendStats>) {
-    let mut delivered = 0;
+async fn send_all<S: FrameSink>(sink: &S, job: &mut Job, evt_tx: &Sender<UiEvent>, stats: &Mutex<SendStats>) {
+    let mut links_per_frame = Vec::new();
     let frames = frames_for_link(&job.packet, sink.write_limit().await);
     let skip = job.skip(frames.len());
-    for frame in frames {
-        delivered = delivered.max(sink.broadcast(&frame, &skip).await);
+    for frame in &frames {
+        links_per_frame.push(sink.broadcast(frame, &skip).await);
     }
+    let delivered = links_per_frame.iter().map(Vec::len).max().unwrap_or(0);
     if delivered == 0 {
         if let Ok(mut stats) = stats.lock() {
             stats.no_link += 1;
@@ -258,6 +328,23 @@ async fn send_all<S: FrameSink>(sink: &S, job: &Job, evt_tx: &Sender<UiEvent>, s
             report_undelivered(evt_tx);
         }
     }
+    if let Some(result) = job.result.take() {
+        let _ = result.send(SendOutcome {
+            frames: frames.len(),
+            consistent_links: consistent_links(&links_per_frame),
+            links_per_frame,
+        });
+    }
+}
+
+/// Links that accepted every frame, in link-id order: evidence that one
+/// link carried the whole packet.
+fn consistent_links(links_per_frame: &[Vec<String>]) -> Vec<String> {
+    let Some(first) = links_per_frame.first() else { return Vec::new() };
+    let mut kept: Vec<&String> = first.iter().filter(|l| links_per_frame.iter().all(|f| f.contains(l))).collect();
+    kept.sort();
+    kept.dedup();
+    kept.into_iter().cloned().collect()
 }
 
 /// Send one fragment of a transfer. Returns true when it is finished.
@@ -271,7 +358,9 @@ async fn step<S: FrameSink>(sink: &S, t: &mut Transfer, evt_tx: &Sender<UiEvent>
     let frames = t.frames.as_deref().unwrap_or_default();
     let total = frames.len();
     if let Some(frame) = frames.get(t.next) {
-        t.delivered = t.delivered.max(sink.broadcast(frame, &t.job.skip(total)).await);
+        let accepted = sink.broadcast(frame, &t.job.skip(total)).await;
+        t.delivered = t.delivered.max(accepted.len());
+        t.links_per_frame.push(accepted);
         t.next += 1;
     }
     let done = t.next >= total;
@@ -288,6 +377,13 @@ async fn step<S: FrameSink>(sink: &S, t: &mut Transfer, evt_tx: &Sender<UiEvent>
         tracing::info!(frames = total, links = t.delivered, secs, "file: transfer finished");
         if t.job.report && t.delivered == 0 {
             report_undelivered(evt_tx);
+        }
+        if let Some(result) = t.job.result.take() {
+            let _ = result.send(SendOutcome {
+                frames: total,
+                consistent_links: consistent_links(&t.links_per_frame),
+                links_per_frame: t.links_per_frame.clone(),
+            });
         }
     }
     done
@@ -310,11 +406,11 @@ mod tests {
     struct Recorder(Mutex<Vec<Vec<u8>>>, Mutex<Vec<Vec<String>>>);
 
     impl FrameSink for Recorder {
-        async fn broadcast(&self, frame: &[u8], skip: &[String]) -> usize {
+        async fn broadcast(&self, frame: &[u8], skip: &[String]) -> Vec<String> {
             tokio::time::sleep(Duration::from_millis(1)).await;
             self.0.lock().unwrap().push(frame.to_vec());
             self.1.lock().unwrap().push(skip.to_vec());
-            1
+            vec!["rec".to_string()]
         }
 
         async fn write_limit(&self) -> Option<usize> {
@@ -335,9 +431,14 @@ mod tests {
         let (evt_tx, _evt_rx) = std::sync::mpsc::channel();
         let plan = Plan { skip: vec!["in:A".into()], skip_single: vec!["B".into()], spool: false };
         for len in [40, 2_000] {
-            let job =
-                Job { packet: packet(MessageType::Message, len), plan: plan.clone(), report: false, progress: None };
-            send_all(&sink, &job, &evt_tx, &Mutex::default()).await;
+            let mut job = Job {
+                packet: packet(MessageType::Message, len),
+                plan: plan.clone(),
+                report: false,
+                progress: None,
+                result: None,
+            };
+            send_all(&sink, &mut job, &evt_tx, &Mutex::default()).await;
         }
         let skips = sink.1.lock().unwrap().clone();
         assert!(skips.len() > 2, "the long one went out in fragments");
@@ -354,10 +455,14 @@ mod tests {
         let task = tokio::spawn(run(sink.clone(), urgent_rx, bulk_rx, evt_tx, Default::default()));
 
         let file = packet(MessageType::FileTransfer, 40_000);
-        bulk_tx.send(Job { packet: file, plan: Plan::default(), report: true, progress: Some("f".into()) }).unwrap();
+        bulk_tx
+            .send(Job { packet: file, plan: Plan::default(), report: true, progress: Some("f".into()), result: None })
+            .unwrap();
         tokio::time::sleep(Duration::from_millis(20)).await;
         let ack = packet(MessageType::NoiseEncrypted, 40);
-        urgent_tx.send(Job { packet: ack, plan: Plan::default(), report: false, progress: None }).unwrap();
+        urgent_tx
+            .send(Job { packet: ack, plan: Plan::default(), report: false, progress: None, result: None })
+            .unwrap();
         let task_done = async {
             loop {
                 let sent = sink.0.lock().unwrap().clone();

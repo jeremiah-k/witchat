@@ -13,6 +13,7 @@ mod fanout;
 mod geo_dm;
 mod geo_lab;
 mod geo_link;
+mod headless_mesh;
 mod history;
 mod identity_store;
 mod inbox;
@@ -113,6 +114,11 @@ struct Args {
     #[arg(long)]
     relay: bool,
 
+    /// Headless public-mesh node for another process to own: versioned
+    /// newline-delimited JSON on stdin/stdout, Bluetooth only, no WAN.
+    #[arg(long)]
+    headless_mesh: bool,
+
     /// With --relay: let the PC sleep as usual. By default a relay holds
     /// off idle sleep while on mains power.
     #[arg(long, requires = "relay")]
@@ -124,6 +130,9 @@ fn main() -> Result<()> {
     if args.relay {
         app_dirs::use_profile(relay_mode::PROFILE);
     }
+    if args.headless_mesh {
+        app_dirs::use_profile(headless_mesh::PROFILE);
+    }
     if args.diag {
         return cli::run_diag();
     }
@@ -131,7 +140,12 @@ fn main() -> Result<()> {
         return ble_links::run();
     }
     let settings = social::Social::default_path().and_then(|path| social::Social::load(&path).ok()).unwrap_or_default();
-    let log_dir = logging::init(settings.verbose_logs)?;
+    let log_dir = if args.headless_mesh {
+        // stdout carries the protocol; console logs go to stderr.
+        logging::init_headless(settings.verbose_logs)?
+    } else {
+        logging::init(settings.verbose_logs)?
+    };
     tracing::info!(
         build = %diag::report::build_line(),
         log_dir = %log_dir.display(),
@@ -163,6 +177,8 @@ fn main() -> Result<()> {
     }
     let mode = if args.relay {
         "relay"
+    } else if args.headless_mesh {
+        "headless"
     } else if args.scan {
         "scan"
     } else {
@@ -177,6 +193,9 @@ fn main() -> Result<()> {
     }
     if args.relay {
         return relay_mode::run(radio, args.nick, !args.allow_sleep);
+    }
+    if args.headless_mesh {
+        return headless_mesh::run(radio, args.nick);
     }
     if args.scan {
         return cli::run_scan_cli(radio, args.nick);

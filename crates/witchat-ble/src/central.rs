@@ -617,9 +617,9 @@ impl BleCentral {
     }
 
     /// Queue a frame on every live link not in `skip`, waiting while a
-    /// queue is full so long files are paced by the radio. Returns how many
-    /// links took it.
-    pub async fn broadcast(&self, frame: &[u8], skip: &[String]) -> Result<usize, String> {
+    /// queue is full so long files are paced by the radio. Returns the ids
+    /// of the links that took it, in link-id order.
+    pub async fn broadcast_links(&self, frame: &[u8], skip: &[String]) -> Vec<String> {
         let links: Vec<(String, tokio::sync::mpsc::Sender<Vec<u8>>)> = self
             .links
             .lock()
@@ -628,11 +628,11 @@ impl BleCentral {
             .filter(|(id, _)| !skip.contains(id))
             .map(|(id, l)| (id.clone(), l.tx.clone()))
             .collect();
-        let mut queued = 0;
+        let mut queued = Vec::new();
         for (id, tx) in links {
             match tx.send_timeout(frame.to_vec(), LINK_STALL).await {
                 Ok(()) => {
-                    queued += 1;
+                    queued.push(id.clone());
                     if let Some(link) = self.links.lock().await.get_mut(&id) {
                         link.frames_out += 1;
                         link.bytes_out += frame.len() as u64;
@@ -644,7 +644,14 @@ impl BleCentral {
                 Err(tokio::sync::mpsc::error::SendTimeoutError::Closed(_)) => {}
             }
         }
-        Ok(queued)
+        queued
+    }
+
+    /// Queue a frame on every live link not in `skip`, waiting while a
+    /// queue is full so long files are paced by the radio. Returns how many
+    /// links took it.
+    pub async fn broadcast(&self, frame: &[u8], skip: &[String]) -> Result<usize, String> {
+        Ok(self.broadcast_links(frame, skip).await.len())
     }
 
     /// The smallest negotiated single-write size across live links, so

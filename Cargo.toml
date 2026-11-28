@@ -14,8 +14,6 @@ members = [
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
-repository = "https://github.com/witchat/witchat"
-rust-version = "1.90"
 
 [workspace.dependencies]
 witchat-protocol = { path = "crates/witchat-protocol" }
@@ -35,7 +33,6 @@ x25519-dalek = { version = "2", features = ["static_secrets"] }
 ed25519-dalek = { version = "2", features = ["rand_core"] }
 chacha20poly1305 = "0.10"
 snow = { version = "0.9", features = ["risky-raw-split"] }
-hkdf = "0.12"
 hmac = "0.12"
 base64 = "0.22"
 zeroize = { version = "1", features = ["zeroize_derive"] }
@@ -46,7 +43,6 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 tracing-appender = "0.2"
 btleplug = "0.11"
-uuid-ble = { package = "uuid", version = "1" }
 futures = "0.3"
 iced = { version = "0.13", features = ["tokio", "debug", "image", "canvas"] }
 chrono = { version = "0.4", features = ["clock"] }

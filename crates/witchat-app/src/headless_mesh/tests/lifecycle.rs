@@ -25,10 +25,16 @@ async fn lag_discards_stale_links_when_no_snapshot_is_available() {
     for _ in 0..128 {
         h.radio.send_event(BleEvent::PeerFound { id: "peer".into(), name: "peer".into() });
     }
+    // A stale link-up notification is retained, although the live snapshot
+    // says no writable links exist. The following error is a FIFO checkpoint.
+    h.radio.send_event(BleEvent::Connected { id: LINK_OUT.into(), name: "stale".into() });
+    h.radio.send_event(BleEvent::Error("retained checkpoint".into()));
     let state = h.wait_for_matching("radio_state", |v| v["stats"]["channel_lagged"].as_u64().unwrap() > 0).await;
     assert_eq!(state["links"], 0);
     assert_eq!(state["ready"], false);
     assert_eq!(state["reason"], "BLE state unavailable");
+    let checkpoint = h.wait_for_matching("radio_state", |v| v["reason"] == "retained checkpoint").await;
+    assert_eq!(checkpoint["links"], 0);
     h.stop().await;
 }
 

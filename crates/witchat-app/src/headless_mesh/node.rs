@@ -139,7 +139,7 @@ impl<S: HeadlessRadio> Node<S> {
     fn sync_links(&self, known: &[String], reset_bindings: bool) {
         let mut links = self.out.links();
         if reset_bindings {
-            *links = Default::default();
+            links.clear_peer_bindings();
         }
         let retired: Vec<_> = links
             .views()
@@ -150,19 +150,28 @@ impl<S: HeadlessRadio> Node<S> {
         for id in retired {
             links.down(&id);
         }
+        let observed_at = Instant::now();
         for id in known {
             if !links.views().iter().any(|view| view.id == id) {
-                links.up(id, Instant::now());
+                links.up(id, observed_at);
             }
         }
     }
 
-    pub(super) async fn recover_lagged_state(&mut self) {
+    pub(super) async fn refresh_live_links(&mut self) {
+        if let Some(radio) = self.out.central() {
+            let snapshot = radio.snapshot().await;
+            self.sync_links(&snapshot.writable, false);
+            self.radio_state();
+        }
+    }
+
+    pub(super) async fn recover_lagged_state(&mut self, reset_bindings: bool) {
         let snapshot = match self.out.central() {
             Some(radio) => radio.snapshot().await,
             None => RadioSnapshot::default(),
         };
-        self.sync_links(&snapshot.writable, true);
+        self.sync_links(&snapshot.writable, reset_bindings);
         let (ready, detail) = snapshot.scan_status.unwrap_or_else(|| (false, "BLE state unavailable".into()));
         self.ready = ready;
         self.reason = (!ready).then_some(detail);
@@ -188,10 +197,7 @@ impl<S: HeadlessRadio> Node<S> {
                 self.radio_state();
             }
             BleEvent::PeerFound { .. } => {}
-            BleEvent::Report(report) => {
-                let ids: Vec<_> = report.links.into_iter().map(|link| link.id).collect();
-                self.sync_links(&ids, false);
-            }
+            BleEvent::Report(_) => {} // handled by a fresh snapshot in run_node
             BleEvent::Connected { id, .. } => {
                 self.out.links().up(&id, Instant::now());
                 self.send_announce();

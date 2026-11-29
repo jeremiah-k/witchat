@@ -39,6 +39,12 @@ impl LinkBindings {
         self.links.insert(link.to_string(), Link { up_at: now, peer: None });
     }
 
+    pub fn clear_peer_bindings(&mut self) {
+        for link in self.links.values_mut() {
+            link.peer = None;
+        }
+    }
+
     pub fn down(&mut self, link: &str) {
         self.links.remove(link);
     }

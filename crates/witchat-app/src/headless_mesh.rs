@@ -229,6 +229,7 @@ async fn run_node<S: HeadlessRadio>(
     }));
     node.radio_state();
 
+    let mut reconciling = false;
     let report = loop {
         let relay_at = node.pending_relays.values().map(|(_, _, at)| *at).min();
         tokio::select! {
@@ -253,10 +254,24 @@ async fn run_node<S: HeadlessRadio>(
                     None => std::future::pending().await,
                 }
             } => match event {
-                Ok(event) => node.on_ble(event),
+                Ok(event) => {
+                    // Retained state notifications can predate the recovery
+                    // snapshot. Reconcile against live state, but keep frames.
+                    if matches!(&event, BleEvent::Report(_)) {
+                        node.refresh_live_links().await;
+                    } else if reconciling && matches!(&event, BleEvent::Radio { .. } | BleEvent::Connected { .. } | BleEvent::Disconnected(_)) {
+                        node.recover_lagged_state(false).await;
+                    } else {
+                        node.on_ble(event);
+                    }
+                    if events.as_ref().is_some_and(|rx| rx.is_empty()) {
+                        reconciling = false;
+                    }
+                },
                 Err(broadcast::error::RecvError::Lagged(n)) => {
                     node.stats.channel_lagged += n;
-                    node.recover_lagged_state().await;
+                    reconciling = true;
+                    node.recover_lagged_state(true).await;
                 }
                 Err(broadcast::error::RecvError::Closed) => {
                     events = None;

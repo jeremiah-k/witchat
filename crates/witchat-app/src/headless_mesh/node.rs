@@ -276,14 +276,14 @@ impl<S: HeadlessRadio> Node<S> {
             self.error(None, "malformed json");
             return;
         };
+        let request_id = value.get("request_id").and_then(Value::as_str).map(str::to_string);
         match value.get("v").and_then(Value::as_u64) {
             Some(version) if version == PROTOCOL_VERSION as u64 => {}
             _ => {
-                self.error(None, "unsupported protocol version (expected 1)");
+                self.error(request_id.as_deref(), "unsupported protocol version (expected 1)");
                 return;
             }
         }
-        let request_id = value.get("request_id").and_then(Value::as_str).map(str::to_string);
         match value.get("type").and_then(Value::as_str).unwrap_or("") {
             "send_public" => self.send_public(request_id, &value),
             "radio_state" => self.radio_state(),
@@ -297,6 +297,11 @@ impl<S: HeadlessRadio> Node<S> {
             self.error(None, "send_public requires a string request_id");
             return;
         };
+        if self.pending_sends.contains_key(&request_id) {
+            self.stats.sends_refused += 1;
+            self.error(Some(&request_id), "request_id is already in flight");
+            return;
+        }
         let Some(text) = value.get("text").and_then(Value::as_str) else {
             self.error(Some(&request_id), "send_public requires a string text");
             return;
@@ -314,11 +319,6 @@ impl<S: HeadlessRadio> Node<S> {
         if self.pending_sends.len() >= MAX_INFLIGHT_SENDS {
             self.stats.sends_refused += 1;
             self.send_result(&request_id, "overflow", None, None, json!({"detail": "too many sends in flight"}));
-            return;
-        }
-        if self.pending_sends.contains_key(&request_id) {
-            self.stats.sends_refused += 1;
-            self.error(Some(&request_id), "request_id is already in flight");
             return;
         }
         let timestamp = witchat_protocol::packet::now_millis().max(self.last_public_timestamp.saturating_add(1));

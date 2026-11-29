@@ -117,6 +117,9 @@ async fn sends_are_bounded_and_overflow_is_refused() {
         let queued = h.wait_for_matching("send_result", |v| v["state"] == "queued").await;
         assert_eq!(queued["request_id"], format!("g{n}"));
     }
+    h.line(r#"{"v":1,"type":"send_public","request_id":"g0","text":"duplicate at capacity"}"#).await;
+    let duplicate = h.wait_for("error").await;
+    assert_eq!(duplicate["request_id"], "g0");
     h.line(r#"{"v":1,"type":"send_public","request_id":"extra","text":"one too many"}"#).await;
     let refused = h.wait_for("send_result").await;
     assert_eq!(refused["state"], "overflow");
@@ -142,6 +145,9 @@ async fn duplicate_request_id_cannot_replace_an_outstanding_send() {
     h.line(r#"{"v":1,"type":"send_public","request_id":"same","text":"first"}"#).await;
     let queued = h.wait_for("send_result").await;
     h.line(r#"{"v":1,"type":"send_public","request_id":"same","text":"second"}"#).await;
+    let error = h.wait_for("error").await;
+    assert_eq!(error["request_id"], "same");
+    h.line(r#"{"v":1,"type":"send_public","request_id":"same","text":""}"#).await;
     let error = h.wait_for("error").await;
     assert_eq!(error["request_id"], "same");
     h.radio.release_broadcasts(2);
@@ -197,6 +203,9 @@ async fn malformed_and_versionless_lines_get_errors() {
     h.line(r#"{"type":"send_public"}"#).await;
     let error = h.wait_for("error").await;
     assert!(error["reason"].as_str().unwrap().contains("version"));
+    h.line(r#"{"v":2,"type":"send_public","request_id":"future"}"#).await;
+    let error = h.wait_for("error").await;
+    assert_eq!(error["request_id"], "future");
     h.line(r#"{"v":1,"type":"dance"}"#).await;
     let error = h.wait_for("error").await;
     assert!(error["reason"].as_str().unwrap().contains("unknown type"));

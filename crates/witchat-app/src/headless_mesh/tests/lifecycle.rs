@@ -164,10 +164,12 @@ async fn interrupt_shuts_down_cleanly() {
     ));
     let _ = cmd_tx;
     // hello and the first radio_state arrive before the interrupt.
-    for _ in 0..2 {
-        let line = evt_rx.recv().await.unwrap();
-        let _: Value = serde_json::from_str(&line).unwrap();
-    }
+    tokio::time::timeout(Duration::from_secs(5), async {
+        for _ in 0..2 {
+            let line = evt_rx.recv().await.unwrap();
+            let _: Value = serde_json::from_str(&line).unwrap();
+        }
+    }).await.expect("startup events timed out");
     stop.request(ShutdownReason::Interrupt);
     let report = tokio::time::timeout(STOP_WAIT + Duration::from_secs(2), task).await.expect("interrupt shutdown timed out").unwrap();
     assert_eq!(report, ShutdownReason::Interrupt);

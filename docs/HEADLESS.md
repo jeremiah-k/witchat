@@ -50,7 +50,7 @@ Router-level dedup and fragment tables keep their existing caps.
   After dropped observations, the node refreshes scan and writable-link data
   and relearns peer bindings from signed announces.
 - `message` — one public text received.
-- `send_result` — one per send, see below.
+- `send_result` — an admitted send emits `queued` followed by a terminal result; an immediate refusal emits only its refusal, see below.
 - `goodbye` — last line: `reason` (`eof`, `requested`, `interrupt`, `input_failed`, `output_failed`),
   `radio_released`, `os_held_links`. Pending sends get a terminal
   `uncertain` result before `goodbye` if they cannot finish within the drain budget.
@@ -60,7 +60,9 @@ SIGINT (`Ctrl-C`) takes the `interrupt` path; SIGTERM is not caught and
 kills the process — a parent that owns the child should prefer stdin EOF or
 the `shutdown` command. The shutdown deadline starts on EOF, a shutdown
 command read from stdin, interrupt, or pipe failure. A shutdown command starts
-that deadline even if radio registration is still pending. After a shutdown command the parent
+that deadline even if radio registration is still pending. A full command queue
+allows at most two seconds for admission before reporting input failure and
+starting shutdown; commands not admitted are not accepted sends. After a shutdown command the parent
 can keep stdin open while waiting for the child to exit. Keep draining stdout
 through `goodbye`.
 

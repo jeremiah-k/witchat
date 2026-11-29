@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch};
 
 const COMMAND_BACKLOG: usize = 32;
+const COMMAND_ADMISSION_WAIT: Duration = Duration::from_secs(2);
 const OUTPUT_BACKLOG: usize = 128;
 const SHUTDOWN_SLACK: Duration = Duration::from_secs(1);
 
@@ -168,11 +169,31 @@ pub(super) fn run_with<F: Future<Output = Result<()>>>(
                             && value.get("type").and_then(|v| v.as_str()) == Some("shutdown")
                         {
                             input_stop.request(ShutdownReason::Requested);
+                            return;
                         }
                     }
                 }
-                if cmd_tx.blocking_send(line).is_err() {
-                    return;
+                // Preserve FIFO backpressure, but do not let a stalled worker
+                // hide EOF or shutdown forever behind a full queue.
+                let deadline = Instant::now() + COMMAND_ADMISSION_WAIT;
+                let mut pending = line;
+                loop {
+                    match cmd_tx.try_send(pending) {
+                        Ok(()) => break,
+                        Err(mpsc::error::TrySendError::Closed(_)) => return,
+                        Err(mpsc::error::TrySendError::Full(line)) => {
+                            if input_stop.reason().is_some() {
+                                return;
+                            }
+                            if Instant::now() >= deadline {
+                                eprintln!("headless command admission timed out");
+                                input_stop.request(ShutdownReason::InputFailed);
+                                return;
+                            }
+                            pending = line;
+                            thread::sleep(Duration::from_millis(5));
+                        }
+                    }
                 }
             }
             Ok(Some(_)) => return,
@@ -248,6 +269,26 @@ mod tests {
     }
 
     #[test]
+    fn full_command_queue_cannot_hide_shutdown_or_eof() {
+        for suffix in ["", "{\"v\":1,\"type\":\"shutdown\"}\n"] {
+            let mut input = "{}\n".repeat(COMMAND_BACKLOG + 1);
+            input.push_str(suffix);
+            let (finished, result) = sync::channel();
+            let supervisor = thread::spawn(move || {
+                let outcome = run_with(io::Cursor::new(input.into_bytes()), io::sink(), |_commands, output| async move {
+                    assert_eq!(output.stop.wait().await, ShutdownReason::InputFailed);
+                    assert_eq!(_commands.len(), COMMAND_BACKLOG);
+                    Ok(())
+                });
+                let _ = finished.send(outcome);
+            });
+            let outcome = result.recv_timeout(COMMAND_ADMISSION_WAIT + STOP_WAIT + SHUTDOWN_SLACK + Duration::from_secs(2));
+            assert!(outcome.expect("full command queue hid shutdown").is_err());
+            supervisor.join().unwrap();
+        }
+    }
+
+    #[test]
     fn stalled_stdout_cannot_hold_the_supervisor_past_shutdown() {
         struct StalledOutput {
             release: sync::Receiver<()>,
@@ -273,17 +314,23 @@ mod tests {
 
         let (release, wait) = sync::channel();
         let (exited, done) = sync::channel();
-        let result = run_with(
-            io::Cursor::new(Vec::new()),
-            StalledOutput { release: wait, exited },
-            |_commands, output| async move {
-                output.send("hello".into());
-                assert_eq!(output.stop.wait().await, ShutdownReason::Eof);
-                Ok(())
-            },
-        );
+        let (finished, result) = sync::channel();
+        let supervisor = thread::spawn(move || {
+            let outcome = run_with(
+                io::Cursor::new(Vec::new()),
+                StalledOutput { release: wait, exited },
+                |_commands, output| async move {
+                    output.send("hello".into());
+                    assert_eq!(output.stop.wait().await, ShutdownReason::Eof);
+                    Ok(())
+                },
+            );
+            let _ = finished.send(outcome);
+        });
+        let outcome = result.recv_timeout(STOP_WAIT + SHUTDOWN_SLACK + Duration::from_secs(2));
         let _ = release.send(());
         done.recv_timeout(Duration::from_secs(2)).unwrap();
-        assert!(result.unwrap_err().is::<ShutdownDeadline>());
+        assert!(outcome.expect("supervisor blocked on stdout").unwrap_err().is::<ShutdownDeadline>());
+        supervisor.join().unwrap();
     }
 }

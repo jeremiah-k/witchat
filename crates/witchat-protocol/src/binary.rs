@@ -5,6 +5,7 @@ use crate::constants::*;
 use crate::packet::{pad_id, Packet};
 use crate::padding;
 use crate::payload_limits;
+use sha2::{Digest, Sha256};
 
 struct Reader<'a> {
     buf: &'a [u8],
@@ -104,7 +105,11 @@ pub fn encode(packet: &Packet, do_padding: bool) -> Option<Vec<u8>> {
     // different encoders, so re-compressing can change the preimage a
     // signature covers, and a relay re-encode on TTL decrement must not
     // substitute its own encoding.
-    if let Some(wire) = &packet.wire_payload {
+    let wire = packet.wire_payload.as_ref().filter(|wire| {
+        let digest: [u8; 32] = Sha256::digest(&packet.payload).into();
+        wire.payload_digest == digest
+    });
+    if let Some(wire) = wire {
         if wire.compressed {
             payload = wire.bytes.clone();
             original_payload_size = Some(packet.payload.len());
@@ -293,16 +298,26 @@ fn decode_core(raw: &[u8]) -> Option<Packet> {
         let compressed = r.read_exact(compressed_size)?;
         // Keep the originator's compressed bytes so re-encodes and signature
         // preimages reuse them (`WirePayload`).
-        wire_payload = Some(crate::packet::WirePayload { bytes: compressed.to_vec(), compressed: true });
-        compression::decompress(compressed, original_size)?
+        let payload = compression::decompress(compressed, original_size)?;
+        wire_payload = Some(crate::packet::WirePayload {
+            bytes: compressed.to_vec(),
+            compressed: true,
+            payload_digest: Sha256::digest(&payload).into(),
+        });
+        payload
     } else {
         if payload_length > max_payload {
             return None;
         }
         // Uncompressed on the wire: mark it so re-encodes keep it that way
         // even when the local policy would compress (`WirePayload`).
-        wire_payload = Some(crate::packet::WirePayload { bytes: Vec::new(), compressed: false });
-        r.read_exact(payload_length)?.to_vec()
+        let payload = r.read_exact(payload_length)?.to_vec();
+        wire_payload = Some(crate::packet::WirePayload {
+            bytes: Vec::new(),
+            compressed: false,
+            payload_digest: Sha256::digest(&payload).into(),
+        });
+        payload
     };
 
     let signature = if has_signature {

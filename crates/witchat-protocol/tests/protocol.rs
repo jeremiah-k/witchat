@@ -328,6 +328,19 @@ fn compressed_payload_roundtrip() {
 }
 
 #[test]
+fn decoded_compressed_wire_form_is_invalidated_by_payload_edit() {
+    let packet = Packet::new(0x03, [1; 8], b"compress-me".repeat(150));
+    let encoded = packet.encode(false).unwrap();
+    let mut decoded = Packet::decode(&encoded).unwrap();
+    assert!(decoded.wire_payload.as_ref().unwrap().compressed);
+    assert_eq!(decoded.encode(false).unwrap(), encoded);
+    decoded.payload[0] = b'X';
+    let changed = decoded.encode(false).unwrap();
+    assert_ne!(changed, encoded);
+    assert_eq!(Packet::decode(&changed).unwrap().payload, decoded.payload);
+}
+
+#[test]
 fn request_sync_empty_ask_roundtrip() {
     let encoded = RequestSync::empty_ask().encode();
     let decoded = RequestSync::decode(&encoded).unwrap();

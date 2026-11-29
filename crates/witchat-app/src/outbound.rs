@@ -75,7 +75,7 @@ impl SendOutcome {
 
     /// Some frames went out but no single link carried them all.
     pub fn partial(&self) -> bool {
-        self.uncertain || self.links_per_frame.iter().any(|links| !links.is_empty())
+        !self.handed_off() && (self.uncertain || self.links_per_frame.iter().any(|links| !links.is_empty()))
     }
 }
 
@@ -134,7 +134,7 @@ struct Job {
     progress: Option<String>,
     /// A caller waiting for the radio evidence of this packet.
     result: Option<oneshot::Sender<SendOutcome>>,
-    _slot: Option<OwnedSemaphorePermit>,
+    slot: Option<OwnedSemaphorePermit>,
 }
 
 impl Job {
@@ -318,7 +318,7 @@ impl<S: FrameSink> Outbound<S> {
             .map_err(|_| QueueError::Full)?;
         let large = packet.encode(false).is_some_and(|b| b.len() > BULK_BYTES);
         let lane = if progress.is_some() || large { bulk } else { urgent };
-        lane.send(Job { packet: packet.clone(), plan, report, progress, result, _slot: slot })
+        lane.send(Job { packet: packet.clone(), plan, report, progress, result, slot: slot })
             .map_err(|_| QueueError::Closed)
     }
 
@@ -370,10 +370,16 @@ async fn run<S: FrameSink>(
     stats: Arc<Mutex<SendStats>>,
 ) {
     let mut bulk: VecDeque<Transfer> = VecDeque::new();
+    let mut active_urgent: Option<Transfer> = None;
     loop {
         for _ in 0..URGENT_BURST {
-            let Ok(mut job) = urgent.try_recv() else { break };
-            send_all(&*sink, &mut job, &evt_tx, &stats).await;
+            if active_urgent.is_none() {
+                let Ok(job) = urgent.try_recv() else { break };
+                active_urgent = Some(Transfer::new(job));
+            }
+            if step(&*sink, active_urgent.as_mut().unwrap(), &evt_tx, &stats).await {
+                active_urgent = None;
+            }
         }
         // Only fetch the next transfer when it is needed: a producer that
         // continuously refills the bulk lane cannot monopolize this loop.
@@ -383,15 +389,18 @@ async fn run<S: FrameSink>(
             }
         }
         if let Some(transfer) = bulk.front_mut() {
-            if step(&*sink, transfer, &evt_tx).await {
+            if step(&*sink, transfer, &evt_tx, &stats).await {
                 bulk.pop_front();
             }
+            continue;
+        }
+        if active_urgent.is_some() {
             continue;
         }
         tokio::select! {
             biased;
             job = urgent.recv() => match job {
-                Some(mut job) => send_all(&*sink, &mut job, &evt_tx, &stats).await,
+                Some(job) => active_urgent = Some(Transfer::new(job)),
                 None => break,
             },
             job = bulk_rx.recv() => match job {
@@ -402,34 +411,10 @@ async fn run<S: FrameSink>(
     }
 }
 
-async fn send_all<S: FrameSink>(sink: &S, job: &mut Job, evt_tx: &Sender<UiEvent>, stats: &Mutex<SendStats>) {
-    let mut handoffs = Handoffs::default();
-    let mut delivered = 0;
-    let frames = frames_for_link(&job.packet, sink.write_limit().await);
-    let skip = job.skip(frames.len());
-    for frame in &frames {
-        let count = if job.result.is_some() {
-            handoffs.observe(sink.broadcast_tracked(frame, &skip).await)
-        } else {
-            sink.broadcast(frame, &skip).await
-        };
-        delivered = delivered.max(count);
-    }
-    if delivered == 0 {
-        if let Ok(mut stats) = stats.lock() {
-            stats.no_link += 1;
-        }
-        if job.report {
-            report_undelivered(evt_tx);
-        }
-    }
-    if let Some(result) = job.result.take() {
-        let _ = result.send(handoffs.finish());
-    }
-}
-
 /// Send one fragment of a transfer. Returns true when it is finished.
-async fn step<S: FrameSink>(sink: &S, t: &mut Transfer, evt_tx: &Sender<UiEvent>) -> bool {
+async fn step<S: FrameSink>(
+    sink: &S, t: &mut Transfer, evt_tx: &Sender<UiEvent>, stats: &Mutex<SendStats>,
+) -> bool {
     if t.frames.is_none() {
         let limit = sink.write_limit().await;
         let frames = frames_for_link(&t.job.packet, limit);
@@ -460,9 +445,16 @@ async fn step<S: FrameSink>(sink: &S, t: &mut Transfer, evt_tx: &Sender<UiEvent>
     if done {
         let secs = t.started.elapsed().as_secs_f32();
         tracing::info!(frames = total, links = t.delivered, secs, "file: transfer finished");
-        if t.job.report && t.delivered == 0 {
-            report_undelivered(evt_tx);
+        if t.delivered == 0 {
+            if let Ok(mut stats) = stats.lock() {
+                stats.no_link += 1;
+            }
+            if t.job.report {
+                report_undelivered(evt_tx);
+            }
         }
+        // A published completion means the slot is available to its caller.
+        drop(t.job.slot.take());
         if let Some(result) = t.job.result.take() {
             let _ = result.send(std::mem::take(&mut t.handoffs).finish());
         }
@@ -524,21 +516,35 @@ mod tests {
         assert!(result.partial());
     }
 
+    #[test]
+    fn complete_handoff_is_not_partial() {
+        let mut tracking = Handoffs::default();
+        tracking.observe(vec![LinkHandoff {
+            link: LinkKey { id: "link".into(), generation: 1 },
+            handed_off: true,
+        }]);
+        let outcome = tracking.finish();
+        assert!(outcome.handed_off());
+        assert!(!outcome.partial());
+    }
+
     #[tokio::test]
     async fn the_broadcast_subset_applies_only_to_one_frame_packets() {
         let sink = Recorder::default();
         let (evt_tx, _evt_rx) = std::sync::mpsc::channel();
         let plan = Plan { skip: vec!["in:A".into()], skip_single: vec!["B".into()], spool: false };
         for len in [40, 2_000] {
-            let mut job = Job {
+            let job = Job {
                 packet: packet(MessageType::Message, len),
                 plan: plan.clone(),
                 report: false,
                 progress: None,
                 result: None,
-                _slot: None,
+                slot: None,
             };
-            send_all(&sink, &mut job, &evt_tx, &Mutex::default()).await;
+            let mut transfer = Transfer::new(job);
+            let stats = Mutex::default();
+            while !step(&sink, &mut transfer, &evt_tx, &stats).await {}
         }
         let skips = sink.1.lock().unwrap().clone();
         assert!(skips.len() > 2, "the long one went out in fragments");
@@ -553,17 +559,18 @@ mod tests {
         let (bulk_tx, bulk_rx) = unbounded_channel();
         let (evt_tx, _evt_rx) = std::sync::mpsc::channel();
         let job = |packet| Job {
-            packet, plan: Plan::default(), report: false, progress: None, result: None, _slot: None,
+            packet, plan: Plan::default(), report: false, progress: None, result: None, slot: None,
         };
         for _ in 0..URGENT_BURST * 3 {
-            urgent_tx.send(job(packet(MessageType::NoiseEncrypted, 40))).unwrap();
+            urgent_tx.send(job(packet(MessageType::NoiseEncrypted, 2_000))).unwrap();
         }
         bulk_tx.send(job(packet(MessageType::FileTransfer, 2_000))).unwrap();
         let worker = tokio::spawn(run(sink.clone(), urgent_rx, bulk_rx, evt_tx, Default::default()));
         tokio::time::timeout(Duration::from_secs(2), async {
             loop {
                 if sink.0.lock().unwrap().iter().any(|frame| {
-                    Packet::decode(frame).is_some_and(|p| p.type_id == MessageType::Fragment as u8)
+                    Packet::decode(frame).is_some_and(|p| p.type_id == MessageType::Fragment as u8
+                        && Fragment::decode(&p.payload).is_some_and(|f| f.original_type == MessageType::FileTransfer as u8))
                 }) {
                     break;
                 }
@@ -571,7 +578,8 @@ mod tests {
             }
         }).await.unwrap();
         let first_bulk = sink.0.lock().unwrap().iter().position(|frame| {
-            Packet::decode(frame).is_some_and(|p| p.type_id == MessageType::Fragment as u8)
+            Packet::decode(frame).is_some_and(|p| p.type_id == MessageType::Fragment as u8
+                        && Fragment::decode(&p.payload).is_some_and(|f| f.original_type == MessageType::FileTransfer as u8))
         }).unwrap();
         assert!(first_bulk <= URGENT_BURST);
         worker.abort();
@@ -594,13 +602,13 @@ mod tests {
                 report: true,
                 progress: Some("f".into()),
                 result: None,
-                _slot: None,
+                slot: None,
             })
             .unwrap();
         tokio::time::sleep(Duration::from_millis(20)).await;
         let ack = packet(MessageType::NoiseEncrypted, 40);
         urgent_tx
-            .send(Job { packet: ack, plan: Plan::default(), report: false, progress: None, result: None, _slot: None })
+            .send(Job { packet: ack, plan: Plan::default(), report: false, progress: None, result: None, slot: None })
             .unwrap();
         let task_done = async {
             loop {

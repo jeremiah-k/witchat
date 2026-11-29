@@ -23,7 +23,7 @@ pub fn frames_for_link(packet: &Packet, link_limit: Option<usize>) -> Vec<Vec<u8
 
 pub struct MeshRouter {
     pub identity: Identity,
-    public_only: bool,
+    pub(crate) public_only: bool,
     pub peers: PeerTable,
     pub sessions: SessionTable,
     pub(crate) assembler: FragmentAssembler,
@@ -67,7 +67,7 @@ impl MeshRouter {
 
     /// Public mesh participant. Private control and content never reach its router.
     pub fn new_public(identity: Identity) -> Self {
-        Self { public_only: true, ..Self::new(identity) }
+        Self { public_only: true, assembler: FragmentAssembler::public_only(), ..Self::new(identity) }
     }
 
     pub fn local_peer_id(&self) -> PeerId {
@@ -152,7 +152,7 @@ impl MeshRouter {
             .then_some(sender)
     }
 
-    fn allows_public_packet(&self, packet: &Packet) -> bool {
+    pub(crate) fn allows_public_packet(&self, packet: &Packet) -> bool {
         let broadcast = crate::gossip::Gossip::broadcast(packet);
         let public_type = |ty| {
             matches!(MessageType::from_u8(ty), Some(MessageType::Message | MessageType::Announce | MessageType::Leave))

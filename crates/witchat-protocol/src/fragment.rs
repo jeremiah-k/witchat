@@ -67,6 +67,9 @@ pub fn split_packet(packet: &Packet, chunk_size: Option<usize>) -> Option<Vec<Pa
     if full.len() <= chunk {
         return Some(vec![packet.clone()]);
     }
+    if full.len().div_ceil(chunk) > MAX_FRAGMENTS {
+        return None;
+    }
     let chunks: Vec<&[u8]> = full.chunks(chunk).collect();
     let total = chunks.len() as u16;
     // Random per packet, as in iOS: two fragmented packets from one sender
@@ -91,9 +94,16 @@ pub fn split_packet(packet: &Packet, chunk_size: Option<usize>) -> Option<Vec<Pa
     )
 }
 
-#[derive(Default)]
 pub struct FragmentAssembler {
     assemblies: HashMap<[u8; 8], Assembly>,
+    max_fragments: usize,
+}
+
+impl Default for FragmentAssembler {
+    fn default() -> Self {
+        // Desktop peers historically accept the full wire index range.
+        Self { assemblies: HashMap::new(), max_fragments: u16::MAX as usize }
+    }
 }
 
 struct Assembly {
@@ -112,6 +122,11 @@ impl FragmentAssembler {
         Self::default()
     }
 
+    /// Stricter assembly budget for the public-only headless profile.
+    pub fn public_only() -> Self {
+        Self { max_fragments: MAX_FRAGMENTS, ..Self::default() }
+    }
+
     pub fn ingest(&mut self, fragment: Fragment) -> Option<Packet> {
         self.ingest_from(fragment, false)
     }
@@ -125,7 +140,7 @@ impl FragmentAssembler {
     /// A replayed piece makes the completed stream historical even if its
     /// last piece was live. Only pieces used in the assembly count.
     pub fn ingest_observed(&mut self, fragment: Fragment, broadcast: bool, replay: bool) -> Option<(Packet, bool)> {
-        if fragment.total == 0 || fragment.total as usize > MAX_FRAGMENTS || fragment.index >= fragment.total {
+        if fragment.total == 0 || fragment.total as usize > self.max_fragments || fragment.index >= fragment.total {
             return None;
         }
         let max_frame = payload_limits::max_frame_bytes(fragment.original_type);
@@ -210,6 +225,31 @@ mod tests {
 
     fn piece(id: u8, index: u16, total: u16) -> Fragment {
         Fragment { id: [id; 8], index, total, original_type: MessageType::Message as u8, data: vec![index as u8; 8] }
+    }
+
+    #[test]
+    fn public_assembly_limit_does_not_change_desktop_ingress() {
+        let oversized = piece(1, 0, MAX_FRAGMENTS as u16 + 1);
+        let mut public = FragmentAssembler::public_only();
+        assert!(public.ingest(oversized.clone()).is_none());
+        assert!(public.assemblies.is_empty());
+        let mut desktop = FragmentAssembler::new();
+        assert!(desktop.ingest(oversized).is_none());
+        assert_eq!(desktop.assemblies.len(), 1);
+        assert!(public.ingest(piece(2, 0, MAX_FRAGMENTS as u16)).is_none());
+        assert_eq!(public.assemblies.len(), 1);
+    }
+
+    #[test]
+    fn splitter_never_returns_a_set_above_the_compatible_limit() {
+        let mut packet = Packet::new(MessageType::Message as u8, [1; 8], Vec::new());
+        packet.version = 2;
+        packet.route = Some(vec![[2; 8]; 32]);
+        let size = packet.encode(false).unwrap().len();
+        assert!(size > MAX_FRAGMENTS);
+        assert!(split_packet(&packet, Some(1)).is_none());
+        let pieces = split_packet(&packet, Some(size.div_ceil(MAX_FRAGMENTS))).unwrap();
+        assert!(pieces.len() <= MAX_FRAGMENTS);
     }
 
     #[test]

@@ -85,6 +85,24 @@ fn drops_stale_and_future_packets() {
 }
 
 #[test]
+fn public_router_refuses_private_sync_before_spending_answer_quota() {
+    let mut holder = MeshRouter::new_public(Identity::generate("holder"));
+    let asker = MeshRouter::new(Identity::generate("asker"));
+    let mut ask = Packet::new(
+        MessageType::RequestSync as u8,
+        asker.identity.sender_id(),
+        RequestSync { types: Some(bundle_types()), ..RequestSync::empty_ask() }.encode(),
+    );
+    let mut out = Ingest::default();
+    holder.handle_request_sync(&asker.local_peer_id(), &ask, &mut out);
+    assert!(out.outbox.is_empty());
+    assert_eq!(holder.sync_stats().answered, 0);
+    ask.payload = RequestSync::empty_ask().encode();
+    holder.handle_request_sync(&asker.local_peer_id(), &ask, &mut out);
+    assert_eq!(holder.sync_stats().answered, 1);
+}
+
+#[test]
 fn rate_limits_answers_per_peer() {
     let mut holder = MeshRouter::new(Identity::generate("holder"));
     let mut asker = MeshRouter::new(Identity::generate("asker"));

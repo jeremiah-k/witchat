@@ -84,6 +84,7 @@ impl<S: HeadlessRadio> Node<S> {
 
     fn cancel_relay(&mut self, key: &str) {
         if self.pending_relays.remove(key).is_some() {
+            self.relay_order.retain(|queued| queued != key);
             self.stats.relay_cancelled += 1;
         }
     }
@@ -92,12 +93,15 @@ impl<S: HeadlessRadio> Node<S> {
         let range = relay_policy::relay_delay_ms(&packet, self.router.link_degree);
         let delay = rand::thread_rng().gen_range(range);
         let key = MeshRouter::dedup_key(&packet);
+        if self.pending_relays.contains_key(&key) {
+            return;
+        }
         if self.pending_relays.len() >= MAX_PENDING_RELAYS {
-            let oldest = self.pending_relays.iter().min_by_key(|(_, (_, _, at))| *at).map(|(k, _)| k.clone());
-            if let Some(oldest) = oldest {
+            if let Some(oldest) = self.relay_order.front().cloned() {
                 self.cancel_relay(&oldest);
             }
         }
+        self.relay_order.push_back(key.clone());
         let due = tokio::time::Instant::now() + Duration::from_millis(delay);
         self.pending_relays.insert(key, (packet, ingress.to_string(), due));
         self.stats.relay_scheduled += 1;
@@ -112,6 +116,7 @@ impl<S: HeadlessRadio> Node<S> {
             self.out.relay(packet, ingress);
             false
         });
+        self.relay_order.retain(|key| self.pending_relays.contains_key(key));
     }
 
     fn bind_link(&mut self, link: &str, generation: Option<u64>, peer: &str) {
@@ -397,6 +402,7 @@ impl<S: HeadlessRadio> Node<S> {
     ) {
         self.stats.relay_cancelled += self.pending_relays.len();
         self.pending_relays.clear();
+        self.relay_order.clear();
         let deadline = tokio::time::Instant::now() + STOP_WAIT;
         let _ = tokio::time::timeout(SEND_DRAIN, async {
             while !self.pending_sends.is_empty() {

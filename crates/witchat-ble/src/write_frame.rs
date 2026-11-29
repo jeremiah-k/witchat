@@ -42,6 +42,10 @@ impl WriteFence {
         Some(WritePermit(self))
     }
 
+    pub fn is_closed(&self) -> bool {
+        self.state.lock().unwrap_or_else(|p| p.into_inner()).0
+    }
+
     pub fn close(&self) {
         self.state.lock().unwrap_or_else(|p| p.into_inner()).0 = true;
     }

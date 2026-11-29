@@ -23,6 +23,7 @@ mod server {
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, Mutex as StdMutex};
+    use std::time::{Duration, Instant};
     use tokio::sync::{broadcast, mpsc, Mutex};
     use tokio::task::AbortHandle;
     use tracing::{debug, info, warn};
@@ -38,6 +39,7 @@ mod server {
 
     struct PeerStream {
         generation: u64,
+        seen: Instant,
         stream: NotificationStreamAssembler,
         disconnect_watch: AbortHandle,
     }
@@ -157,6 +159,8 @@ mod server {
             let from = format!("in:{}", address.to_string().to_ascii_uppercase());
             let frames = {
                 let mut map = self.assemblers.lock().unwrap_or_else(|p| p.into_inner());
+                let now = Instant::now();
+                map.retain(|_, stream| now.duration_since(stream.seen) < Duration::from_secs(30));
                 if !map.contains_key(&address) && map.len() >= MAX_INCOMING_STREAMS {
                     let _ = self.ctx.events.send(BleEvent::Error("incoming BLE stream capacity exhausted".into()));
                     return;
@@ -169,7 +173,12 @@ mod server {
                         entry.insert(stream)
                     }
                 };
-                stream.stream.append(&value).frames
+                stream.seen = now;
+                let frames = stream.stream.append(&value).frames;
+                if !stream.stream.is_pending() {
+                    map.remove(&address);
+                }
+                frames
             };
             self.emit_frames(&from, frames);
         }
@@ -186,15 +195,29 @@ mod server {
             let generation = self.next_generation.fetch_add(1, Ordering::Relaxed);
             let weak = Arc::downgrade(self);
             let watch = tokio::spawn(async move {
-                if let Ok(events) = device.events().await {
-                    if matches!(device.is_connected().await, Ok(true)) {
-                        futures::pin_mut!(events);
-                        while let Some(event) = events.next().await {
-                            if matches!(event, DeviceEvent::PropertyChanged(DeviceProperty::Connected(false))) {
-                                break;
+                loop {
+                    // Monitoring errors are not evidence of disconnection.
+                    // Retry while the bounded partial stream still exists.
+                    if let Ok(events) = device.events().await {
+                        match device.is_connected().await {
+                            Ok(false) => break,
+                            Ok(true) => {
+                                futures::pin_mut!(events);
+                                let mut disconnected = false;
+                                while let Some(event) = events.next().await {
+                                    if matches!(event, DeviceEvent::PropertyChanged(DeviceProperty::Connected(false))) {
+                                        disconnected = true;
+                                        break;
+                                    }
+                                }
+                                if disconnected {
+                                    break;
+                                }
                             }
+                            Err(_) => {}
                         }
                     }
+                    tokio::time::sleep(Duration::from_secs(1)).await;
                 }
                 if let Some(shared) = weak.upgrade() {
                     let mut streams = shared.assemblers.lock().unwrap_or_else(|p| p.into_inner());
@@ -205,6 +228,7 @@ mod server {
             });
             Some(PeerStream {
                 generation,
+                seen: Instant::now(),
                 stream: NotificationStreamAssembler::default(),
                 disconnect_watch: watch.abort_handle(),
             })
@@ -216,7 +240,13 @@ mod server {
             let (tx, mut rx) = mpsc::channel::<WriteFrame>(LINK_QUEUE);
             let current = tx.downgrade();
             let limit = Arc::new(LinkLimit::unknown());
-            self.ctx.links.lock().await.insert(SHARED_LINK.into(), Link::new(tx, limit));
+            {
+                let mut links = self.ctx.links.lock().await;
+                if self.ctx.write_fence.is_closed() || links.contains_key(SHARED_LINK) {
+                    return;
+                }
+                links.insert(SHARED_LINK.into(), Link::new(tx, limit));
+            }
             info!("phone subscribed to our GATT server");
             let _ = self.ctx.events.send(BleEvent::Connected { name: SHARED_LINK.into(), id: SHARED_LINK.into() });
             let stopped = notifier.stopped();
@@ -230,6 +260,10 @@ mod server {
                             frame.complete(false);
                             break;
                         };
+                        if !self.ctx.links.lock().await.get(SHARED_LINK).is_some_and(|link| link.is_writer(&current)) {
+                            frame.complete(false);
+                            break;
+                        }
                         for chunk in frame.data.chunks(NOTIFICATION_PAYLOAD) {
                             if let Err(err) = notifier.notify(chunk.to_vec()).await {
                                 warn!(%err, "notification failed; closing inbound link");

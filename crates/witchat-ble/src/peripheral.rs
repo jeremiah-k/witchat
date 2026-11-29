@@ -37,6 +37,7 @@ impl BleCentral {
                 links: self.links.clone(),
                 events: self.events.clone(),
                 assemblers: Default::default(),
+                failed_notifiers: Default::default(),
                 write_fence: self.write_fence.clone(),
             };
             let started = tokio::task::spawn_blocking(move || server::Server::start(service, ctx))
@@ -94,7 +95,7 @@ mod server {
     use crate::link_limit::LinkLimit;
     use crate::write_frame::WriteFrame;
     use crate::writer::LINK_QUEUE;
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
     use std::sync::{Arc, Mutex as StdMutex};
     use std::time::{Duration, Instant};
     use tokio::sync::{broadcast, mpsc, Mutex};
@@ -119,6 +120,7 @@ mod server {
         pub links: Arc<Mutex<HashMap<String, Link>>>,
         pub events: broadcast::Sender<BleEvent>,
         pub assemblers: StdMutex<HashMap<String, (Instant, NotificationStreamAssembler)>>,
+        pub failed_notifiers: StdMutex<HashSet<String>>,
         pub write_fence: Arc<crate::write_frame::WriteFence>,
     }
 
@@ -322,7 +324,11 @@ mod server {
                     }
                     let (seen, stream) = map.entry(from.clone()).or_insert_with(|| (now, Default::default()));
                     *seen = now;
-                    stream.append(&data).frames
+                    let frames = stream.append(&data).frames;
+                    if !stream.is_pending() {
+                        map.remove(&from);
+                    }
+                    frames
                 };
                 for data in frames {
                     debug!(%from, bytes = data.len(), "frame from inbound link");
@@ -361,6 +367,11 @@ mod server {
             }
         }
         let mut links = ctx.links.blocking_lock();
+        if ctx.write_fence.is_closed() {
+            return Ok(());
+        }
+        let mut failed = ctx.failed_notifiers.lock().unwrap_or_else(|p| p.into_inner());
+        failed.retain(|id| current.contains_key(id));
         let gone: Vec<String> =
             links.keys().filter(|id| id.starts_with("in:") && !current.contains_key(*id)).cloned().collect();
         for id in gone {
@@ -370,7 +381,7 @@ mod server {
             let _ = ctx.events.send(BleEvent::Disconnected(id));
         }
         for (id, client) in current {
-            if links.contains_key(&id) {
+            if links.contains_key(&id) || failed.contains(&id) {
                 continue;
             }
             let limit = Arc::new(LinkLimit::for_client(client.clone()));
@@ -398,6 +409,10 @@ mod server {
                     frame.complete(false);
                     break;
                 };
+                if !ctx.links.blocking_lock().get(&id).is_some_and(|link| link.is_writer(&current)) {
+                    frame.complete(false);
+                    break;
+                }
                 // Phones reassemble a notification stream, so a frame larger
                 // than one notification is split rather than dropped.
                 let max = client.MaxNotificationSize().map(usize::from).unwrap_or(20).max(20);
@@ -405,27 +420,31 @@ mod server {
                 for chunk in frame.data.chunks(max) {
                     match notify(&characteristic, &client, chunk) {
                         Ok(GattCommunicationStatus::Success) => {}
-                        Ok(status) if status == GattCommunicationStatus::Unreachable => {
-                            info!(%id, "phone unreachable; dropping inbound link");
-                            let mut links = ctx.links.blocking_lock();
-                            if links.get(&id).is_some_and(|link| link.is_writer(&current)) {
-                                links.remove(&id);
-                                ctx.assemblers.lock().unwrap_or_else(|p| p.into_inner()).remove(&id);
-                                let _ = ctx.events.send(BleEvent::Disconnected(id.clone()));
-                            }
-                            return;
-                        }
                         Ok(status) => {
+                            warn!(%id, status = status.0, "notification refused; retiring stream");
                             handed_off = false;
-                            warn!(%id, status = status.0, "notification refused");
+                            break;
                         }
                         Err(err) => {
+                            warn!(%id, %err, "notification failed; retiring stream");
                             handed_off = false;
-                            warn!(%id, %err, "notification failed");
+                            break;
                         }
                     }
                 }
                 frame.complete(handed_off);
+                if !handed_off {
+                    // A missing chunk leaves the receiver's stream ambiguous.
+                    // Do not append later frames until the subscriber leaves.
+                    let mut links = ctx.links.blocking_lock();
+                    if links.get(&id).is_some_and(|link| link.is_writer(&current)) {
+                        links.remove(&id);
+                        ctx.failed_notifiers.lock().unwrap_or_else(|p| p.into_inner()).insert(id.clone());
+                        ctx.assemblers.lock().unwrap_or_else(|p| p.into_inner()).remove(&id);
+                        let _ = ctx.events.send(BleEvent::Disconnected(id.clone()));
+                    }
+                    break;
+                }
             }
             debug!(%id, "notify thread stopped");
         });
@@ -475,6 +494,7 @@ mod tests {
             links: Default::default(),
             events: tokio::sync::broadcast::channel(8).0,
             assemblers: Default::default(),
+            failed_notifiers: Default::default(),
             write_fence: Default::default(),
         };
         match Server::start(witchat_protocol::constants::SERVICE_UUID_TESTNET, ctx) {

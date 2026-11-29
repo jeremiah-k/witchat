@@ -110,6 +110,7 @@ struct Assembly {
     original_type: u8,
     total: u16,
     chunks: HashMap<u16, Vec<u8>>,
+    bytes: usize,
     seen: Instant,
     /// Addressed to everyone, so any neighbor may hold the missing pieces.
     broadcast: bool,
@@ -153,6 +154,7 @@ impl FragmentAssembler {
             original_type: fragment.original_type,
             total: fragment.total,
             chunks: HashMap::new(),
+            bytes: 0,
             seen: Instant::now(),
             broadcast,
             resync_asked: None,
@@ -164,18 +166,18 @@ impl FragmentAssembler {
         if entry.chunks.contains_key(&fragment.index) {
             return None;
         }
-        let assembled_so_far: usize = entry.chunks.values().map(|c| c.len()).sum();
-        if assembled_so_far + fragment.data.len() > max_frame {
+        if fragment.data.len() > max_frame.saturating_sub(entry.bytes) {
             self.assemblies.remove(&fragment.id);
             return None;
         }
+        entry.bytes += fragment.data.len();
         entry.has_replay |= replay;
         entry.chunks.insert(fragment.index, fragment.data);
         entry.seen = Instant::now();
         if entry.chunks.len() as u16 != entry.total {
             return None;
         }
-        let mut full = Vec::new();
+        let mut full = Vec::with_capacity(entry.bytes);
         for i in 0..entry.total {
             full.extend_from_slice(entry.chunks.get(&i)?);
         }
@@ -225,6 +227,24 @@ mod tests {
 
     fn piece(id: u8, index: u16, total: u16) -> Fragment {
         Fragment { id: [id; 8], index, total, original_type: MessageType::Message as u8, data: vec![index as u8; 8] }
+    }
+
+    #[test]
+    fn desktop_large_fragment_set_accounts_only_unique_bytes() {
+        let mut assembler = FragmentAssembler::new();
+        let total = u16::MAX;
+        for index in 0..total - 1 {
+            let mut frag = piece(1, index, total);
+            frag.data.clear();
+            assert!(assembler.ingest(frag).is_none());
+        }
+        let mut frag = piece(1, 0, total);
+        frag.data = vec![1; 100];
+        assert!(assembler.ingest(frag).is_none());
+        assert_eq!(assembler.assemblies[&[1; 8]].bytes, 0);
+        let frag = piece(1, total - 1, total);
+        assert!(assembler.ingest(frag).is_none());
+        assert!(assembler.assemblies.is_empty());
     }
 
     #[test]

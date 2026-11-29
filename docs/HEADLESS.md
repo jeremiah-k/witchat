@@ -52,8 +52,10 @@ Router-level dedup and fragment tables keep their existing caps.
 - `message` — one public text received.
 - `send_result` — an admitted send emits `queued` followed by a terminal result; an immediate refusal emits only its refusal, see below.
 - `goodbye` — last line: `reason` (`eof`, `requested`, `interrupt`, `input_failed`, `output_failed`),
-  `radio_released`, `os_held_links`. Pending sends get a terminal
-  `uncertain` result before `goodbye` if they cannot finish within the drain budget.
+  `radio_released`, `os_held_links`. `radio_released: true` is the explicit
+  successful radio-release report. A missing `goodbye` means radio release
+  cannot be established. Pending sends get a terminal `uncertain` result
+  before `goodbye` if they cannot finish within the drain budget.
 - `error` — refused input: `reason`, `request_id` when one was supplied.
 
 SIGINT (`Ctrl-C`) takes the `interrupt` path; SIGTERM is not caught and

@@ -128,8 +128,12 @@ impl<S: HeadlessRadio> Node<S> {
                 return;
             }
             let old = links.bind(link, peer);
-            let newest = links.views().into_iter().filter(|view| !view.inbound() && view.peer == Some(peer))
-                .max_by_key(|view| view.up_at).and_then(|view| links.key(view.id));
+            let newest = links
+                .views()
+                .into_iter()
+                .filter(|view| !view.inbound() && view.peer == Some(peer))
+                .max_by_key(|view| view.up_at)
+                .and_then(|view| links.key(view.id));
             newest.map_or_else(Vec::new, |replacement| {
                 old.into_iter().filter_map(|id| links.key(&id).map(|key| (key, replacement.clone()))).collect()
             })
@@ -153,9 +157,12 @@ impl<S: HeadlessRadio> Node<S> {
             if reset_bindings {
                 links.clear_peer_bindings();
             }
-            let retired: Vec<_> = links.views().iter()
+            let retired: Vec<_> = links
+                .views()
+                .iter()
                 .filter(|view| !known.iter().any(|(key, _)| key.id == view.id))
-                .map(|view| view.id.to_string()).collect();
+                .map(|view| view.id.to_string())
+                .collect();
             for id in retired {
                 links.down(&id);
             }

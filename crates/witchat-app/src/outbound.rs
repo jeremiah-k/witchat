@@ -201,7 +201,11 @@ impl<S: FrameSink> Outbound<S> {
         let (urgent_tx, urgent_rx) = unbounded_channel();
         let (bulk_tx, bulk_rx) = unbounded_channel();
         let worker = Arc::new(tokio::sync::Mutex::new(Some(tokio::spawn(run(
-            radio, urgent_rx, bulk_rx, evt_tx.clone(), stats.clone(),
+            radio,
+            urgent_rx,
+            bulk_rx,
+            evt_tx.clone(),
+            stats.clone(),
         )))));
         Self { lanes: Some((urgent_tx, bulk_tx)), evt_tx, central, stats, links, spool, slots, worker: Some(worker) }
     }
@@ -318,8 +322,7 @@ impl<S: FrameSink> Outbound<S> {
             .map_err(|_| QueueError::Full)?;
         let large = packet.encode(false).is_some_and(|b| b.len() > BULK_BYTES);
         let lane = if progress.is_some() || large { bulk } else { urgent };
-        lane.send(Job { packet: packet.clone(), plan, report, progress, result, slot })
-            .map_err(|_| QueueError::Closed)
+        lane.send(Job { packet: packet.clone(), plan, report, progress, result, slot }).map_err(|_| QueueError::Closed)
     }
 
     fn hold(&self, packet: &Packet) {
@@ -412,9 +415,7 @@ async fn run<S: FrameSink>(
 }
 
 /// Send one fragment of a transfer. Returns true when it is finished.
-async fn step<S: FrameSink>(
-    sink: &S, t: &mut Transfer, evt_tx: &Sender<UiEvent>, stats: &Mutex<SendStats>,
-) -> bool {
+async fn step<S: FrameSink>(sink: &S, t: &mut Transfer, evt_tx: &Sender<UiEvent>, stats: &Mutex<SendStats>) -> bool {
     if t.frames.is_none() {
         let limit = sink.write_limit().await;
         let frames = frames_for_link(&t.job.packet, limit);
@@ -523,10 +524,7 @@ mod tests {
     #[test]
     fn complete_handoff_is_not_partial() {
         let mut tracking = Handoffs::default();
-        tracking.observe(vec![LinkHandoff {
-            link: LinkKey { id: "link".into(), generation: 1 },
-            handed_off: true,
-        }]);
+        tracking.observe(vec![LinkHandoff { link: LinkKey { id: "link".into(), generation: 1 }, handed_off: true }]);
         let outcome = tracking.finish();
         assert!(outcome.handed_off());
         assert!(!outcome.partial());
@@ -581,9 +579,8 @@ mod tests {
         let (urgent_tx, urgent_rx) = unbounded_channel();
         let (bulk_tx, bulk_rx) = unbounded_channel();
         let (evt_tx, _evt_rx) = std::sync::mpsc::channel();
-        let job = |packet| Job {
-            packet, plan: Plan::default(), report: false, progress: None, result: None, slot: None,
-        };
+        let job =
+            |packet| Job { packet, plan: Plan::default(), report: false, progress: None, result: None, slot: None };
         for _ in 0..URGENT_BURST * 3 {
             urgent_tx.send(job(packet(MessageType::NoiseEncrypted, 2_000))).unwrap();
         }
@@ -592,18 +589,32 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(2), async {
             loop {
                 if sink.0.lock().unwrap().iter().any(|frame| {
-                    Packet::decode(frame).is_some_and(|p| p.type_id == MessageType::Fragment as u8
-                        && Fragment::decode(&p.payload).is_some_and(|f| f.original_type == MessageType::FileTransfer as u8))
+                    Packet::decode(frame).is_some_and(|p| {
+                        p.type_id == MessageType::Fragment as u8
+                            && Fragment::decode(&p.payload)
+                                .is_some_and(|f| f.original_type == MessageType::FileTransfer as u8)
+                    })
                 }) {
                     break;
                 }
                 tokio::task::yield_now().await;
             }
-        }).await.unwrap();
-        let first_bulk = sink.0.lock().unwrap().iter().position(|frame| {
-            Packet::decode(frame).is_some_and(|p| p.type_id == MessageType::Fragment as u8
-                        && Fragment::decode(&p.payload).is_some_and(|f| f.original_type == MessageType::FileTransfer as u8))
-        }).unwrap();
+        })
+        .await
+        .unwrap();
+        let first_bulk = sink
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .position(|frame| {
+                Packet::decode(frame).is_some_and(|p| {
+                    p.type_id == MessageType::Fragment as u8
+                        && Fragment::decode(&p.payload)
+                            .is_some_and(|f| f.original_type == MessageType::FileTransfer as u8)
+                })
+            })
+            .unwrap();
         assert!(first_bulk <= URGENT_BURST);
         worker.abort();
         let _ = worker.await;

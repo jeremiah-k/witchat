@@ -108,19 +108,31 @@ fn finite_input_is_processed_before_eof_goodbye() {
             self.0.lock().unwrap().extend_from_slice(bytes);
             Ok(bytes.len())
         }
-        fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
     }
     let output = Output::default();
-    process::run_with(Cursor::new(b"{\"v\":0,\"type\":\"radio_state\"}\n"), output.clone(), |commands, events| async move {
-        run_node(
-            Identity::generate("headless-test"),
-            RadioStartup { ready: false, advertising: false, reason: None, advertising_error: None },
-            None::<Arc<FakeRadio>>, None, commands, events,
-        ).await;
-        Ok(())
-    }).unwrap();
+    process::run_with(
+        Cursor::new(b"{\"v\":0,\"type\":\"radio_state\"}\n"),
+        output.clone(),
+        |commands, events| async move {
+            run_node(
+                Identity::generate("headless-test"),
+                RadioStartup { ready: false, advertising: false, reason: None, advertising_error: None },
+                None::<Arc<FakeRadio>>,
+                None,
+                commands,
+                events,
+            )
+            .await;
+            Ok(())
+        },
+    )
+    .unwrap();
     let data = output.0.lock().unwrap();
-    let events: Vec<Value> = std::str::from_utf8(&data).unwrap().lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    let events: Vec<Value> =
+        std::str::from_utf8(&data).unwrap().lines().map(|line| serde_json::from_str(line).unwrap()).collect();
     let error = events.iter().position(|v| v["type"] == "error").expect("queued input error");
     let goodbye = events.iter().position(|v| v["type"] == "goodbye").expect("EOF goodbye");
     assert!(error < goodbye);
@@ -169,9 +181,14 @@ async fn interrupt_shuts_down_cleanly() {
             let line = evt_rx.recv().await.unwrap();
             let _: Value = serde_json::from_str(&line).unwrap();
         }
-    }).await.expect("startup events timed out");
+    })
+    .await
+    .expect("startup events timed out");
     stop.request(ShutdownReason::Interrupt);
-    let report = tokio::time::timeout(STOP_WAIT + Duration::from_secs(2), task).await.expect("interrupt shutdown timed out").unwrap();
+    let report = tokio::time::timeout(STOP_WAIT + Duration::from_secs(2), task)
+        .await
+        .expect("interrupt shutdown timed out")
+        .unwrap();
     assert_eq!(report, ShutdownReason::Interrupt);
     let mut drain = evt_rx;
     loop {

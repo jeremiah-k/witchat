@@ -406,9 +406,14 @@ impl BleCentral {
 
     /// Capture actual attachment age and writer generation under the same lock.
     pub async fn writable_link_snapshot(&self) -> Vec<(LinkKey, Instant)> {
-        let mut links: Vec<_> = self.links.lock().await.iter().filter(|(_, link)| !link.tx.is_closed()).map(|(id, link)| {
-            (LinkKey { id: id.clone(), generation: link.generation }, link.since)
-        }).collect();
+        let mut links: Vec<_> = self
+            .links
+            .lock()
+            .await
+            .iter()
+            .filter(|(_, link)| !link.tx.is_closed())
+            .map(|(id, link)| (LinkKey { id: id.clone(), generation: link.generation }, link.since))
+            .collect();
         links.sort_by(|(a, _), (b, _)| a.cmp(b));
         links
     }
@@ -684,13 +689,16 @@ impl BleCentral {
                 let mut assembler = NotificationStreamAssembler::new();
                 while let Some(n) = notifications.next().await {
                     let current = links.lock().await;
-                    let Some(link) = current.get(&id).filter(|link| {
-                        link.heard.as_ref().is_some_and(|h| Arc::ptr_eq(h, &heard))
-                    }) else { break };
+                    let Some(link) =
+                        current.get(&id).filter(|link| link.heard.as_ref().is_some_and(|h| Arc::ptr_eq(h, &heard)))
+                    else {
+                        break;
+                    };
                     heard.touch();
                     for data in assembler.append(&n.value).frames {
                         debug!(from = %id, bytes = data.len(), "assembled mesh frame");
-                        let _ = events.send(BleEvent::Frame { from: id.clone(), generation: Some(link.generation), data });
+                        let _ =
+                            events.send(BleEvent::Frame { from: id.clone(), generation: Some(link.generation), data });
                     }
                 }
                 let mut current = links.lock().await;
@@ -956,9 +964,13 @@ async fn probe_within(id: &str, service: Uuid) -> Probe {
 }
 
 fn duplicate_is_current(links: &HashMap<String, Link>, old: &LinkKey, replacement: &LinkKey) -> bool {
-    old.id != replacement.id && !old.id.starts_with("in:") && !replacement.id.starts_with("in:")
+    old.id != replacement.id
+        && !old.id.starts_with("in:")
+        && !replacement.id.starts_with("in:")
         && links.get(&old.id).is_some_and(|link| link.generation == old.generation)
-        && links.get(&replacement.id).is_some_and(|link| link.generation == replacement.generation && !link.tx.is_closed())
+        && links
+            .get(&replacement.id)
+            .is_some_and(|link| link.generation == replacement.generation && !link.tx.is_closed())
 }
 
 fn take_silent(links: &mut HashMap<String, Link>) -> Vec<(String, Duration)> {

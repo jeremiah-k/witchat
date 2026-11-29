@@ -81,10 +81,13 @@ impl FakeRadio {
             BleEvent::Disconnected(id) => state.observed_links.retain(|(key, _)| key.id != *id),
             BleEvent::Radio { ready, detail } => {
                 state.scan_status = Some((*ready, detail.clone()));
-                if !*ready { state.observed_links.clear(); }
+                if !*ready {
+                    state.observed_links.clear();
+                }
             }
             BleEvent::Frame { from, generation, .. } if generation.is_none() => {
-                *generation = state.observed_links.iter().find(|(key, _)| key.id == *from).map(|(key, _)| key.generation);
+                *generation =
+                    state.observed_links.iter().find(|(key, _)| key.id == *from).map(|(key, _)| key.generation);
             }
             _ => {}
         }
@@ -268,7 +271,10 @@ impl Harness {
         self.cmd_tx = mpsc::channel(1).0; // replacing the field drops the real sender
         drop(self.cmd_tx);
         let task = self.task.take().expect("task");
-        let report = tokio::time::timeout(STOP_WAIT + Duration::from_secs(2), task).await.expect("EOF shutdown timed out").expect("node task");
+        let report = tokio::time::timeout(STOP_WAIT + Duration::from_secs(2), task)
+            .await
+            .expect("EOF shutdown timed out")
+            .expect("node task");
         let _ = self.evt_rx.try_recv();
         report
     }
@@ -276,7 +282,10 @@ impl Harness {
     /// Join the node task without ending stdin (after a shutdown command).
     async fn finish(mut self) -> ShutdownReason {
         let task = self.task.take().expect("task");
-        tokio::time::timeout(STOP_WAIT + Duration::from_secs(2), task).await.expect("requested shutdown timed out").expect("node task")
+        tokio::time::timeout(STOP_WAIT + Duration::from_secs(2), task)
+            .await
+            .expect("requested shutdown timed out")
+            .expect("node task")
     }
 }
 
@@ -350,7 +359,11 @@ async fn the_key_survives_hops_and_reconnects() {
     let relayed = h.node.message("mesh text", 1_700_000_000_000, DEFAULT_TTL - 1, false);
     let second_ingress = "in:CC";
     h2.radio.send_event(BleEvent::Connected { id: second_ingress.into(), name: "other phone".into() });
-    h2.radio.send_event(BleEvent::Frame { from: second_ingress.into(), generation: None, data: h.node.announce_frame() });
+    h2.radio.send_event(BleEvent::Frame {
+        from: second_ingress.into(),
+        generation: None,
+        data: h.node.announce_frame(),
+    });
     h2.radio.send_event(BleEvent::Frame { from: second_ingress.into(), generation: None, data: relayed });
     let relayed_event = h2.wait_for("message").await;
     assert_ne!(relayed_event["ingress"], direct["ingress"]);

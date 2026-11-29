@@ -114,47 +114,55 @@ impl<S: HeadlessRadio> Node<S> {
         });
     }
 
-    fn bind_link(&mut self, link: &str, peer: &str) {
+    fn bind_link(&mut self, link: &str, generation: Option<u64>, peer: &str) {
         let retire = {
             let mut links = self.out.links();
-            if links.peer_of(link) == Some(peer) || !links.views().iter().any(|view| view.id == link) {
+            let Some(key) = links.key(link) else { return };
+            // A retained frame from a retired writer cannot bind its replacement.
+            if Some(key.generation) != generation || links.peer_of(link) == Some(peer) {
                 return;
             }
-            links.bind(link, peer)
+            let old = links.bind(link, peer);
+            let newest = links.views().into_iter().filter(|view| !view.inbound() && view.peer == Some(peer))
+                .max_by_key(|view| view.up_at).and_then(|view| links.key(view.id));
+            newest.map_or_else(Vec::new, |replacement| {
+                old.into_iter().filter_map(|id| links.key(&id).map(|key| (key, replacement.clone()))).collect()
+            })
         };
-        let central = self.out.central().cloned();
-        for old in retire {
-            self.out.links().down(&old);
-            if let Some(central) = &central {
+        if let Some(central) = self.out.central().cloned() {
+            for (old, replacement) in retire {
                 let central = central.clone();
-                let old = old.clone();
                 tokio::spawn(async move {
-                    central.retire(&old).await;
+                    central.retire(&old, &replacement).await;
                 });
             }
         }
+        // The radio's successful retirement emits a disconnect; never remove
+        // the old link optimistically before checking both generations.
         self.radio_state();
     }
 
-    fn sync_links(&self, known: &[String], reset_bindings: bool) {
-        let mut links = self.out.links();
-        if reset_bindings {
-            links.clear_peer_bindings();
-        }
-        let retired: Vec<_> = links
-            .views()
-            .iter()
-            .filter(|view| !known.iter().any(|id| id == view.id))
-            .map(|view| view.id.to_string())
-            .collect();
-        for id in retired {
-            links.down(&id);
-        }
-        let observed_at = Instant::now();
-        for id in known {
-            if !links.views().iter().any(|view| view.id == id) {
-                links.up(id, observed_at);
+    fn sync_links(&mut self, known: &[(LinkKey, Instant)], reset_bindings: bool) {
+        let added = {
+            let mut links = self.out.links();
+            if reset_bindings {
+                links.clear_peer_bindings();
             }
+            let retired: Vec<_> = links.views().iter()
+                .filter(|view| !known.iter().any(|(key, _)| key.id == view.id))
+                .map(|view| view.id.to_string()).collect();
+            for id in retired {
+                links.down(&id);
+            }
+            let mut added = false;
+            for (key, since) in known {
+                added |= links.observe(key, *since);
+            }
+            added
+        };
+        if added {
+            self.send_announce();
+            self.out.flush_spool();
         }
     }
 
@@ -198,16 +206,7 @@ impl<S: HeadlessRadio> Node<S> {
             }
             BleEvent::PeerFound { .. } => {}
             BleEvent::Report(_) => {} // handled by a fresh snapshot in run_node
-            BleEvent::Connected { id, .. } => {
-                self.out.links().up(&id, Instant::now());
-                self.send_announce();
-                self.out.flush_spool();
-                self.radio_state();
-            }
-            BleEvent::Disconnected(id) => {
-                self.out.links().down(&id);
-                self.radio_state();
-            }
+            BleEvent::Connected { .. } | BleEvent::Disconnected(_) => {} // reconciled by run_node
             BleEvent::Error(err) => {
                 self.reason = Some(err);
                 self.radio_state();
@@ -216,15 +215,15 @@ impl<S: HeadlessRadio> Node<S> {
                 self.reason = Some(hint);
                 self.radio_state();
             }
-            BleEvent::Frame { from, data } => self.on_frame(&from, &data),
+            BleEvent::Frame { from, generation, data } => self.on_frame(&from, generation, &data),
         }
     }
 
-    fn on_frame(&mut self, from: &str, data: &[u8]) {
+    fn on_frame(&mut self, from: &str, generation: Option<u64>, data: &[u8]) {
         self.stats.frames_in += 1;
         let Some(packet) = Packet::decode(data) else { return };
         if let Some(peer) = self.router.direct_announcer_packet(&packet) {
-            self.bind_link(from, &peer.hex);
+            self.bind_link(from, generation, &peer.hex);
         }
         self.router.link_degree = self.out.links().degree();
         let mut ingest = self.router.ingest_packet(packet);

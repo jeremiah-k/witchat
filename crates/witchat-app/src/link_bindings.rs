@@ -11,6 +11,7 @@ use std::time::Instant;
 
 struct Link {
     up_at: Instant,
+    generation: Option<u64>,
     peer: Option<String>,
 }
 
@@ -36,7 +37,21 @@ impl LinkView<'_> {
 
 impl LinkBindings {
     pub fn up(&mut self, link: &str, now: Instant) {
-        self.links.insert(link.to_string(), Link { up_at: now, peer: None });
+        self.links.insert(link.to_string(), Link { up_at: now, generation: None, peer: None });
+    }
+
+    /// Reconcile an authoritative writer snapshot. An address reused by a
+    /// new generation must relearn its peer, even if no down event survived.
+    pub fn observe(&mut self, key: &witchat_ble::LinkKey, since: Instant) -> bool {
+        if self.links.get(&key.id).is_some_and(|link| link.generation == Some(key.generation)) {
+            return false;
+        }
+        self.links.insert(key.id.clone(), Link { up_at: since, generation: Some(key.generation), peer: None });
+        true
+    }
+
+    pub fn key(&self, id: &str) -> Option<witchat_ble::LinkKey> {
+        Some(witchat_ble::LinkKey { id: id.to_string(), generation: self.links.get(id)?.generation? })
     }
 
     pub fn clear_peer_bindings(&mut self) {
@@ -66,7 +81,9 @@ impl LinkBindings {
             return Vec::new();
         }
         outbound.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
-        outbound.into_iter().skip(1).map(|(id, _)| id.clone()).collect()
+        // Equal ages cannot establish which replacement is newer.
+        let newest = outbound[0].1;
+        outbound.into_iter().filter(|(_, at)| *at < newest).map(|(id, _)| id.clone()).collect()
     }
 
     pub fn peer_of(&self, link: &str) -> Option<&str> {
@@ -128,6 +145,32 @@ mod tests {
         assert!(b.bind("in:EE", "p1").is_empty());
         assert_eq!(b.degree(), 3, "p1 on two links is one neighbor");
         assert!(b.bind("BB", "p1").len() == 1, "a link that now carries p1 joins its group");
+    }
+
+    #[test]
+    fn a_snapshot_preserves_age_and_relearns_reused_addresses() {
+        let t0 = Instant::now();
+        let mut bindings = LinkBindings::default();
+        let old = witchat_ble::LinkKey { id: "AA".into(), generation: 1 };
+        let newer = witchat_ble::LinkKey { id: "ZZ".into(), generation: 2 };
+        assert!(bindings.observe(&newer, t0 + Duration::from_secs(1)));
+        assert!(bindings.observe(&old, t0));
+        assert!(bindings.bind("AA", "p1").is_empty());
+        assert_eq!(bindings.bind("ZZ", "p1"), ["AA"]);
+        assert!(!bindings.observe(&newer, t0 + Duration::from_secs(10)));
+        assert_eq!(bindings.peer_of("ZZ"), Some("p1"));
+        assert!(bindings.observe(&witchat_ble::LinkKey { generation: 3, ..newer }, t0 + Duration::from_secs(2)));
+        assert_eq!(bindings.peer_of("ZZ"), None);
+    }
+
+    #[test]
+    fn equal_attachment_ages_do_not_choose_an_arbitrary_replacement() {
+        let now = Instant::now();
+        let mut bindings = LinkBindings::default();
+        bindings.up("AA", now);
+        bindings.up("ZZ", now);
+        assert!(bindings.bind("AA", "p1").is_empty());
+        assert!(bindings.bind("ZZ", "p1").is_empty());
     }
 
     #[test]

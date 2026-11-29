@@ -9,7 +9,7 @@ async fn announce_binding_updates_neighbor_count_immediately() {
     }
     h.wait_for_matching("radio_state", |v| v["links"] == 2 && v["neighbors"] == 2).await;
     for link in [LINK_OUT, LINK_IN] {
-        h.radio.send_event(BleEvent::Frame { from: link.into(), data: h.node.announce_frame() });
+        h.radio.send_event(BleEvent::Frame { from: link.into(), generation: None, data: h.node.announce_frame() });
     }
     h.wait_for_matching("radio_state", |v| v["links"] == 2 && v["neighbors"] == 1).await;
     h.stop().await;
@@ -27,7 +27,7 @@ async fn lag_discards_stale_links_when_no_snapshot_is_available() {
     }
     // A stale link-up notification is retained, although the live snapshot
     // says no writable links exist. The following error is a FIFO checkpoint.
-    h.radio.send_event(BleEvent::Connected { id: LINK_OUT.into(), name: "stale".into() });
+    let _ = h.radio.events_tx.send(BleEvent::Connected { id: LINK_OUT.into(), name: "stale".into() });
     h.radio.send_event(BleEvent::Error("retained checkpoint".into()));
     let state = h.wait_for_matching("radio_state", |v| v["stats"]["channel_lagged"].as_u64().unwrap() > 0).await;
     assert_eq!(state["links"], 0);

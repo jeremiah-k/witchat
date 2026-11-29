@@ -517,7 +517,7 @@ impl Worker {
             }
             BleEvent::Error(err) => send(evt_tx, UiEvent::Error(err)),
             BleEvent::NeedsReset(hint) => send(evt_tx, UiEvent::NeedsReset(hint)),
-            BleEvent::Frame { from, data } => {
+            BleEvent::Frame { from, data, .. } => {
                 self.diag.frame_in(&from, data.len());
                 if let Some(peer) = self.router.direct_announcer(&data) {
                     self.bind_link(&from, &peer.hex);

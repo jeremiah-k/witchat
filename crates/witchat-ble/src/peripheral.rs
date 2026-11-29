@@ -330,9 +330,10 @@ mod server {
                     }
                     frames
                 };
+                let generation = ctx.links.blocking_lock().get(&from).map(Link::generation);
                 for data in frames {
                     debug!(%from, bytes = data.len(), "frame from inbound link");
-                    let _ = ctx.events.send(BleEvent::Frame { from: from.clone(), data });
+                    let _ = ctx.events.send(BleEvent::Frame { from: from.clone(), generation, data });
                 }
                 Ok(())
             },

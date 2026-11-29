@@ -186,7 +186,7 @@ mod server {
         fn emit_frames(&self, from: &str, frames: Vec<Vec<u8>>) {
             for data in frames {
                 debug!(%from, bytes = data.len(), "frame from inbound link");
-                let _ = self.ctx.events.send(BleEvent::Frame { from: from.to_string(), data });
+                let _ = self.ctx.events.send(BleEvent::Frame { from: from.to_string(), generation: None, data });
             }
         }
 

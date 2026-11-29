@@ -34,6 +34,8 @@ pub enum BleEvent {
     },
     Frame {
         from: String,
+        /// Known writable session, or None for a write-only ingress.
+        generation: Option<u64>,
         data: Vec<u8>,
     },
     Connected {
@@ -191,6 +193,11 @@ impl Link {
         if let Some(heard) = &self.heard {
             heard.touch();
         }
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation
     }
 
     pub(crate) fn is_writer(&self, writer: &mpsc::WeakSender<WriteFrame>) -> bool {
@@ -394,9 +401,16 @@ impl BleCentral {
     }
 
     pub async fn writable_links(&self) -> Vec<String> {
-        let mut ids: Vec<_> = self.links.lock().await.keys().cloned().collect();
-        ids.sort();
-        ids
+        self.writable_link_snapshot().await.into_iter().map(|(key, _)| key.id).collect()
+    }
+
+    /// Capture actual attachment age and writer generation under the same lock.
+    pub async fn writable_link_snapshot(&self) -> Vec<(LinkKey, Instant)> {
+        let mut links: Vec<_> = self.links.lock().await.iter().map(|(id, link)| {
+            (LinkKey { id: id.clone(), generation: link.generation }, link.since)
+        }).collect();
+        links.sort_by(|(a, _), (b, _)| a.cmp(b));
+        links
     }
 
     /// Watch the adapter forever: if the user turns Bluetooth off, wait; when it
@@ -667,13 +681,13 @@ impl BleCentral {
                 let mut assembler = NotificationStreamAssembler::new();
                 while let Some(n) = notifications.next().await {
                     let current = links.lock().await;
-                    if !current.get(&id).and_then(|link| link.heard.as_ref()).is_some_and(|h| Arc::ptr_eq(h, &heard)) {
-                        break;
-                    }
+                    let Some(link) = current.get(&id).filter(|link| {
+                        link.heard.as_ref().is_some_and(|h| Arc::ptr_eq(h, &heard))
+                    }) else { break };
                     heard.touch();
                     for data in assembler.append(&n.value).frames {
                         debug!(from = %id, bytes = data.len(), "assembled mesh frame");
-                        let _ = events.send(BleEvent::Frame { from: id.clone(), data });
+                        let _ = events.send(BleEvent::Frame { from: id.clone(), generation: Some(link.generation), data });
                     }
                 }
                 let mut current = links.lock().await;
@@ -792,6 +806,20 @@ impl BleCentral {
         self.backoff.lock().await.hold(id, Instant::now(), DUPLICATE_HOLD);
         info!(%id, "BLE link retired: same peer on a newer link");
         let _ = self.events.send(BleEvent::Disconnected(id.to_string()));
+        true
+    }
+
+    /// Retire only the exact old generation, and only while the replacement
+    /// generation still exists. A delayed duplicate decision cannot remove
+    /// a reconnected address or leave the peer without its surviving link.
+    pub async fn retire_duplicate_if_current(&self, old: &LinkKey, replacement: &LinkKey) -> bool {
+        let mut links = self.links.lock().await;
+        if !duplicate_is_current(&links, old, replacement) {
+            return false;
+        }
+        links.remove(&old.id);
+        self.backoff.lock().await.hold(&old.id, Instant::now(), DUPLICATE_HOLD);
+        let _ = self.events.send(BleEvent::Disconnected(old.id.clone()));
         true
     }
 
@@ -924,6 +952,12 @@ async fn probe_within(id: &str, service: Uuid) -> Probe {
         .unwrap_or_else(|_| Probe::Unreachable("service query: timed out".into()))
 }
 
+fn duplicate_is_current(links: &HashMap<String, Link>, old: &LinkKey, replacement: &LinkKey) -> bool {
+    old.id != replacement.id && !old.id.starts_with("in:") && !replacement.id.starts_with("in:")
+        && links.get(&old.id).is_some_and(|link| link.generation == old.generation)
+        && links.get(&replacement.id).is_some_and(|link| link.generation == replacement.generation)
+}
+
 fn take_silent(links: &mut HashMap<String, Link>) -> Vec<(String, Duration)> {
     let found: Vec<(String, Duration)> = links
         .iter()
@@ -946,6 +980,23 @@ fn advertisement_matches(props: Option<&btleplug::api::PeripheralProperties>, wa
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn duplicate_retirement_requires_both_live_generations() {
+        let make_link = || Link::new(mpsc::channel(1).0, Arc::new(LinkLimit::unknown()));
+        let mut links = HashMap::from([("old".into(), make_link()), ("new".into(), make_link())]);
+        let key = |id: &str, links: &HashMap<String, Link>| LinkKey { id: id.into(), generation: links[id].generation };
+        let old = key("old", &links);
+        let new = key("new", &links);
+        assert!(duplicate_is_current(&links, &old, &new));
+        links.remove("new");
+        assert!(!duplicate_is_current(&links, &old, &new));
+        links.insert("new".into(), make_link());
+        assert!(!duplicate_is_current(&links, &old, &new));
+        let new = key("new", &links);
+        links.insert("old".into(), make_link());
+        assert!(!duplicate_is_current(&links, &old, &new));
+    }
 
     #[test]
     fn on_mains_the_scan_never_rests() {

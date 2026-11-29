@@ -26,7 +26,7 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, mpsc};
-use witchat_ble::{BleCentral, BleEvent};
+use witchat_ble::{BleCentral, BleEvent, LinkKey};
 use witchat_core::MeshRouter;
 use witchat_crypto::Identity;
 use witchat_protocol::{hexutil, Packet};
@@ -73,13 +73,13 @@ trait HeadlessRadio: FrameSink {
     /// Read authoritative link and scan state after losing events.
     fn snapshot(&self) -> impl Future<Output = RadioSnapshot> + Send;
     /// Drop an outbound link that duplicates a newer one to the same peer.
-    fn retire(&self, id: &str) -> impl Future<Output = bool> + Send;
+    fn retire(&self, old: &LinkKey, replacement: &LinkKey) -> impl Future<Output = bool> + Send;
 }
 
 #[derive(Default)]
 struct RadioSnapshot {
     scan_status: Option<(bool, String)>,
-    writable: Vec<String>,
+    writable: Vec<(LinkKey, Instant)>,
 }
 
 impl HeadlessRadio for BleCentral {
@@ -88,11 +88,11 @@ impl HeadlessRadio for BleCentral {
     }
 
     async fn snapshot(&self) -> RadioSnapshot {
-        RadioSnapshot { scan_status: self.scan_status(), writable: self.writable_links().await }
+        RadioSnapshot { scan_status: self.scan_status(), writable: self.writable_link_snapshot().await }
     }
 
-    async fn retire(&self, id: &str) -> bool {
-        BleCentral::retire_duplicate(self, id).await
+    async fn retire(&self, old: &LinkKey, replacement: &LinkKey) -> bool {
+        BleCentral::retire_duplicate_if_current(self, old, replacement).await
     }
 }
 
@@ -257,9 +257,9 @@ async fn run_node<S: HeadlessRadio>(
                 Ok(event) => {
                     // Retained state notifications can predate the recovery
                     // snapshot. Reconcile against live state, but keep frames.
-                    if matches!(&event, BleEvent::Report(_)) {
+                    if matches!(&event, BleEvent::Report(_) | BleEvent::Connected { .. } | BleEvent::Disconnected(_)) {
                         node.refresh_live_links().await;
-                    } else if reconciling && matches!(&event, BleEvent::Radio { .. } | BleEvent::Connected { .. } | BleEvent::Disconnected(_)) {
+                    } else if reconciling && matches!(&event, BleEvent::Radio { .. }) {
                         node.recover_lagged_state(false).await;
                     } else {
                         node.on_ble(event);

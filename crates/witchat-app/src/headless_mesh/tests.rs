@@ -27,6 +27,9 @@ struct FakeState {
     /// whose frames split across two links.
     alternate: Option<(Vec<String>, Vec<String>)>,
     released: bool,
+    observed_links: Vec<(LinkKey, Instant)>,
+    scan_status: Option<(bool, String)>,
+    next_generation: u64,
 }
 
 impl FakeRadio {
@@ -66,7 +69,25 @@ impl FakeRadio {
         self.events_tx.subscribe()
     }
 
-    fn send_event(&self, event: BleEvent) {
+    fn send_event(&self, mut event: BleEvent) {
+        let mut state = self.state.lock().unwrap();
+        match &mut event {
+            BleEvent::Connected { id, .. } => {
+                state.next_generation += 1;
+                let generation = state.next_generation;
+                state.observed_links.retain(|(key, _)| key.id != *id);
+                state.observed_links.push((LinkKey { id: id.clone(), generation }, Instant::now()));
+            }
+            BleEvent::Disconnected(id) => state.observed_links.retain(|(key, _)| key.id != *id),
+            BleEvent::Radio { ready, detail } => {
+                state.scan_status = Some((*ready, detail.clone()));
+                if !*ready { state.observed_links.clear(); }
+            }
+            BleEvent::Frame { from, generation, .. } if generation.is_none() => {
+                *generation = state.observed_links.iter().find(|(key, _)| key.id == *from).map(|(key, _)| key.generation);
+            }
+            _ => {}
+        }
         let _ = self.events_tx.send(event);
     }
 
@@ -127,7 +148,8 @@ impl FrameSink for FakeRadio {
 
 impl HeadlessRadio for FakeRadio {
     async fn snapshot(&self) -> RadioSnapshot {
-        RadioSnapshot::default()
+        let state = self.state.lock().unwrap();
+        RadioSnapshot { writable: state.observed_links.clone(), scan_status: state.scan_status.clone() }
     }
 
     async fn release(&self) -> Vec<String> {
@@ -135,7 +157,7 @@ impl HeadlessRadio for FakeRadio {
         Vec::new()
     }
 
-    async fn retire(&self, _id: &str) -> bool {
+    async fn retire(&self, _old: &LinkKey, _replacement: &LinkKey) -> bool {
         false
     }
 }
@@ -233,12 +255,12 @@ impl Harness {
     async fn connect_peer(&mut self) {
         self.radio.send_event(BleEvent::Connected { id: LINK_IN.to_string(), name: "phone".into() });
         let announce = self.node.announce_frame();
-        self.radio.send_event(BleEvent::Frame { from: LINK_IN.to_string(), data: announce });
+        self.radio.send_event(BleEvent::Frame { from: LINK_IN.to_string(), generation: None, data: announce });
         self.wait_for_matching("radio_state", |v| v["neighbors"].as_u64().unwrap_or(0) >= 1).await;
     }
 
     async fn feed_message(&mut self, frame: Vec<u8>) {
-        self.radio.send_event(BleEvent::Frame { from: LINK_IN.to_string(), data: frame });
+        self.radio.send_event(BleEvent::Frame { from: LINK_IN.to_string(), generation: None, data: frame });
     }
 
     /// End stdin (EOF) and join the node task.
@@ -328,8 +350,8 @@ async fn the_key_survives_hops_and_reconnects() {
     let relayed = h.node.message("mesh text", 1_700_000_000_000, DEFAULT_TTL - 1, false);
     let second_ingress = "in:CC";
     h2.radio.send_event(BleEvent::Connected { id: second_ingress.into(), name: "other phone".into() });
-    h2.radio.send_event(BleEvent::Frame { from: second_ingress.into(), data: h.node.announce_frame() });
-    h2.radio.send_event(BleEvent::Frame { from: second_ingress.into(), data: relayed });
+    h2.radio.send_event(BleEvent::Frame { from: second_ingress.into(), generation: None, data: h.node.announce_frame() });
+    h2.radio.send_event(BleEvent::Frame { from: second_ingress.into(), generation: None, data: relayed });
     let relayed_event = h2.wait_for("message").await;
     assert_ne!(relayed_event["ingress"], direct["ingress"]);
     assert_eq!(relayed_event["key"].as_str().unwrap(), direct_key, "the key ignores TTL and link");
@@ -378,7 +400,7 @@ async fn fragmented_messages_reassemble_to_one_stable_key() {
     // Use a fresh receiver so deduplication cannot mask the direct path.
     let mut direct = harness(&[LINK_OUT]).await;
     direct.radio.send_event(BleEvent::Connected { id: LINK_IN.into(), name: "phone".into() });
-    direct.radio.send_event(BleEvent::Frame { from: LINK_IN.into(), data: h.node.announce_frame() });
+    direct.radio.send_event(BleEvent::Frame { from: LINK_IN.into(), generation: None, data: h.node.announce_frame() });
     direct.feed_message(full).await;
     let direct_event = direct.wait_for("message").await;
     assert_eq!(text_of(&direct_event), body);

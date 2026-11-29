@@ -98,6 +98,34 @@ fn process_stays_alive_past_the_former_shutdown_budget() {
     drop(client);
 }
 
+#[test]
+fn finite_input_is_processed_before_eof_goodbye() {
+    use std::io::{Cursor, Write};
+    #[derive(Clone, Default)]
+    struct Output(Arc<std::sync::Mutex<Vec<u8>>>);
+    impl Write for Output {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+    }
+    let output = Output::default();
+    process::run_with(Cursor::new(b"{\"v\":0,\"type\":\"radio_state\"}\n"), output.clone(), |commands, events| async move {
+        run_node(
+            Identity::generate("headless-test"),
+            RadioStartup { ready: false, advertising: false, reason: None, advertising_error: None },
+            None::<Arc<FakeRadio>>, None, commands, events,
+        ).await;
+        Ok(())
+    }).unwrap();
+    let data = output.0.lock().unwrap();
+    let events: Vec<Value> = std::str::from_utf8(&data).unwrap().lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    let error = events.iter().position(|v| v["type"] == "error").expect("queued input error");
+    let goodbye = events.iter().position(|v| v["type"] == "goodbye").expect("EOF goodbye");
+    assert!(error < goodbye);
+}
+
 #[tokio::test]
 async fn shutdown_command_releases_the_radio_within_bounds() {
     let mut h = harness(&[LINK_OUT]).await;
@@ -141,7 +169,7 @@ async fn interrupt_shuts_down_cleanly() {
         let _: Value = serde_json::from_str(&line).unwrap();
     }
     stop.request(ShutdownReason::Interrupt);
-    let report = task.await.unwrap();
+    let report = tokio::time::timeout(STOP_WAIT + Duration::from_secs(2), task).await.expect("interrupt shutdown timed out").unwrap();
     assert_eq!(report, ShutdownReason::Interrupt);
     let mut drain = evt_rx;
     loop {

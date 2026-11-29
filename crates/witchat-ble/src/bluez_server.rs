@@ -51,6 +51,7 @@ mod server {
     pub(crate) struct Ctx {
         pub links: Arc<Mutex<HashMap<String, Link>>>,
         pub events: broadcast::Sender<BleEvent>,
+        pub write_fence: Arc<crate::write_frame::WriteFence>,
     }
 
     /// Dropping it unpublishes the service and stops advertising.
@@ -225,6 +226,10 @@ mod server {
                     _ = &mut stopped => break,
                     frame = rx.recv() => {
                         let Some(frame) = frame else { break };
+                        let Some(_permit) = self.ctx.write_fence.enter() else {
+                            frame.complete(false);
+                            break;
+                        };
                         for chunk in frame.data.chunks(NOTIFICATION_PAYLOAD) {
                             if let Err(err) = notifier.notify(chunk.to_vec()).await {
                                 warn!(%err, "notification failed; closing inbound link");

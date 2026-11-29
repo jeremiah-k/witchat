@@ -168,7 +168,7 @@ pub struct Outbound<S: FrameSink = BleCentral> {
     links: Arc<Mutex<LinkBindings>>,
     spool: Arc<Mutex<RelaySpool>>,
     slots: Option<Arc<Semaphore>>,
-    worker: Option<tokio::task::AbortHandle>,
+    worker: Option<Arc<tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>>,
 }
 
 impl<S: FrameSink> Clone for Outbound<S> {
@@ -200,13 +200,18 @@ impl<S: FrameSink> Outbound<S> {
         };
         let (urgent_tx, urgent_rx) = unbounded_channel();
         let (bulk_tx, bulk_rx) = unbounded_channel();
-        let worker = tokio::spawn(run(radio, urgent_rx, bulk_rx, evt_tx.clone(), stats.clone())).abort_handle();
+        let worker = Arc::new(tokio::sync::Mutex::new(Some(tokio::spawn(run(
+            radio, urgent_rx, bulk_rx, evt_tx.clone(), stats.clone(),
+        )))));
         Self { lanes: Some((urgent_tx, bulk_tx)), evt_tx, central, stats, links, spool, slots, worker: Some(worker) }
     }
 
-    pub(crate) fn stop(&self) {
+    pub(crate) async fn stop(&self) {
         if let Some(worker) = &self.worker {
-            worker.abort();
+            if let Some(task) = worker.lock().await.take() {
+                task.abort();
+                let _ = task.await;
+            }
         }
     }
 

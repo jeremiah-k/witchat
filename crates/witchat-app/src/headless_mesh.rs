@@ -84,7 +84,7 @@ struct RadioSnapshot {
 
 impl HeadlessRadio for BleCentral {
     async fn release(&self) -> Vec<String> {
-        BleCentral::shutdown(self).await
+        BleCentral::shutdown_headless(self).await
     }
 
     async fn snapshot(&self) -> RadioSnapshot {
@@ -291,7 +291,24 @@ async fn run_node<S: HeadlessRadio>(
                 Some((request_id, outcome)) => node.on_send_result(request_id, outcome),
                 None => break ShutdownReason::Interrupt,
             },
-            reason = node.evt_tx.stop.wait() => break reason,
+            reason = node.evt_tx.stop.wait() => {
+                if matches!(reason, ShutdownReason::Eof | ShutdownReason::Requested) {
+                    // The input thread may announce shutdown before startup
+                    // finishes. Drain the finite admitted backlog in FIFO order.
+                    cmd_rx.close();
+                    while let Ok(line) = cmd_rx.try_recv() {
+                        match line {
+                            CommandLine::Text(line) => node.handle_line(&line),
+                            CommandLine::TooLong => node.error(None, "line too long"),
+                            CommandLine::InvalidUtf8 => node.error(None, "invalid utf-8"),
+                        }
+                        if node.shutdown.is_some() {
+                            break;
+                        }
+                    }
+                }
+                break node.shutdown.take().unwrap_or(reason);
+            },
         }
         if let Some(reason) = node.shutdown.take() {
             break reason;

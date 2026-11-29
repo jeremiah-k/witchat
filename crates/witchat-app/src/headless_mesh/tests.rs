@@ -217,7 +217,7 @@ impl Harness {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         loop {
             assert!(tokio::time::Instant::now() < deadline, "timed out waiting for a {kind} event");
-            let line = tokio::time::timeout(Duration::from_secs(5), self.evt_rx.recv())
+            let line = tokio::time::timeout_at(deadline, self.evt_rx.recv())
                 .await
                 .expect("timed out")
                 .expect("event channel closed");
@@ -246,7 +246,7 @@ impl Harness {
         self.cmd_tx = mpsc::channel(1).0; // replacing the field drops the real sender
         drop(self.cmd_tx);
         let task = self.task.take().expect("task");
-        let report = task.await.expect("node task");
+        let report = tokio::time::timeout(STOP_WAIT + Duration::from_secs(2), task).await.expect("EOF shutdown timed out").expect("node task");
         let _ = self.evt_rx.try_recv();
         report
     }
@@ -254,7 +254,7 @@ impl Harness {
     /// Join the node task without ending stdin (after a shutdown command).
     async fn finish(mut self) -> ShutdownReason {
         let task = self.task.take().expect("task");
-        task.await.expect("node task")
+        tokio::time::timeout(STOP_WAIT + Duration::from_secs(2), task).await.expect("requested shutdown timed out").expect("node task")
     }
 }
 
@@ -326,8 +326,12 @@ async fn the_key_survives_hops_and_reconnects() {
     let mut h2 = harness(&[LINK_OUT]).await;
     h2.connect_peer().await;
     let relayed = h.node.message("mesh text", 1_700_000_000_000, DEFAULT_TTL - 1, false);
-    h2.feed_message(relayed).await;
+    let second_ingress = "in:CC";
+    h2.radio.send_event(BleEvent::Connected { id: second_ingress.into(), name: "other phone".into() });
+    h2.radio.send_event(BleEvent::Frame { from: second_ingress.into(), data: h.node.announce_frame() });
+    h2.radio.send_event(BleEvent::Frame { from: second_ingress.into(), data: relayed });
     let relayed_event = h2.wait_for("message").await;
+    assert_ne!(relayed_event["ingress"], direct["ingress"]);
     assert_eq!(relayed_event["key"].as_str().unwrap(), direct_key, "the key ignores TTL and link");
     h2.stop().await;
     h.stop().await;
@@ -371,10 +375,15 @@ async fn fragmented_messages_reassemble_to_one_stable_key() {
     }
     let event = h.wait_for("message").await;
     assert_eq!(text_of(&event), body);
-    // The key matches what an unfragmented copy of the same body gets.
-    let expected = message_key(event["peer_id"].as_str().unwrap(), event["timestamp_ms"].as_u64().unwrap(), &body);
-    assert_eq!(event["key"].as_str().unwrap(), expected);
-    let _ = full;
+    // Use a fresh receiver so deduplication cannot mask the direct path.
+    let mut direct = harness(&[LINK_OUT]).await;
+    direct.radio.send_event(BleEvent::Connected { id: LINK_IN.into(), name: "phone".into() });
+    direct.radio.send_event(BleEvent::Frame { from: LINK_IN.into(), data: h.node.announce_frame() });
+    direct.feed_message(full).await;
+    let direct_event = direct.wait_for("message").await;
+    assert_eq!(text_of(&direct_event), body);
+    assert_eq!(event["key"], direct_event["key"]);
+    direct.stop().await;
     h.stop().await;
 }
 

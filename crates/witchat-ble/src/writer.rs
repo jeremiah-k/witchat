@@ -10,7 +10,7 @@ use crate::backoff::AttachBackoff;
 use crate::central::{BleEvent, Link};
 use crate::link_limit::LinkLimit;
 use crate::scan_error::{explain_write_error, is_closed_link_error, is_transient_write_error};
-use crate::write_frame::WriteFrame;
+use crate::write_frame::{WriteFence, WriteFrame};
 use btleplug::api::{CharPropFlags, Characteristic, Peripheral as _, WriteType};
 use btleplug::platform::Peripheral;
 use std::collections::HashMap;
@@ -31,6 +31,7 @@ pub(crate) struct WriterCtx {
     pub links: Arc<Mutex<HashMap<String, Link>>>,
     pub backoff: Arc<Mutex<AttachBackoff>>,
     pub events: broadcast::Sender<BleEvent>,
+    pub write_fence: Arc<WriteFence>,
 }
 
 pub(crate) fn spawn(
@@ -48,6 +49,10 @@ pub(crate) fn spawn(
         let mut logged_limit = None;
         let mut peer_closed = false;
         while let Some(frame) = rx.recv().await {
+            let Some(_permit) = ctx.write_fence.enter() else {
+                frame.complete(false);
+                break;
+            };
             let max_write = limit.max_write();
             if max_write.is_some() && max_write != logged_limit {
                 info!(%id, max_write, fast_ok, "BLE link write size");

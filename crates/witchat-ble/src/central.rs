@@ -6,7 +6,7 @@ use crate::report::{LinkEntry, RadioReport, ScanEntry};
 use crate::scan_error::{
     explain_scan_error, is_already_scanning, is_expected_attach_error, is_retryable_scan_error, radio_off_hint,
 };
-use crate::write_frame::WriteFrame;
+use crate::write_frame::{WriteFence, WriteFrame};
 use crate::writer::{self, WriterCtx};
 use btleplug::api::{Central, CentralState, CharPropFlags, Characteristic, Manager as _, Peripheral as _, ScanFilter};
 use btleplug::platform::{Adapter, Manager, Peripheral};
@@ -261,6 +261,7 @@ pub struct BleCentral {
     low_power: AtomicBool,
     /// Set by [`Self::shutdown`]: no more scanning or attaching.
     stopping: AtomicBool,
+    pub(crate) write_fence: Arc<WriteFence>,
     pub(crate) events: broadcast::Sender<BleEvent>,
     pub(crate) include_testnet: bool,
     #[cfg(any(windows, target_os = "linux"))]
@@ -300,6 +301,7 @@ impl BleCentral {
             scan_status: Default::default(),
             low_power: AtomicBool::new(false),
             stopping: AtomicBool::new(false),
+            write_fence: Default::default(),
             events,
             include_testnet: false,
             #[cfg(any(windows, target_os = "linux"))]
@@ -649,7 +651,12 @@ impl BleCentral {
             let _ = peripheral.disconnect().await;
             return Err(format!("{name}: shutting down"));
         }
-        let ctx = WriterCtx { links: self.links.clone(), backoff: self.backoff.clone(), events: self.events.clone() };
+        let ctx = WriterCtx {
+            links: self.links.clone(),
+            backoff: self.backoff.clone(),
+            events: self.events.clone(),
+            write_fence: self.write_fence.clone(),
+        };
         let tx = writer::spawn(id.clone(), peripheral.clone(), characteristic, limit.clone(), ctx);
         self.links.lock().await.insert(id.clone(), Link::outbound(tx, limit, heard, peripheral));
         self.backoff.lock().await.succeeded(&id);
@@ -776,6 +783,7 @@ impl BleCentral {
     /// Returns the phones the OS still reports connected afterwards.
     pub async fn shutdown(&self) -> Vec<String> {
         self.stopping.store(true, Ordering::SeqCst);
+        self.write_fence.close();
         self.scan_alive.store(false, Ordering::SeqCst);
         let _ = self.adapter.stop_scan().await;
         #[cfg(any(windows, target_os = "linux"))]
@@ -793,6 +801,16 @@ impl BleCentral {
         let held = tokio::task::spawn_blocking(move || held_by_os(&ids)).await.unwrap_or_default();
         info!(advertised, links, still_connected = held.len(), "BLE released for exit");
         held
+    }
+
+    /// Headless shutdown fences native writes before releasing the links.
+    /// The process supervisor bounds this wait; if a native call stalls, the
+    /// parent receives radio_released=false rather than a false success.
+    pub async fn shutdown_headless(&self) -> Vec<String> {
+        self.stopping.store(true, Ordering::SeqCst);
+        self.write_fence.close();
+        self.write_fence.wait_settled().await;
+        self.shutdown().await
     }
 
     /// Forget an attach backoff so the next scan pass tries the device.

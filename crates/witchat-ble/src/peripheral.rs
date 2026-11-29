@@ -33,8 +33,12 @@ impl BleCentral {
         };
         #[cfg(windows)]
         {
-            let ctx =
-                server::Ctx { links: self.links.clone(), events: self.events.clone(), assemblers: Default::default() };
+            let ctx = server::Ctx {
+                links: self.links.clone(),
+                events: self.events.clone(),
+                assemblers: Default::default(),
+                write_fence: self.write_fence.clone(),
+            };
             let started = tokio::task::spawn_blocking(move || server::Server::start(service, ctx))
                 .await
                 .map_err(|e| PeripheralError::Other(e.to_string()))??;
@@ -44,7 +48,11 @@ impl BleCentral {
         }
         #[cfg(target_os = "linux")]
         {
-            let ctx = crate::bluez_server::Ctx { links: self.links.clone(), events: self.events.clone() };
+            let ctx = crate::bluez_server::Ctx {
+                links: self.links.clone(),
+                events: self.events.clone(),
+                write_fence: self.write_fence.clone(),
+            };
             let started = crate::bluez_server::start(service, ctx).await?;
             let status = started.status();
             *self.server.lock().unwrap_or_else(|p| p.into_inner()) = Some(started);
@@ -111,6 +119,7 @@ mod server {
         pub links: Arc<Mutex<HashMap<String, Link>>>,
         pub events: broadcast::Sender<BleEvent>,
         pub assemblers: StdMutex<HashMap<String, (Instant, NotificationStreamAssembler)>>,
+        pub write_fence: Arc<crate::write_frame::WriteFence>,
     }
 
     /// Keeps the WinRT objects alive; dropping it stops advertising.
@@ -304,7 +313,9 @@ mod server {
                 let frames = {
                     let mut map = ctx.assemblers.lock().unwrap_or_else(|p| p.into_inner());
                     let now = Instant::now();
-                    map.retain(|_, (seen, _)| now.duration_since(*seen) < Duration::from_secs(1));
+                    // A valid long write can pause for more than a second.
+                    // Keep a bounded number of streams for a full fragment-repair window.
+                    map.retain(|_, (seen, _)| now.duration_since(*seen) < Duration::from_secs(30));
                     if !map.contains_key(&from) && map.len() >= 16 {
                         let _ = ctx.events.send(BleEvent::Error("incoming BLE stream capacity exhausted".into()));
                         return Ok(());
@@ -383,6 +394,10 @@ mod server {
         let current = tx.downgrade();
         let spawned = std::thread::Builder::new().name(format!("witchat-notify-{id}")).spawn(move || {
             while let Some(frame) = rx.blocking_recv() {
+                let Some(_permit) = ctx.write_fence.enter() else {
+                    frame.complete(false);
+                    break;
+                };
                 // Phones reassemble a notification stream, so a frame larger
                 // than one notification is split rather than dropped.
                 let max = client.MaxNotificationSize().map(usize::from).unwrap_or(20).max(20);
@@ -456,7 +471,12 @@ mod tests {
     #[test]
     #[ignore = "advertises on the real Bluetooth adapter"]
     fn gatt_server_publishes() {
-        let ctx = server::Ctx { links: Default::default(), events: tokio::sync::broadcast::channel(8).0 };
+        let ctx = server::Ctx {
+            links: Default::default(),
+            events: tokio::sync::broadcast::channel(8).0,
+            assemblers: Default::default(),
+            write_fence: Default::default(),
+        };
         match Server::start(witchat_protocol::constants::SERVICE_UUID_TESTNET, ctx) {
             Ok(server) => {
                 println!("{}", server.status());

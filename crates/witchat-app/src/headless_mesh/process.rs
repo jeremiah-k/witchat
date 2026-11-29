@@ -160,6 +160,17 @@ pub(super) fn run_with<F: Future<Output = Result<()>>>(
     thread::Builder::new().name("headless-in".into()).spawn(move || loop {
         match read_command(&mut input) {
             Ok(Some(line)) if !cmd_tx.is_closed() => {
+                // Start the process-wide deadline even if native startup is
+                // stalled. Only a valid versioned shutdown command owns it.
+                if let CommandLine::Text(raw) = &line {
+                    if let Ok(value) = serde_json::from_str::<serde_json::Value>(raw) {
+                        if value.get("v").and_then(|v| v.as_u64()) == Some(super::PROTOCOL_VERSION as u64)
+                            && value.get("type").and_then(|v| v.as_str()) == Some("shutdown")
+                        {
+                            input_stop.request(ShutdownReason::Requested);
+                        }
+                    }
+                }
                 if cmd_tx.blocking_send(line).is_err() {
                     return;
                 }

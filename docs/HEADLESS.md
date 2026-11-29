@@ -59,7 +59,8 @@ Router-level dedup and fragment tables keep their existing caps.
 SIGINT (`Ctrl-C`) takes the `interrupt` path; SIGTERM is not caught and
 kills the process — a parent that owns the child should prefer stdin EOF or
 the `shutdown` command. The shutdown deadline starts on EOF, a shutdown
-command, interrupt, or pipe failure. After a shutdown command the parent
+command read from stdin, interrupt, or pipe failure. A shutdown command starts
+that deadline even if radio registration is still pending. After a shutdown command the parent
 can keep stdin open while waiting for the child to exit. Keep draining stdout
 through `goodbye`.
 
@@ -120,8 +121,10 @@ on the same writer generation for every frame. A reconnect at the same address
 has a new generation. On Linux the peripheral writer is BlueZ's shared
 notification session. It uses 20-byte notifications to accommodate
 subscribers whose negotiated MTU is unknown. It reports local D-Bus
-submission and cannot identify which phone received a notification. Public broadcast has no recipient
-acknowledgement.
+submission and cannot identify which phone received a notification. Even a
+consistent BlueZ session can span changes in its subscriber set: a multi-frame
+handoff is evidence of submission to the session, not to one physical phone.
+Public broadcast has no recipient acknowledgement.
 
 Wait for the terminal result for `r-7` before asking the node to stop.
 

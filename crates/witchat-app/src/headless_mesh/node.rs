@@ -411,7 +411,7 @@ impl<S: HeadlessRadio> Node<S> {
         for request_id in pending {
             self.on_send_result(request_id, None);
         }
-        self.out.stop();
+        let _ = tokio::time::timeout_at(deadline, self.out.stop()).await;
         let mut released = self.out.central().is_none();
         let mut os_held = Vec::new();
         if let Some(radio) = self.out.central().cloned() {

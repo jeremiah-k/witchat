@@ -58,6 +58,16 @@ async fn public_sync_serves_only_locally_confirmed_sends() {
     })
     .await
     .unwrap();
+    // The sync handler queues its entire response before the next command.
+    // This short tracked message follows those urgent jobs, so its terminal
+    // result fences the complete replay, not merely the first replay frame.
+    h.line(r#"{"v":1,"type":"send_public","request_id":"barrier","text":"barrier"}"#).await;
+    h.wait_for_matching("send_result", |v| v["request_id"] == "barrier" && v["state"] != "queued").await;
+    let replays: Vec<_> = h.radio.state.lock().unwrap().frames.iter().filter_map(|(frame, _)| {
+        let packet = Packet::decode(frame)?;
+        (packet.type_id == MessageType::Message as u8 && packet.is_rsr).then_some(packet.payload)
+    }).collect();
+    assert_eq!(replays, [b"confirmed".to_vec()]);
     h.stop().await;
 }
 
@@ -164,6 +174,12 @@ async fn shutdown_marks_a_pending_write_uncertain_before_goodbye() {
     h.wait_for("radio_state").await;
     h.line(r#"{"v":1,"type":"send_public","request_id":"pending","text":"maybe"}"#).await;
     let queued = h.wait_for("send_result").await;
+    h.radio.release_broadcasts(1); // allow the initial announce, not the public write
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while h.radio.message_frames() == 0 {
+            tokio::task::yield_now().await;
+        }
+    }).await.expect("tracked write never reached the radio");
     h.line(r#"{"v":1,"type":"shutdown"}"#).await;
     let terminal = h.wait_for("send_result").await;
     assert_eq!(terminal["state"], "uncertain");

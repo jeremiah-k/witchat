@@ -406,7 +406,7 @@ impl BleCentral {
 
     /// Capture actual attachment age and writer generation under the same lock.
     pub async fn writable_link_snapshot(&self) -> Vec<(LinkKey, Instant)> {
-        let mut links: Vec<_> = self.links.lock().await.iter().map(|(id, link)| {
+        let mut links: Vec<_> = self.links.lock().await.iter().filter(|(_, link)| !link.tx.is_closed()).map(|(id, link)| {
             (LinkKey { id: id.clone(), generation: link.generation }, link.since)
         }).collect();
         links.sort_by(|(a, _), (b, _)| a.cmp(b));
@@ -955,7 +955,7 @@ async fn probe_within(id: &str, service: Uuid) -> Probe {
 fn duplicate_is_current(links: &HashMap<String, Link>, old: &LinkKey, replacement: &LinkKey) -> bool {
     old.id != replacement.id && !old.id.starts_with("in:") && !replacement.id.starts_with("in:")
         && links.get(&old.id).is_some_and(|link| link.generation == old.generation)
-        && links.get(&replacement.id).is_some_and(|link| link.generation == replacement.generation)
+        && links.get(&replacement.id).is_some_and(|link| link.generation == replacement.generation && !link.tx.is_closed())
 }
 
 fn take_silent(links: &mut HashMap<String, Link>) -> Vec<(String, Duration)> {
@@ -983,7 +983,12 @@ mod tests {
 
     #[test]
     fn duplicate_retirement_requires_both_live_generations() {
-        let make_link = || Link::new(mpsc::channel(1).0, Arc::new(LinkLimit::unknown()));
+        let mut receivers = Vec::new();
+        let mut make_link = || {
+            let (tx, rx) = mpsc::channel(1);
+            receivers.push(rx);
+            Link::new(tx, Arc::new(LinkLimit::unknown()))
+        };
         let mut links = HashMap::from([("old".into(), make_link()), ("new".into(), make_link())]);
         let key = |id: &str, links: &HashMap<String, Link>| LinkKey { id: id.into(), generation: links[id].generation };
         let old = key("old", &links);
@@ -995,6 +1000,10 @@ mod tests {
         assert!(!duplicate_is_current(&links, &old, &new));
         let new = key("new", &links);
         links.insert("old".into(), make_link());
+        assert!(!duplicate_is_current(&links, &old, &new));
+        let old = key("old", &links);
+        assert!(duplicate_is_current(&links, &old, &new));
+        drop(receivers);
         assert!(!duplicate_is_current(&links, &old, &new));
     }
 

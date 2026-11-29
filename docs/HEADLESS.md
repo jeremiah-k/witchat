@@ -22,7 +22,7 @@ bad input.
 | Bound | Value | Behavior beyond it |
 | --- | --- | --- |
 | stdin line | 64 KiB | refused, `error`, then read the next line |
-| command backlog | 32 lines | input backpressure |
+| command backlog | 32 lines | up to 2 s admission wait, then input failure |
 | stdout backlog | 128 lines | stop with a failing exit status |
 | public text body | 32 KiB | `send_result` state `too_large` |
 | sends in flight | 16 | `send_result` state `overflow` |
@@ -128,7 +128,12 @@ subscribers whose negotiated MTU is unknown. It reports local D-Bus
 submission and cannot identify which phone received a notification. Even a
 consistent BlueZ session can span changes in its subscriber set: a multi-frame
 handoff is evidence of submission to the session, not to one physical phone.
-Public broadcast has no recipient acknowledgement.
+Public broadcast has no recipient acknowledgement. A timed-out native
+receipt does not cancel an already queued frame. `partial` and `uncertain`
+are not retry-safe refusals: a frame can still be written after the result.
+Do not automatically resubmit either state. An incomplete notification
+stream is retained only while progressing (30 s idle bound); a failed Windows
+notification retires that stream until the subscriber is observed to leave.
 
 Wait for the terminal result for `r-7` before asking the node to stop.
 

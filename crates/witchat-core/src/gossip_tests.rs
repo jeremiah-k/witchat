@@ -103,6 +103,22 @@ fn public_router_refuses_private_sync_before_spending_answer_quota() {
 }
 
 #[test]
+fn public_router_accepts_fragmented_directed_public_sync() {
+    let mut holder = MeshRouter::new_public(Identity::generate("holder"));
+    let asker = MeshRouter::new(Identity::generate("asker"));
+    let data = (0..400).map(|i| (i % 251) as u8).collect();
+    let req = RequestSync { types: Some(PUBLIC_MESSAGES), data, ..RequestSync::empty_ask() };
+    let ask = Packet::new(MessageType::RequestSync as u8, asker.identity.sender_id(), req.encode())
+        .with_recipient(holder.identity.sender_id());
+    let frames = crate::router::frames_for_link(&ask, Some(100));
+    assert!(frames.len() > 1);
+    for frame in frames {
+        holder.ingest(&frame);
+    }
+    assert_eq!(holder.sync_stats().answered, 1);
+}
+
+#[test]
 fn rate_limits_answers_per_peer() {
     let mut holder = MeshRouter::new(Identity::generate("holder"));
     let mut asker = MeshRouter::new(Identity::generate("asker"));

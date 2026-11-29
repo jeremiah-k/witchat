@@ -29,6 +29,26 @@ use witchat_protocol::{compression, padding, MessageType, Packet};
 /// The pass-2 field body, byte for byte.
 const LONG_BODY: &str = "android to linux long 2b7c this sentence carries variation alpha1 bravo2charlie3 delta4 echo5 foxtrot6 golf7 hotel8 india9 juliet10 kilo11lima12 mike13 november14 oscar15 papa16 quebec17 romeo18 sierra19tango20 uniform21 victor22 whiskey23 xray24 yankee25 zulu26 and numbers1234567890 mixed againa1b2c3d4e5f6g7h8i9j0k1l2m3n4o5p6q7r8s9t0u1v2w3x4y5z6 with filler thequick brown fox jumps over the lazy dog 0123456789 then repeats zz yy xxww vv uu tt ss rr qq pp oo nn mm ll kk jj ii hh gg ff ee dd cc bb aathen a second sweep aa bb cc dd ee ff gg hh ii jj kk ll mm nn oo pp qqrr ss tt uu vv ww xx yy zz 9876543210 and one more tailp1q2r3s4t5u6v7w8x9y0z1a2b3c4d5e6f7g8h9i0j1k2l3m4n5o6p7q8r9s0t1u2v3w4closing marker 9988 endofbody77";
 
+/// Independent raw DEFLATE fixture: Python zlib, level 1, Z_FIXED, wbits=-15.
+/// It deliberately uses a different block strategy from the local encoder.
+const LONG_DEFLATE_HEX: &str = concat!(
+    "4bcc4b29cacf4c5128c957c8c9cc2bad50c8c9cf4b57304a324f5628c9c82c56284ecd2b49cd4b4e55484e2c2aca4c2d",
+    "56284b2cca4c2cc9cccf5348cc29c8483454482a4a2ccb374ace482ccac94c35564849cd29493451484dcec8375548cb",
+    "af2829ca2f315348cfcf493357c8c82f49cdb150c8cc4bc94cb454c82a056a28313450c8ceccc93734ccc9cc4d343452",
+    "c8cdcc4e353456c8cb2f4bcd4d4a2d323451c82f06da6d68aa509058906868a650589a9a949a6c68ae50949f9b9a6f68",
+    "a1509c995a54946868599298979e6f64a0509a9799965f946b64a85096995c925f6464a4500ef44a766aa591b1424551",
+    "62a591894265625e766aaa91a94255694ea9919942625e8a425e29c8c262432363135333730b4b03a05b2a52531412d3",
+    "1333f3120d938c928d534c524dd3ccd2cd332c322db30cb20d738c728df34cf24d0bcc0acd8b2c8a2d4b0c4a0dcb8cca",
+    "8d2b4c2a4dabcc14ca334b3214d2327372528b80a1995a589a999c0d0caffcf23c50c8000320b7a05801e851b0ac424e",
+    "6255a5424a7eba8201dc09205d790a45a905a98925c50a55550a95950a1515e5e50a65650aa5a50a25250ac5c50a4545",
+    "0a85850a05050af9f90a79790ab9b90a39390ad9d90a59590a99990a19190ae9e90a69690aa9a90a29290ac9c90a4949",
+    "0a898960831381d19b9c0ff47a71796a6a015014240754015407540dd403d409d40f34056816d044a0b940d38176006d",
+    "02da575808b41ae800a033808e013a09e8b08a0a901b812eb5b430373335313602c62f2870f3f3521572f38b52154a12",
+    "33730a0c0b8d8a8c8b4d4a4c4bcdcacccb2d2a2c2b0daa0c138d928c934d524c53cdd2ccd32d322c330db20cb38d728c",
+    "734df24cf3cd0acc0b2d8a2c8b0d4a0c4b8dca8ccb4d9273f28b3381493537b1281b1880969616160aa97929f96949f9",
+    "2995e6e600",
+);
+
 /// The single-frame probe from the same capture pass.
 const SHORT_BODY: &str = "b final 3";
 
@@ -75,7 +95,10 @@ fn phone_signed_message(signer: &Identity, text: &str) -> (Vec<u8>, Vec<u8>) {
     let payload = text.as_bytes();
     let compressed = compression::should_compress(payload);
     let section = if compressed {
-        let deflate = compression::compress_raw(payload).expect("body must deflate");
+        assert_eq!(text, LONG_BODY, "the compressed fixture belongs to the long probe");
+        let deflate = witchat_protocol::hexutil::decode(LONG_DEFLATE_HEX).expect("fixture hex");
+        assert_eq!(compression::decompress(&deflate, payload.len()).unwrap(), payload);
+        assert_ne!(deflate, compression::compress_raw(payload).expect("local deflate"));
         assert!(deflate.len() < payload.len(), "deflate must shrink the body");
         let mut section = (payload.len() as u16).to_be_bytes().to_vec();
         section.extend_from_slice(&deflate);

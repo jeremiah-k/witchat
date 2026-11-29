@@ -186,8 +186,8 @@ pub(super) fn run_with<F: Future<Output = Result<()>>>(
                                 return;
                             }
                             if Instant::now() >= deadline {
-                                eprintln!("headless command admission timed out");
                                 input_stop.request(ShutdownReason::InputFailed);
+                                eprintln!("headless command admission timed out");
                                 return;
                             }
                             pending = line;
@@ -275,15 +275,16 @@ mod tests {
             input.push_str(suffix);
             let (finished, result) = sync::channel();
             let supervisor = thread::spawn(move || {
-                let outcome = run_with(io::Cursor::new(input.into_bytes()), io::sink(), |_commands, output| async move {
+                let outcome = run_with(io::Cursor::new(input.into_bytes()), io::sink(), |commands, output| async move {
                     assert_eq!(output.stop.wait().await, ShutdownReason::InputFailed);
-                    assert_eq!(_commands.len(), COMMAND_BACKLOG);
+                    assert_eq!(commands.len(), COMMAND_BACKLOG);
                     Ok(())
                 });
                 let _ = finished.send(outcome);
             });
             let outcome = result.recv_timeout(COMMAND_ADMISSION_WAIT + STOP_WAIT + SHUTDOWN_SLACK + Duration::from_secs(2));
-            assert!(outcome.expect("full command queue hid shutdown").is_err());
+            let error = outcome.expect("full command queue hid shutdown").unwrap_err();
+            assert_eq!(error.to_string(), "headless input failed");
             supervisor.join().unwrap();
         }
     }

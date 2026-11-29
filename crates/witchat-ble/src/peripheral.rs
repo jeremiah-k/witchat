@@ -312,6 +312,7 @@ mod server {
                         sync_subscribers(characteristic, &ctx)?;
                     }
                 }
+                let generation = ctx.links.blocking_lock().get(&from).map(Link::generation);
                 let frames = {
                     let mut map = ctx.assemblers.lock().unwrap_or_else(|p| p.into_inner());
                     let now = Instant::now();
@@ -330,7 +331,6 @@ mod server {
                     }
                     frames
                 };
-                let generation = ctx.links.blocking_lock().get(&from).map(Link::generation);
                 for data in frames {
                     debug!(%from, bytes = data.len(), "frame from inbound link");
                     let _ = ctx.events.send(BleEvent::Frame { from: from.clone(), generation, data });

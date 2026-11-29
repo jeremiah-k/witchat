@@ -2,9 +2,9 @@
 //! link, so the mesh loop only enqueues frames here and keeps reading.
 //!
 //! Two lanes: control traffic (handshakes, acks, DMs, announces, relays) and
-//! bulk transfers (files). A file goes out one fragment at a time and any
-//! control packet that arrives meanwhile is sent before the next fragment, so
-//! a 1 MiB photo can never starve a handshake or a delivery ack.
+//! bulk transfers (files). Both lanes advance at frame boundaries; up to
+//! eight urgent frame attempts precede each pending bulk frame. This keeps
+//! control traffic responsive without starving an admitted bulk transfer.
 //!
 //! Packets are cut into frames only when they are about to go out, sized to
 //! the links' negotiated write size so each frame is one radio packet.
@@ -318,7 +318,7 @@ impl<S: FrameSink> Outbound<S> {
             .map_err(|_| QueueError::Full)?;
         let large = packet.encode(false).is_some_and(|b| b.len() > BULK_BYTES);
         let lane = if progress.is_some() || large { bulk } else { urgent };
-        lane.send(Job { packet: packet.clone(), plan, report, progress, result, slot: slot })
+        lane.send(Job { packet: packet.clone(), plan, report, progress, result, slot })
             .map_err(|_| QueueError::Closed)
     }
 
@@ -418,7 +418,9 @@ async fn step<S: FrameSink>(
     if t.frames.is_none() {
         let limit = sink.write_limit().await;
         let frames = frames_for_link(&t.job.packet, limit);
-        tracing::info!(frames = frames.len(), link_limit = limit, "file: transfer started");
+        if t.job.progress.is_some() {
+            tracing::info!(frames = frames.len(), link_limit = limit, "file: transfer started");
+        }
         t.frames = Some(frames);
     }
     let frames = t.frames.as_deref().unwrap_or_default();
@@ -443,8 +445,10 @@ async fn step<S: FrameSink>(
         }
     }
     if done {
-        let secs = t.started.elapsed().as_secs_f32();
-        tracing::info!(frames = total, links = t.delivered, secs, "file: transfer finished");
+        if t.job.progress.is_some() {
+            let secs = t.started.elapsed().as_secs_f32();
+            tracing::info!(frames = total, links = t.delivered, secs, "file: transfer finished");
+        }
         if t.delivered == 0 {
             if let Ok(mut stats) = stats.lock() {
                 stats.no_link += 1;
@@ -487,7 +491,7 @@ mod tests {
         }
 
         async fn broadcast_tracked(&self, _frame: &[u8], _skip: &[String]) -> Vec<LinkHandoff> {
-            unreachable!("desktop test traffic is untracked")
+            vec![LinkHandoff { link: LinkKey { id: "test".into(), generation: 1 }, handed_off: true }]
         }
 
         async fn write_limit(&self) -> Option<usize> {
@@ -526,6 +530,25 @@ mod tests {
         let outcome = tracking.finish();
         assert!(outcome.handed_off());
         assert!(!outcome.partial());
+    }
+
+    #[tokio::test]
+    async fn terminal_result_releases_the_admission_slot() {
+        let sink = Recorder::default();
+        let slots = Arc::new(Semaphore::new(1));
+        let (result, mut receipt) = oneshot::channel();
+        let mut transfer = Transfer::new(Job {
+            packet: packet(MessageType::Message, 40),
+            plan: Plan::default(),
+            report: false,
+            progress: None,
+            result: Some(result),
+            slot: Some(slots.clone().try_acquire_owned().unwrap()),
+        });
+        let (evt_tx, _evt_rx) = std::sync::mpsc::channel();
+        assert!(step(&sink, &mut transfer, &evt_tx, &Mutex::default()).await);
+        assert!(receipt.try_recv().unwrap().handed_off());
+        assert!(slots.try_acquire_owned().is_ok());
     }
 
     #[tokio::test]

@@ -814,7 +814,7 @@ impl BleCentral {
     /// a reconnected address or leave the peer without its surviving link.
     pub async fn retire_duplicate_if_current(&self, old: &LinkKey, replacement: &LinkKey) -> bool {
         let mut links = self.links.lock().await;
-        if !duplicate_is_current(&links, old, replacement) {
+        if self.stopping.load(Ordering::SeqCst) || !duplicate_is_current(&links, old, replacement) {
             return false;
         }
         links.remove(&old.id);

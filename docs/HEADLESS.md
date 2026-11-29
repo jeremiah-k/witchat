@@ -80,6 +80,8 @@ through `goodbye`.
   same-timestamp messages because the body digest differs. It is
   deliberately not a Rust process hash and not the raw packet payload,
   which compression, padding and legacy envelopes vary.
+  Newly compressed packets use raw DEFLATE. Re-encoding an unchanged packet
+  preserves the sender’s compressed bytes, including legacy zlib encoding.
 - **`provenance`** is `gossip` if the packet or any fragment used for
   reassembly carried the replay marker (`is_rsr`). Otherwise it is
   `live`. A mix of live and replayed fragments is treated as gossip.

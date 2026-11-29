@@ -350,3 +350,37 @@ pub fn fixed_id(bytes: &[u8]) -> [u8; SENDER_ID_SIZE] {
     id.copy_from_slice(&padded);
     id
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flate2::{write::ZlibEncoder, Compression};
+    use std::io::Write;
+
+    #[test]
+    fn legacy_zlib_survives_relay_and_payload_edits_use_raw_deflate() {
+        let payload = b"compress-me".repeat(150);
+        let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(&payload).unwrap();
+        let zlib = encoder.finish().unwrap();
+        let mut origin = Packet::new(0x03, [1; 8], payload);
+        origin.wire_payload = Some(crate::packet::WirePayload {
+            bytes: zlib.clone(),
+            compressed: true,
+            payload_digest: Sha256::digest(&origin.payload).into(),
+        });
+        let original = origin.encode(false).unwrap();
+        let preimage = origin.encode_for_signing().unwrap();
+        let mut decoded = Packet::decode(&original).unwrap();
+
+        assert!(decoded.decrement_ttl());
+        assert_eq!(decoded.encode_for_signing().unwrap(), preimage);
+        let relayed = Packet::decode(&decoded.encode(false).unwrap()).unwrap();
+        assert_eq!(relayed.wire_payload.unwrap().bytes, zlib);
+
+        decoded.payload[0] = b'X';
+        let amended = Packet::decode(&decoded.encode(false).unwrap()).unwrap();
+        assert_eq!(amended.payload, decoded.payload);
+        assert_eq!(amended.wire_payload.unwrap().bytes, compression::compress_raw(&decoded.payload).unwrap());
+    }
+}

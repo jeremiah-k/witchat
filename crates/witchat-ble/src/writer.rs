@@ -13,7 +13,7 @@ use crate::scan_error::{explain_write_error, is_closed_link_error, is_transient_
 use crate::write_frame::{WriteFence, WriteFrame};
 use btleplug::api::{CharPropFlags, Characteristic, Peripheral as _, WriteType};
 use btleplug::platform::Peripheral;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, mpsc, Mutex};
@@ -32,6 +32,7 @@ pub(crate) struct WriterCtx {
     pub backoff: Arc<Mutex<AttachBackoff>>,
     pub events: broadcast::Sender<BleEvent>,
     pub write_fence: Arc<WriteFence>,
+    pub writers: Arc<Mutex<HashSet<String>>>,
 }
 
 pub(crate) fn spawn(
@@ -53,6 +54,10 @@ pub(crate) fn spawn(
                 frame.complete(false);
                 break;
             };
+            if !ctx.links.lock().await.get(&id).is_some_and(|link| link.is_writer(&current)) {
+                frame.complete(false);
+                break;
+            }
             let max_write = limit.max_write();
             if max_write.is_some() && max_write != logged_limit {
                 info!(%id, max_write, fast_ok, "BLE link write size");
@@ -98,6 +103,7 @@ pub(crate) fn spawn(
             // connection half open.
             let _ = peripheral.disconnect().await;
         }
+        ctx.writers.lock().await.remove(&id);
         debug!(%id, "link writer stopped");
     });
     tx

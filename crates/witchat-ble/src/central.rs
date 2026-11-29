@@ -250,6 +250,9 @@ pub struct BleCentral {
     adapter: Adapter,
     pub(crate) links: Arc<Mutex<HashMap<String, Link>>>,
     inflight: Arc<Mutex<HashSet<String>>>,
+    // A retired writer owns its address until native teardown finishes.
+    writers: Arc<Mutex<HashSet<String>>>,
+    lifecycle_gate: Mutex<()>,
     backoff: Arc<Mutex<AttachBackoff>>,
     denials: Mutex<DenialWatch>,
     /// Phones that connected but timed out, for [`denials::STALL_HINT`].
@@ -293,6 +296,8 @@ impl BleCentral {
             adapter,
             links: Arc::new(Mutex::new(HashMap::new())),
             inflight: Arc::new(Mutex::new(HashSet::new())),
+            writers: Default::default(),
+            lifecycle_gate: Mutex::new(()),
             backoff: Arc::new(Mutex::new(AttachBackoff::default())),
             denials: Mutex::new(DenialWatch::default()),
             stalls: Mutex::new(DenialWatch::needing(STALLED_PHONES)),
@@ -341,6 +346,10 @@ impl BleCentral {
     }
 
     async fn start_scan_now(&self) -> Result<(), String> {
+        let _lifecycle = self.lifecycle_gate.lock().await;
+        if self.stopping.load(Ordering::SeqCst) {
+            return Err("BLE shutting down".into());
+        }
         // Windows UUID filters drop iOS/Android ads that put the service in
         // the scan response. Scan everything, match in software.
         let filter = if cfg!(windows) {
@@ -369,7 +378,14 @@ impl BleCentral {
     }
 
     fn publish_scan_status(&self, ready: bool, detail: String) {
-        *self.scan_status.lock().unwrap_or_else(|poison| poison.into_inner()) = Some((ready, detail.clone()));
+        let mut status = self.scan_status.lock().unwrap_or_else(|poison| poison.into_inner());
+        if status.as_ref().is_some_and(|(old_ready, old_detail)| *old_ready == ready && old_detail == &detail) {
+            return;
+        }
+        *status = Some((ready, detail.clone()));
+        if ready {
+            info!(%detail, "BLE scan ready");
+        }
         let _ = self.events.send(BleEvent::Radio { ready, detail });
     }
 
@@ -392,7 +408,6 @@ impl BleCentral {
 
         let mut scanning = false;
         let mut scan_started = Instant::now();
-        let mut last_ready: Option<bool> = None;
         let mut delay = Duration::from_millis(400);
 
         loop {
@@ -412,10 +427,7 @@ impl BleCentral {
                 }
                 self.scan_alive.store(false, Ordering::SeqCst);
                 self.drop_all_links().await;
-                if last_ready != Some(false) {
-                    last_ready = Some(false);
-                    self.publish_scan_status(false, radio_off_hint().into());
-                }
+                self.publish_scan_status(false, radio_off_hint().into());
                 tokio::time::sleep(Duration::from_secs(2)).await;
                 delay = Duration::from_millis(400);
                 continue;
@@ -440,21 +452,13 @@ impl BleCentral {
                     scan_started = Instant::now();
                     self.scan_alive.store(true, Ordering::SeqCst);
                     delay = Duration::from_millis(400);
-                    if last_ready != Some(true) {
-                        last_ready = Some(true);
-                        let radio = self.radio_state().await;
-                        info!(?radio, "scanning for official bitchat service UUID");
-                        self.publish_scan_status(true, "BLE scan started for official service UUID".into());
-                    }
+                    self.publish_scan_status(true, "BLE scan started for official service UUID".into());
                 }
                 Err(err) => {
                     scanning = false;
                     self.scan_alive.store(false, Ordering::SeqCst);
                     self.drop_all_links().await;
-                    if last_ready != Some(false) {
-                        last_ready = Some(false);
-                        self.publish_scan_status(false, explain_scan_error(&err));
-                    }
+                    self.publish_scan_status(false, explain_scan_error(&err));
                     if !is_retryable_scan_error(&err) {
                         tokio::time::sleep(Duration::from_secs(5)).await;
                     } else {
@@ -512,7 +516,13 @@ impl BleCentral {
                 self.drop_silent_links().await;
             }
             for p in peripherals {
+                if self.stopping.load(Ordering::SeqCst) {
+                    return Ok(());
+                }
                 let id = p.id().to_string();
+                if self.writers.lock().await.contains(&id) {
+                    continue;
+                }
                 {
                     // A phone already subscribed to our GATT server carries
                     // traffic both ways; a second, outbound link only doubles it.
@@ -541,8 +551,6 @@ impl BleCentral {
                 info!(%id, %name, "bitchat advertisement matched; attaching");
                 let _ = self.events.send(BleEvent::PeerFound { id: id.clone(), name: name.clone() });
                 if let Err(err) = self.attach(p.clone(), id.clone(), name).await {
-                    // Never leave a half-open GATT connection behind.
-                    let _ = p.disconnect().await;
                     let now = Instant::now();
                     let wait = if err.contains(gatt_probe::NO_SERVICE) {
                         self.backoff.lock().await.failed_without_service(&id, now)
@@ -574,6 +582,10 @@ impl BleCentral {
     }
 
     async fn attach(&self, peripheral: Peripheral, id: String, name: String) -> Result<(), String> {
+        let _lifecycle = self.lifecycle_gate.lock().await;
+        if self.stopping.load(Ordering::SeqCst) || self.writers.lock().await.contains(&id) {
+            return Ok(());
+        }
         {
             let mut inflight = self.inflight.lock().await;
             if !inflight.insert(id.clone()) {
@@ -583,7 +595,11 @@ impl BleCentral {
         // A phone that connected in to our GATT server also shows connected,
         // so this only means something when the attach then times out.
         let held = peripheral.is_connected().await.unwrap_or(false);
-        let result = self.attach_inner(peripheral, id.clone(), name).await;
+        let result = self.attach_inner(peripheral.clone(), id.clone(), name).await;
+        if result.is_err() {
+            // Finish teardown before another attach or shutdown may proceed.
+            let _ = peripheral.disconnect().await;
+        }
         self.inflight.lock().await.remove(&id);
         result.map_err(|err| if held && err.contains("timed out") { format!("{err}{LEFTOVER}") } else { err })
     }
@@ -593,10 +609,7 @@ impl BleCentral {
         match tokio::time::timeout(Duration::from_secs(12), peripheral.connect()).await {
             Ok(Ok(())) => info!(%id, "connected"),
             Ok(Err(err)) => return Err(format!("connect {name}: {err}")),
-            Err(_) => {
-                let _ = peripheral.disconnect().await;
-                return Err(format!("connect {name}: timed out"));
-            }
+            Err(_) => return Err(format!("connect {name}: timed out")),
         }
         // iOS/Android often need a beat after connect before the GATT database is visible.
         tokio::time::sleep(Duration::from_millis(250)).await;
@@ -627,28 +640,9 @@ impl BleCentral {
             }
         }
         let heard = Arc::new(Heard::new());
-        if let Ok(mut notifications) = peripheral.notifications().await {
-            let events = self.events.clone();
-            let links = self.links.clone();
-            let from = id.clone();
-            let heard = heard.clone();
-            tokio::spawn(async move {
-                let mut assembler = NotificationStreamAssembler::new();
-                while let Some(n) = notifications.next().await {
-                    heard.touch();
-                    let assembled = assembler.append(&n.value);
-                    for data in assembled.frames {
-                        debug!(from = %from, bytes = data.len(), "assembled mesh frame");
-                        let _ = events.send(BleEvent::Frame { from: from.clone(), data });
-                    }
-                }
-                links.lock().await.remove(&from);
-                let _ = events.send(BleEvent::Disconnected(from));
-            });
-        }
+        let notifications = peripheral.notifications().await.ok();
         let limit = Arc::new(LinkLimit::open(&id).await);
         if self.stopping.load(Ordering::SeqCst) {
-            let _ = peripheral.disconnect().await;
             return Err(format!("{name}: shutting down"));
         }
         let ctx = WriterCtx {
@@ -656,14 +650,39 @@ impl BleCentral {
             backoff: self.backoff.clone(),
             events: self.events.clone(),
             write_fence: self.write_fence.clone(),
+            writers: self.writers.clone(),
         };
+        self.writers.lock().await.insert(id.clone());
         let tx = writer::spawn(id.clone(), peripheral.clone(), characteristic, limit.clone(), ctx);
-        self.links.lock().await.insert(id.clone(), Link::outbound(tx, limit, heard, peripheral));
+        self.links.lock().await.insert(id.clone(), Link::outbound(tx, limit, heard.clone(), peripheral));
         self.backoff.lock().await.succeeded(&id);
         self.denials.lock().await.linked();
         self.stalls.lock().await.linked();
         self.jammed.lock().await.linked();
-        let _ = self.events.send(BleEvent::Connected { id, name });
+        let _ = self.events.send(BleEvent::Connected { id: id.clone(), name });
+        if let Some(mut notifications) = notifications {
+            let events = self.events.clone();
+            let links = self.links.clone();
+            tokio::spawn(async move {
+                let mut assembler = NotificationStreamAssembler::new();
+                while let Some(n) = notifications.next().await {
+                    let current = links.lock().await;
+                    if !current.get(&id).and_then(|link| link.heard.as_ref()).is_some_and(|h| Arc::ptr_eq(h, &heard)) {
+                        break;
+                    }
+                    heard.touch();
+                    for data in assembler.append(&n.value).frames {
+                        debug!(from = %id, bytes = data.len(), "assembled mesh frame");
+                        let _ = events.send(BleEvent::Frame { from: id.clone(), data });
+                    }
+                }
+                let mut current = links.lock().await;
+                if current.get(&id).and_then(|link| link.heard.as_ref()).is_some_and(|h| Arc::ptr_eq(h, &heard)) {
+                    current.remove(&id);
+                    let _ = events.send(BleEvent::Disconnected(id));
+                }
+            });
+        }
         Ok(())
     }
 
@@ -784,6 +803,7 @@ impl BleCentral {
     pub async fn shutdown(&self) -> Vec<String> {
         self.stopping.store(true, Ordering::SeqCst);
         self.write_fence.close();
+        let _lifecycle = self.lifecycle_gate.lock().await;
         self.scan_alive.store(false, Ordering::SeqCst);
         let _ = self.adapter.stop_scan().await;
         #[cfg(any(windows, target_os = "linux"))]
@@ -810,7 +830,13 @@ impl BleCentral {
         self.stopping.store(true, Ordering::SeqCst);
         self.write_fence.close();
         self.write_fence.wait_settled().await;
-        self.shutdown().await
+        let held = self.shutdown().await;
+        // Retired writers can still own a disconnect even after their link
+        // disappeared from the table. The headless deadline bounds this wait.
+        while !self.writers.lock().await.is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        held
     }
 
     /// Forget an attach backoff so the next scan pass tries the device.

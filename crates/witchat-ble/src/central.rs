@@ -597,7 +597,10 @@ impl BleCentral {
 
     async fn attach(&self, peripheral: Peripheral, id: String, name: String) -> Result<(), String> {
         let _lifecycle = self.lifecycle_gate.lock().await;
-        if self.stopping.load(Ordering::SeqCst) || self.writers.lock().await.contains(&id) {
+        if self.stopping.load(Ordering::SeqCst)
+            || self.write_fence.is_closed()
+            || self.writers.lock().await.contains(&id)
+        {
             return Ok(());
         }
         {

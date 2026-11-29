@@ -28,6 +28,8 @@ use witchat_protocol::{MessageType, Packet};
 const BULK_BYTES: usize = 16 * 469;
 /// Progress events per transfer (every 5 %).
 const PROGRESS_STEPS: usize = 20;
+/// Bound control traffic between bulk frames, even with continuously refilled lanes.
+const URGENT_BURST: usize = 8;
 
 /// Where frames go: the live BLE links, or a test double. The port for
 /// deterministic tests of everything above it.
@@ -288,7 +290,7 @@ impl<S: FrameSink> Outbound<S> {
     ) -> Result<(), QueueError> {
         let type_name = MessageType::from_u8(packet.type_id).map_or("unknown", |t| t.as_str());
         let plan = fanout::plan(packet, &self.links().views(), ingress);
-        if plan.spool {
+        if plan.spool && result.is_none() {
             self.hold(packet);
         }
         if let Ok(mut stats) = self.stats.lock() {
@@ -364,11 +366,16 @@ async fn run<S: FrameSink>(
 ) {
     let mut bulk: VecDeque<Transfer> = VecDeque::new();
     loop {
-        while let Ok(mut job) = urgent.try_recv() {
+        for _ in 0..URGENT_BURST {
+            let Ok(mut job) = urgent.try_recv() else { break };
             send_all(&*sink, &mut job, &evt_tx, &stats).await;
         }
-        while let Ok(job) = bulk_rx.try_recv() {
-            bulk.push_back(Transfer::new(job));
+        // Only fetch the next transfer when it is needed: a producer that
+        // continuously refills the bulk lane cannot monopolize this loop.
+        if bulk.is_empty() {
+            if let Ok(job) = bulk_rx.try_recv() {
+                bulk.push_back(Transfer::new(job));
+            }
         }
         if let Some(transfer) = bulk.front_mut() {
             if step(&*sink, transfer, &evt_tx).await {
@@ -532,6 +539,38 @@ mod tests {
         assert!(skips.len() > 2, "the long one went out in fragments");
         assert_eq!(skips[0], ["in:A", "B"]);
         assert!(skips[1..].iter().all(|s| s == &["in:A"]), "every fragment reaches every chosen link");
+    }
+
+    #[tokio::test]
+    async fn admitted_bulk_gets_a_frame_with_a_replenishable_urgent_backlog() {
+        let sink = Arc::new(Recorder::default());
+        let (urgent_tx, urgent_rx) = unbounded_channel();
+        let (bulk_tx, bulk_rx) = unbounded_channel();
+        let (evt_tx, _evt_rx) = std::sync::mpsc::channel();
+        let job = |packet| Job {
+            packet, plan: Plan::default(), report: false, progress: None, result: None, _slot: None,
+        };
+        for _ in 0..URGENT_BURST * 3 {
+            urgent_tx.send(job(packet(MessageType::NoiseEncrypted, 40))).unwrap();
+        }
+        bulk_tx.send(job(packet(MessageType::FileTransfer, 2_000))).unwrap();
+        let worker = tokio::spawn(run(sink.clone(), urgent_rx, bulk_rx, evt_tx, Default::default()));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if sink.0.lock().unwrap().iter().any(|frame| {
+                    Packet::decode(frame).is_some_and(|p| p.type_id == MessageType::Fragment as u8)
+                }) {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        }).await.unwrap();
+        let first_bulk = sink.0.lock().unwrap().iter().position(|frame| {
+            Packet::decode(frame).is_some_and(|p| p.type_id == MessageType::Fragment as u8)
+        }).unwrap();
+        assert!(first_bulk <= URGENT_BURST);
+        worker.abort();
+        let _ = worker.await;
     }
 
     #[tokio::test]

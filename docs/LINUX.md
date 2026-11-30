@@ -61,3 +61,12 @@ Closing the window leaves witchat in the tray when a notification-area host is r
 Identity is `identity.json` under the platform data dir. When a session Secret Service (GNOME Keyring, KWallet, KeePassXC, …) is running, the file is an envelope around ciphertext and the wrap key lives in the keyring; the 24 h DM outbox is sealed the same way. Without a keyring the identity is mode `0600` plaintext and the outbox stays in memory. Windows uses DPAPI for both.
 
 CI builds the Linux binary in [`.github/workflows/ci.yml`](../.github/workflows/ci.yml). Downloads are GitHub Releases built by CI from the tagged commit.
+
+### Notification scope
+
+A notification writer represents a BlueZ socket, not proof of delivery to an
+individual phone. BlueZ 5.66 can share one socket across subscribers; it may
+not expose every subscriber separately. The negotiated capacity and successful
+local datagram write describe that socket. Multi-phone delivery, including
+mixed MTUs and fallback from AcquireNotify to StartNotify, requires native
+qualification. A subscription log does not require the phone to send a write.

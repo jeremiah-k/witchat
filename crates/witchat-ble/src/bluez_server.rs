@@ -14,7 +14,8 @@ mod server {
     use bluer::gatt::local::{
         characteristic_control, Application, ApplicationHandle, Characteristic, CharacteristicControl,
         CharacteristicControlEvent, CharacteristicControlHandle, CharacteristicNotify, CharacteristicNotifyMethod,
-        CharacteristicRead, CharacteristicWrite, CharacteristicWriteMethod, CharacteristicWriteRequest, Service,
+        CharacteristicRead, CharacteristicWrite, CharacteristicWriteMethod, CharacteristicWriteRequest, ReqError,
+        Service,
     };
     use bluer::gatt::CharacteristicWriter;
     use bluer::{Adapter, Address, DeviceEvent, DeviceProperty, ErrorKind, Session};
@@ -41,6 +42,7 @@ mod server {
 
     struct PeerStream {
         generation: u64,
+        link_generation: Option<u64>,
         seen: Instant,
         stream: NotificationStreamAssembler,
         disconnect_watch: AbortHandle,
@@ -218,11 +220,7 @@ mod server {
                 write_without_response: true,
                 method: CharacteristicWriteMethod::Fun(Box::new(move |value, request| {
                     let shared = shared.clone();
-                    async move {
-                        shared.on_write(value, &request).await;
-                        Ok(())
-                    }
-                    .boxed()
+                    async move { shared.on_write(value, &request).await }.boxed()
                 })),
                 ..Default::default()
             }),
@@ -237,29 +235,30 @@ mod server {
     }
 
     impl Shared {
-        async fn on_write(self: &Arc<Self>, value: Vec<u8>, request: &CharacteristicWriteRequest) {
+        async fn on_write(self: &Arc<Self>, value: Vec<u8>, request: &CharacteristicWriteRequest) -> Result<(), ReqError> {
             if value.is_empty() {
-                return;
+                return Ok(());
             }
+            let Some(_permit) = self.ctx.write_fence.enter() else { return Err(ReqError::NotPermitted) };
             let address = request.device_address;
             let from = inbound_id(address);
             let links = self.ctx.links.lock().await;
-            if self.ctx.write_fence.is_closed() {
-                return;
-            }
             let generation = links.get(&from).map(Link::generation);
             let frames = {
                 let mut map = self.assemblers.lock().unwrap_or_else(|p| p.into_inner());
                 let now = Instant::now();
                 map.retain(|_, stream| now.duration_since(stream.seen) < Duration::from_secs(30));
+                if map.get(&address).is_some_and(|stream| stream.link_generation != generation) {
+                    map.remove(&address);
+                }
                 if !map.contains_key(&address) && map.len() >= MAX_INCOMING_STREAMS {
                     let _ = self.ctx.events.send(BleEvent::Error("incoming BLE stream capacity exhausted".into()));
-                    return;
+                    return Err(ReqError::Failed);
                 }
                 let stream = match map.entry(address) {
                     std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
                     std::collections::hash_map::Entry::Vacant(entry) => {
-                        let Some(stream) = self.watch_device(address) else { return };
+                        let Some(stream) = self.watch_device(address, generation) else { return Err(ReqError::Failed) };
                         info!(%from, mtu = request.mtu, "phone writing to our GATT server");
                         entry.insert(stream)
                     }
@@ -275,9 +274,10 @@ mod server {
                 debug!(%from, bytes = data.len(), "frame from inbound link");
                 let _ = self.ctx.events.send(BleEvent::Frame { from: from.clone(), generation, data });
             }
+            Ok(())
         }
 
-        fn watch_device(self: &Arc<Self>, address: Address) -> Option<PeerStream> {
+        fn watch_device(self: &Arc<Self>, address: Address, link_generation: Option<u64>) -> Option<PeerStream> {
             let device = self.adapter.device(address).ok()?;
             let generation = self.next_generation.fetch_add(1, Ordering::Relaxed);
             let weak = Arc::downgrade(self);
@@ -315,6 +315,7 @@ mod server {
             });
             Some(PeerStream {
                 generation,
+                link_generation,
                 seen: Instant::now(),
                 stream: NotificationStreamAssembler::default(),
                 disconnect_watch: watch.abort_handle(),

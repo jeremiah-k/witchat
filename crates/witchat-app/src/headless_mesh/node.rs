@@ -425,10 +425,12 @@ impl<S: HeadlessRadio> Node<S> {
         for request_id in pending {
             self.on_send_result(request_id, None);
         }
-        let _ = tokio::time::timeout_at(deadline, self.out.stop()).await;
+        // Retiring the scheduler must not consume the whole native cleanup budget.
+        let worker_deadline = deadline - Duration::from_millis(500);
+        let _ = tokio::time::timeout_at(worker_deadline, self.out.stop()).await;
         let no_radio = self.out.central().is_none();
         let mut report =
-            ShutdownReport { radio_released: no_radio, os_held_links: Vec::new(), os_held_links_known: no_radio };
+            ShutdownReport { radio_released: no_radio, os_held_links: Vec::new(), os_held_links_known: false };
         if let Some(radio) = self.out.central().cloned() {
             if let Ok(release) = tokio::time::timeout_at(deadline, radio.release()).await {
                 report = release;

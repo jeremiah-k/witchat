@@ -330,7 +330,6 @@ pub fn run(radio: RadioOptions, nickname: Option<String>) -> Result<()> {
             node_process(radio, nickname, commands, output)
         });
     if result.as_ref().is_err_and(|err| err.is::<process::ShutdownDeadline>()) {
-        eprintln!("witchat --headless-mesh: shutdown exceeded its bound; exiting");
         std::process::exit(3);
     }
     result

@@ -39,6 +39,10 @@ pub(super) struct Stop {
 
 impl Stop {
     pub(super) fn request(&self, reason: ShutdownReason) {
+        self.request_at(reason, Instant::now());
+    }
+
+    fn request_at(&self, reason: ShutdownReason, began: Instant) {
         if reason == ShutdownReason::OutputFailed {
             self.output_failed.store(true, Ordering::Relaxed);
         }
@@ -49,7 +53,7 @@ impl Stop {
             *current = Some(reason);
             true
         }) {
-            let _ = self.notices.send(Lifecycle::Stopping(Instant::now()));
+            let _ = self.notices.send(Lifecycle::Stopping(began));
         }
     }
 
@@ -175,7 +179,8 @@ pub(super) fn run_with<F: Future<Output = Result<()>>>(
                 }
                 // Preserve FIFO backpressure, but do not let a stalled worker
                 // hide EOF or shutdown forever behind a full queue.
-                let deadline = Instant::now() + COMMAND_ADMISSION_WAIT;
+                let began = Instant::now();
+                let deadline = began + COMMAND_ADMISSION_WAIT;
                 let mut pending = line;
                 loop {
                     match cmd_tx.try_send(pending) {
@@ -186,8 +191,7 @@ pub(super) fn run_with<F: Future<Output = Result<()>>>(
                                 return;
                             }
                             if Instant::now() >= deadline {
-                                input_stop.request(ShutdownReason::InputFailed);
-                                eprintln!("headless command admission timed out");
+                                input_stop.request_at(ShutdownReason::InputFailed, began);
                                 return;
                             }
                             pending = line;

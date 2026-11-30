@@ -7,9 +7,12 @@
 //! negotiates both shortly after connecting and may change them later.
 
 /// Below this the MTU exchange has not happened yet (the ATT default is 23).
+#[cfg(windows)]
 const NEGOTIATED_MIN: usize = 100;
 
 pub(crate) struct LinkLimit {
+    #[cfg(target_os = "linux")]
+    notification_capacity: Option<usize>,
     #[cfg(windows)]
     source: Option<platform::Source>,
 }
@@ -36,7 +39,9 @@ impl LinkLimit {
     pub(crate) fn unknown() -> Self {
         #[cfg(windows)]
         return Self { source: None };
-        #[cfg(not(windows))]
+        #[cfg(target_os = "linux")]
+        return Self { notification_capacity: None };
+        #[cfg(not(any(windows, target_os = "linux")))]
         return Self {};
     }
 
@@ -48,14 +53,34 @@ impl LinkLimit {
         Self { source: Some(platform::Source::Client(client)) }
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn for_notification(capacity: usize) -> Self {
+        Self { notification_capacity: Some(capacity) }
+    }
+
+    /// Byte-stream writers can use long writes; packet-oriented
+    /// notification sockets must fit the entire frame in one operation.
+    pub(crate) fn accepts_frame(&self, size: usize) -> bool {
+        #[cfg(target_os = "linux")]
+        return self.notification_capacity.is_none_or(|capacity| size <= capacity);
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = size;
+            true
+        }
+    }
+
     /// Largest payload one unacknowledged write or notification can carry,
     /// once negotiated.
     pub(crate) fn max_write(&self) -> Option<usize> {
+        #[cfg(target_os = "linux")]
+        return self.notification_capacity;
         #[cfg(windows)]
         let payload = self.source.as_ref().and_then(|s| s.max_payload());
-        #[cfg(not(windows))]
-        let payload: Option<usize> = None;
-        payload.filter(|n| *n >= NEGOTIATED_MIN)
+        #[cfg(windows)]
+        return payload.filter(|n| *n >= NEGOTIATED_MIN);
+        #[cfg(not(any(windows, target_os = "linux")))]
+        return None;
     }
 }
 
@@ -94,6 +119,16 @@ mod platform {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn notification_limits_are_strict_even_below_the_stream_threshold() {
+        let notification = LinkLimit::for_notification(64);
+        assert_eq!(notification.max_write(), Some(64));
+        assert!(notification.accepts_frame(64));
+        assert!(!notification.accepts_frame(65));
+        assert!(LinkLimit::unknown().accepts_frame(65));
+    }
 
     #[test]
     fn parses_windows_peripheral_ids() {

@@ -1,6 +1,4 @@
-//! BlueZ presents one notification session for all subscribers. Incoming
-//! writes name the device, but subscribing clients and their MTUs are not
-//! individually visible to this notification API.
+//! BlueZ GATT peripheral with one packet-oriented notification socket per subscriber.
 
 #[cfg(target_os = "linux")]
 pub(crate) use server::{start, Ctx, Server};
@@ -14,27 +12,28 @@ mod server {
     use crate::writer::LINK_QUEUE;
     use bluer::adv::{Advertisement, AdvertisementHandle, Type};
     use bluer::gatt::local::{
-        Application, ApplicationHandle, Characteristic, CharacteristicNotifier, CharacteristicNotify,
-        CharacteristicNotifyMethod, CharacteristicRead, CharacteristicWrite, CharacteristicWriteMethod,
-        CharacteristicWriteRequest, Service,
+        characteristic_control, Application, ApplicationHandle, Characteristic, CharacteristicControl,
+        CharacteristicControlEvent, CharacteristicControlHandle, CharacteristicNotify, CharacteristicNotifyMethod,
+        CharacteristicRead, CharacteristicWrite, CharacteristicWriteMethod, CharacteristicWriteRequest, Service,
     };
+    use bluer::gatt::CharacteristicWriter;
     use bluer::{Adapter, Address, DeviceEvent, DeviceProperty, ErrorKind, Session};
     use futures::{FutureExt, StreamExt};
     use std::collections::HashMap;
+    use std::io;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, Mutex as StdMutex};
     use std::time::{Duration, Instant};
     use tokio::sync::{broadcast, mpsc, Mutex};
-    use tokio::task::AbortHandle;
+    use tokio::task::{AbortHandle, JoinSet};
     use tracing::{debug, info, warn};
     use uuid::Uuid;
-    use witchat_protocol::constants::CHARACTERISTIC_UUID;
+    use witchat_protocol::constants::{CHARACTERISTIC_UUID, SENDER_ID_SIZE, V1_HEADER_SIZE};
     use witchat_protocol::NotificationStreamAssembler;
 
-    const SHARED_LINK: &str = "in:bluez";
-    /// ATT default MTU (23) minus the three-byte notification header. A
-    /// subscriber that has never written can still be using this minimum.
-    const NOTIFICATION_PAYLOAD: usize = 20;
+    const MIN_PACKET_BYTES: usize = V1_HEADER_SIZE + SENDER_ID_SIZE;
+    const MAX_NOTIFICATION_LINKS: usize = 16;
+    const NOTIFY_TIMEOUT: Duration = Duration::from_secs(2);
     const MAX_INCOMING_STREAMS: usize = 16;
 
     struct PeerStream {
@@ -58,6 +57,7 @@ mod server {
 
     /// Dropping it unpublishes the service and stops advertising.
     pub(crate) struct Server {
+        _notifications: JoinSet<()>,
         _advertisement: AdvertisementHandle,
         _application: ApplicationHandle,
         _session: Session,
@@ -99,11 +99,12 @@ mod server {
             assemblers: StdMutex::new(HashMap::new()),
             next_generation: AtomicU64::new(0),
         });
+        let (control, handle) = characteristic_control();
         let application = Application {
             services: vec![Service {
                 uuid: service,
                 primary: true,
-                characteristics: vec![characteristic(shared)],
+                characteristics: vec![characteristic(shared.clone(), handle)],
                 ..Default::default()
             }],
             ..Default::default()
@@ -116,15 +117,20 @@ mod server {
             ..Default::default()
         };
         let advertisement = adapter.advertise(advertisement).await.map_err(bluez("advertise"))?;
+        let mut notifications = JoinSet::new();
+        notifications.spawn(shared.notifications(control));
         info!(%service, adapter = adapter.name(), "BlueZ GATT server advertising");
-        Ok(Server { _advertisement: advertisement, _application: application, _session: session })
+        Ok(Server {
+            _advertisement: advertisement,
+            _application: application,
+            _session: session,
+            _notifications: notifications,
+        })
     }
 
     /// Read, write, write-without-response and notify, as iOS
     /// `BLEService+LinkLayerPeripheralRole`.
-    fn characteristic(shared: Arc<Shared>) -> Characteristic {
-        let on_write = shared.clone();
-        let on_notify = shared;
+    fn characteristic(shared: Arc<Shared>, control_handle: CharacteristicControlHandle) -> Characteristic {
         Characteristic {
             uuid: CHARACTERISTIC_UUID,
             read: Some(CharacteristicRead {
@@ -136,27 +142,31 @@ mod server {
                 write: true,
                 write_without_response: true,
                 method: CharacteristicWriteMethod::Fun(Box::new(move |value, request| {
-                    on_write.on_write(value, &request);
-                    async { Ok(()) }.boxed()
+                    let shared = shared.clone();
+                    async move {
+                        shared.on_write(value, &request).await;
+                        Ok(())
+                    }
+                    .boxed()
                 })),
                 ..Default::default()
             }),
             notify: Some(CharacteristicNotify {
                 notify: true,
-                method: CharacteristicNotifyMethod::Fun(Box::new(move |notifier| {
-                    let shared = on_notify.clone();
-                    async move { shared.serve(notifier).await }.boxed()
-                })),
+                method: CharacteristicNotifyMethod::Io,
                 ..Default::default()
             }),
+            control_handle,
             ..Default::default()
         }
     }
 
     impl Shared {
-        fn on_write(self: &Arc<Self>, value: Vec<u8>, request: &CharacteristicWriteRequest) {
+        async fn on_write(self: &Arc<Self>, value: Vec<u8>, request: &CharacteristicWriteRequest) {
             let address = request.device_address;
-            let from = format!("in:{}", address.to_string().to_ascii_uppercase());
+            let from = inbound_id(address);
+            let links = self.ctx.links.lock().await;
+            let generation = links.get(&from).map(Link::generation);
             let frames = {
                 let mut map = self.assemblers.lock().unwrap_or_else(|p| p.into_inner());
                 let now = Instant::now();
@@ -180,13 +190,9 @@ mod server {
                 }
                 frames
             };
-            self.emit_frames(&from, frames);
-        }
-
-        fn emit_frames(&self, from: &str, frames: Vec<Vec<u8>>) {
             for data in frames {
                 debug!(%from, bytes = data.len(), "frame from inbound link");
-                let _ = self.ctx.events.send(BleEvent::Frame { from: from.to_string(), generation: None, data });
+                let _ = self.ctx.events.send(BleEvent::Frame { from: from.clone(), generation, data });
             }
         }
 
@@ -234,52 +240,143 @@ mod server {
             })
         }
 
-        /// BlueZ starts one notify session when the first phone subscribes
-        /// and stops it when the last one leaves.
-        async fn serve(&self, mut notifier: CharacteristicNotifier) {
-            let (tx, mut rx) = mpsc::channel::<WriteFrame>(LINK_QUEUE);
-            let current = tx.downgrade();
-            let limit = Arc::new(LinkLimit::unknown());
-            {
-                let mut links = self.ctx.links.lock().await;
-                if self.ctx.write_fence.is_closed() || links.contains_key(SHARED_LINK) {
-                    return;
-                }
-                links.insert(SHARED_LINK.into(), Link::new(tx, limit));
-            }
-            info!("phone subscribed to our GATT server");
-            let _ = self.ctx.events.send(BleEvent::Connected { name: SHARED_LINK.into(), id: SHARED_LINK.into() });
-            let stopped = notifier.stopped();
-            tokio::pin!(stopped);
-            'session: loop {
+        async fn notifications(self: Arc<Self>, mut control: CharacteristicControl) {
+            let mut serving = JoinSet::new();
+            loop {
                 tokio::select! {
-                    _ = &mut stopped => break,
-                    frame = rx.recv() => {
-                        let Some(frame) = frame else { break };
-                        let Some(_permit) = self.ctx.write_fence.enter() else {
-                            frame.complete(false);
-                            break;
-                        };
-                        if !self.ctx.links.lock().await.get(SHARED_LINK).is_some_and(|link| link.is_writer(&current)) {
-                            frame.complete(false);
-                            break;
-                        }
-                        for chunk in frame.data.chunks(NOTIFICATION_PAYLOAD) {
-                            if let Err(err) = notifier.notify(chunk.to_vec()).await {
-                                warn!(%err, "notification failed; closing inbound link");
-                                break 'session;
+                    biased;
+                    _ = serving.join_next(), if !serving.is_empty() => {}
+                    event = control.next() => match event {
+                        Some(CharacteristicControlEvent::Notify(writer)) => {
+                            if serving.len() < MAX_NOTIFICATION_LINKS {
+                                self.start_writer(writer, &mut serving).await;
+                            } else {
+                                warn!("BlueZ notification link capacity exhausted");
                             }
                         }
-                        frame.complete(true);
+                        Some(CharacteristicControlEvent::Write(request)) => request.reject(bluer::gatt::local::ReqError::NotSupported),
+                        None => break,
+                    },
+                }
+            }
+        }
+
+        async fn start_writer(self: &Arc<Self>, writer: CharacteristicWriter, serving: &mut JoinSet<()>) {
+            let id = inbound_id(writer.device_address());
+            // BlueR supplies the effective payload capacity for this socket.
+            let capacity = writer.mtu();
+            if capacity < MIN_PACKET_BYTES {
+                debug!(%id, capacity, "notification cannot hold a mesh packet");
+                return;
+            }
+            let (tx, rx) = mpsc::channel::<WriteFrame>(LINK_QUEUE);
+            let current = tx.downgrade();
+            {
+                let mut links = self.ctx.links.lock().await;
+                if self.ctx.write_fence.is_closed() {
+                    return;
+                }
+                // A fresh subscription owns a fresh generation, including
+                // when an earlier socket for this address is still closing.
+                links.insert(id.clone(), Link::new(tx, Arc::new(LinkLimit::for_notification(capacity))));
+                let _ = self.ctx.events.send(BleEvent::Connected { name: id.clone(), id: id.clone() });
+            }
+            info!(%id, capacity, "phone subscribed to our GATT server");
+            serving.spawn(self.clone().serve(id, writer, current, rx));
+        }
+
+        async fn serve(
+            self: Arc<Self>,
+            id: String,
+            writer: CharacteristicWriter,
+            current: mpsc::WeakSender<WriteFrame>,
+            mut rx: mpsc::Receiver<WriteFrame>,
+        ) {
+            let capacity = writer.mtu();
+            let closed = writer.closed();
+            tokio::pin!(closed);
+            loop {
+                let frame = tokio::select! {
+                    biased;
+                    _ = &mut closed => break,
+                    frame = rx.recv() => match frame {
+                        Some(frame) => frame,
+                        None => break,
+                    },
+                };
+                let Some(_permit) = self.ctx.write_fence.enter() else {
+                    frame.complete(false);
+                    break;
+                };
+                if !self.ctx.links.lock().await.get(&id).is_some_and(|link| link.is_writer(&current)) {
+                    frame.complete(false);
+                    break;
+                }
+                match send_notification(frame, capacity, async |data| writer.send(data).await).await {
+                    Ok(()) => {}
+                    Err(err) => {
+                        warn!(%id, %err, "notification failed; closing inbound link");
+                        break;
                     }
                 }
             }
             let mut links = self.ctx.links.lock().await;
-            if links.get(SHARED_LINK).is_some_and(|link| link.is_writer(&current)) {
-                links.remove(SHARED_LINK);
-                info!("last phone unsubscribed from our GATT server");
-                let _ = self.ctx.events.send(BleEvent::Disconnected(SHARED_LINK.into()));
+            if links.get(&id).is_some_and(|link| link.is_writer(&current)) {
+                links.remove(&id);
+                let _ = self.ctx.events.send(BleEvent::Disconnected(id));
             }
+        }
+    }
+
+    fn inbound_id(address: Address) -> String {
+        format!("in:{}", address.to_string().to_ascii_uppercase())
+    }
+
+    /// Each notification must be one complete frame. A refusal leaves
+    /// the socket usable for a later packet that fits.
+    async fn send_notification(
+        frame: WriteFrame,
+        capacity: usize,
+        send: impl AsyncFnOnce(&[u8]) -> io::Result<()>,
+    ) -> io::Result<()> {
+        if frame.data.len() > capacity {
+            frame.complete(false);
+            return Ok(());
+        }
+        let sent = match tokio::time::timeout(NOTIFY_TIMEOUT, send(&frame.data)).await {
+            Ok(result) => result,
+            Err(_) => Err(io::Error::new(io::ErrorKind::TimedOut, "notification timed out")),
+        };
+        frame.complete(sent.is_ok());
+        sent
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[tokio::test]
+        async fn frames_fit_one_notification_or_are_refused_without_writing() {
+            let mut writes = Vec::new();
+            for size in [45, 44] {
+                let (frame, result) = WriteFrame::tracked(vec![1; size]);
+                send_notification(frame, 44, async |data| {
+                    writes.push(data.to_vec());
+                    Ok(())
+                })
+                .await
+                .unwrap();
+                assert_eq!(result.await.unwrap(), size == 44);
+            }
+            assert_eq!(writes, vec![vec![1; 44]]);
+        }
+
+        #[tokio::test]
+        async fn a_native_notification_failure_cannot_confirm_handoff() {
+            let (frame, result) = WriteFrame::tracked(vec![1; 44]);
+            let send = async |_: &[u8]| Err(io::Error::from(io::ErrorKind::BrokenPipe));
+            assert_eq!(send_notification(frame, 44, send).await.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+            assert!(!result.await.unwrap());
         }
     }
 }

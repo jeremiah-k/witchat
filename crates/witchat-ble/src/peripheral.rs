@@ -5,8 +5,8 @@
 //! `BLEService+LinkLayerPeripheralRole`). On Windows a phone that
 //! subscribes becomes an ordinary link in [`BleCentral`]'s table, keyed
 //! `in:<address>`, so broadcasts and fragment sizing reach it unchanged.
-//! Linux goes through BlueZ, which notifies all subscribers at once; see
-//! `bluez_server`. Writes are reassembled per phone and arrive as
+//! Linux uses a BlueZ notification socket per subscriber. Incoming
+//! writes are reassembled per phone and arrive as
 //! [`BleEvent::Frame`].
 //!
 //! Many desktop adapters cannot advertise; then this fails with

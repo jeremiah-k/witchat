@@ -124,12 +124,10 @@ original request active. A send that entered the lane carries its message
 
 The evidence for `sent_local` comes from native write or notify completion
 on the same writer generation for every frame. A reconnect at the same address
-has a new generation. On Linux the peripheral writer is BlueZ's shared
-notification session. It uses 20-byte notifications to accommodate
-subscribers whose negotiated MTU is unknown. It reports local D-Bus
-submission and cannot identify which phone received a notification. Even a
-consistent BlueZ session can span changes in its subscriber set: a multi-frame
-handoff is evidence of submission to the session, not to one physical phone.
+has a new generation. On Linux, BlueZ provides a separate notification socket
+and negotiated capacity for each subscriber. Each notification carries one
+complete encoded packet or protocol fragment. A frame that does not fit is
+refused before notification. A successful socket write is local handoff evidence.
 Public broadcast has no recipient acknowledgement. A timed-out native
 receipt does not cancel an already queued frame. `partial` and `uncertain`
 are not retry-safe refusals: a frame can still be written after the result.

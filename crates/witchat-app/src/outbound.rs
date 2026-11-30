@@ -84,6 +84,7 @@ pub struct SendOutcome {
     pub links_per_frame: Vec<Vec<String>>,
     pub consistent_links: Vec<String>,
     pub uncertain: bool,
+    pub(crate) repair_frames: Vec<Vec<u8>>,
 }
 
 impl SendOutcome {
@@ -140,6 +141,7 @@ impl Handoffs {
             links_per_frame: self.links_per_frame.into_iter().map(names).collect(),
             consistent_links: names(common),
             uncertain: self.uncertain,
+            repair_frames: Vec::new(),
         }
     }
 }
@@ -581,7 +583,11 @@ async fn step<S: FrameSink>(sink: &S, t: &mut Transfer, evt_tx: &Sender<UiEvent>
         // A published completion means the slot is available to its caller.
         drop(t.job.slot.take());
         if let Some(result) = t.job.result.take() {
-            let _ = result.send(std::mem::take(&mut t.handoffs).finish());
+            let mut outcome = std::mem::take(&mut t.handoffs).finish();
+            if outcome.handed_off() && total > 1 {
+                outcome.repair_frames = t.frames.take().unwrap_or_default();
+            }
+            let _ = result.send(outcome);
         }
     }
     done

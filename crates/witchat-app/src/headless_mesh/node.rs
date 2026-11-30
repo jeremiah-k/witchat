@@ -393,6 +393,11 @@ impl<S: HeadlessRadio> Node<S> {
             // A failed or uncertain send remains the parent's decision. Do
             // not publish it later in response to a sync request.
             self.router.remember_public(&packet);
+            for frame in &outcome.repair_frames {
+                if let Some(fragment) = Packet::decode(frame) {
+                    self.router.remember_public(&fragment);
+                }
+            }
             self.stats.sends_sent_local += 1;
             self.send_result(&request_id, "sent_local", Some(&key), Some(&outcome), json!({}));
         } else if outcome.partial() {

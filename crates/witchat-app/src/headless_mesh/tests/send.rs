@@ -80,6 +80,65 @@ async fn public_sync_serves_only_locally_confirmed_sends() {
 }
 
 #[tokio::test]
+async fn fragment_repair_reuses_the_transmitted_stream_id() {
+    let mut h = harness(&[LINK_OUT]).await;
+    h.wait_for("radio_state").await;
+    let command = json!({"v":1, "type":"send_public", "request_id":"repair", "text":incompressible(1200)});
+    h.line(&command.to_string()).await;
+    let done = h.wait_for_matching("send_result", |v| v["state"] != "queued").await;
+    assert_eq!(done["state"], "sent_local");
+    assert!(done["frames"].as_u64().unwrap() > 1);
+    let originals: Vec<_> = h
+        .radio
+        .state
+        .lock()
+        .unwrap()
+        .frames
+        .iter()
+        .filter_map(|(frame, _)| {
+            let packet = Packet::decode(frame)?;
+            (packet.type_id == MessageType::Fragment as u8 && !packet.is_rsr).then_some(packet.payload)
+        })
+        .collect();
+    let stream = originals[0][..8].try_into().unwrap();
+    let ask = witchat_protocol::RequestSync {
+        types: Some(1 << 5),
+        fragment_ids: Some(vec![stream]),
+        ..witchat_protocol::RequestSync::empty_ask()
+    };
+    let sync = Packet::new(MessageType::RequestSync as u8, h.node.router.identity.sender_id(), ask.encode());
+    h.feed_message(sync.encode(false).unwrap()).await;
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let mut replayed: Vec<_> = h
+                .radio
+                .state
+                .lock()
+                .unwrap()
+                .frames
+                .iter()
+                .filter_map(|(frame, _)| {
+                    let packet = Packet::decode(frame)?;
+                    (packet.type_id == MessageType::Fragment as u8 && packet.is_rsr).then_some(packet.payload)
+                })
+                .collect();
+            if replayed.len() == originals.len() {
+                let mut originals = originals.clone();
+                originals.sort();
+                replayed.sort();
+                assert_eq!(replayed, originals);
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    h.stop().await;
+}
+
+#[tokio::test]
 async fn a_send_with_no_links_reports_no_link_honestly() {
     let mut h = harness(&[]).await;
     h.wait_for("radio_state").await;

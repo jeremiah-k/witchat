@@ -98,6 +98,7 @@ pub fn encode(packet: &Packet, do_padding: bool) -> Option<Vec<u8>> {
     }
 
     let mut payload = packet.payload.clone();
+    let max_representable = if version == 2 { u32::MAX as usize } else { u16::MAX as usize };
     let mut is_compressed = false;
     let mut original_payload_size = None;
     // Re-encode of a decoded packet: reuse the originator's wire bytes (see
@@ -111,18 +112,18 @@ pub fn encode(packet: &Packet, do_padding: bool) -> Option<Vec<u8>> {
     });
     if let Some(wire) = wire {
         if wire.compressed {
+            if payload.len() > max_representable {
+                return None;
+            }
             payload = wire.bytes.clone();
             original_payload_size = Some(packet.payload.len());
             is_compressed = true;
         }
-    } else if compression::should_compress(&payload) {
-        let max_representable = if version == 2 { u32::MAX as usize } else { u16::MAX as usize };
-        if payload.len() <= max_representable {
-            if let Some(compressed) = compression::compress(&payload) {
-                original_payload_size = Some(payload.len());
-                payload = compressed;
-                is_compressed = true;
-            }
+    } else if payload.len() <= max_representable && compression::should_compress(&payload) {
+        if let Some(compressed) = compression::compress(&payload) {
+            original_payload_size = Some(payload.len());
+            payload = compressed;
+            is_compressed = true;
         }
     }
 

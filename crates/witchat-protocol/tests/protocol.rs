@@ -341,6 +341,18 @@ fn decoded_compressed_wire_form_is_invalidated_by_payload_edit() {
 }
 
 #[test]
+fn decoded_compressed_size_must_fit_the_selected_wire_version() {
+    let mut packet = Packet::new(MessageType::FileTransfer as u8, [1; 8], vec![b'q'; 70_000]);
+    packet.version = 2;
+    let mut decoded = Packet::decode(&packet.encode(false).unwrap()).unwrap();
+    assert!(decoded.wire_payload.as_ref().unwrap().compressed);
+    decoded.ttl -= 1;
+    assert_eq!(Packet::decode(&decoded.encode(false).unwrap()).unwrap().payload, packet.payload);
+    decoded.version = 1;
+    assert!(decoded.encode(false).is_none());
+}
+
+#[test]
 fn request_sync_empty_ask_roundtrip() {
     let encoded = RequestSync::empty_ask().encode();
     let decoded = RequestSync::decode(&encoded).unwrap();

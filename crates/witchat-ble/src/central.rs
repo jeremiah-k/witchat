@@ -268,9 +268,9 @@ pub struct BleCentral {
     inflight: Arc<Mutex<HashSet<String>>>,
     // A retired writer owns its address until native teardown finishes.
     writers: Arc<Mutex<HashSet<String>>>,
-    // Scan start and attach preparation are independent. Shutdown closes
-    // both admission gates, but a slow phone must not delay scan restarts.
-    lifecycle_gate: Mutex<()>,
+    // Serialize native scan ownership separately from attach preparation.
+    // A successful maintenance stop releases the scan before shutdown.
+    scan_owned: Mutex<bool>,
     attach_gate: Mutex<()>,
     stop_signal: watch::Sender<bool>,
     shutdown_cleanup_failed: Arc<AtomicBool>,
@@ -318,7 +318,7 @@ impl BleCentral {
             links: Arc::new(Mutex::new(HashMap::new())),
             inflight: Arc::new(Mutex::new(HashSet::new())),
             writers: Default::default(),
-            lifecycle_gate: Mutex::new(()),
+            scan_owned: Mutex::new(false),
             attach_gate: Mutex::new(()),
             stop_signal: watch::channel(false).0,
             shutdown_cleanup_failed: Arc::new(AtomicBool::new(false)),
@@ -370,7 +370,7 @@ impl BleCentral {
     }
 
     async fn start_scan_now(&self) -> Result<(), String> {
-        let _lifecycle = self.lifecycle_gate.lock().await;
+        let mut scan_owned = self.scan_owned.lock().await;
         if self.stopping.load(Ordering::SeqCst) {
             return Err("BLE shutting down".into());
         }
@@ -393,16 +393,35 @@ impl BleCentral {
                 }
             }
         };
-        if result.is_ok() && !self.stopping.load(Ordering::SeqCst) {
-            self.scan_alive.store(true, Ordering::SeqCst);
+        if result.is_ok() {
+            *scan_owned = true;
+            if !self.stopping.load(Ordering::SeqCst) {
+                self.scan_alive.store(true, Ordering::SeqCst);
+            }
         }
         result
     }
 
     async fn stop_scan_for_maintenance(&self) {
-        let _lifecycle = self.lifecycle_gate.lock().await;
+        let mut scan_owned = self.scan_owned.lock().await;
         if !self.stopping.load(Ordering::SeqCst) {
-            let _ = self.adapter.stop_scan().await;
+            self.stop_owned_scan(&mut scan_owned).await;
+        }
+    }
+
+    async fn stop_owned_scan(&self, scan_owned: &mut bool) -> bool {
+        if !*scan_owned {
+            return true;
+        }
+        match self.adapter.stop_scan().await {
+            Ok(()) => {
+                *scan_owned = false;
+                true
+            }
+            Err(err) => {
+                warn!(%err, "could not confirm BLE scan stopped");
+                false
+            }
         }
     }
 
@@ -918,15 +937,9 @@ impl BleCentral {
 
     async fn shutdown_report(&self, wait_for_writers: bool) -> ShutdownReport {
         self.begin_shutdown();
-        let _lifecycle = self.lifecycle_gate.lock().await;
+        let mut scan_owned = self.scan_owned.lock().await;
         self.scan_alive.store(false, Ordering::SeqCst);
-        let scan_stopped = match self.adapter.stop_scan().await {
-            Ok(()) => true,
-            Err(err) => {
-                warn!(%err, "could not confirm BLE scan stopped");
-                false
-            }
-        };
+        let scan_stopped = self.stop_owned_scan(&mut scan_owned).await;
         // A socket can disappear while the peripheral shuts down. Preserve
         // the subscriber IDs observed before closing it for the OS census.
         #[cfg(target_os = "linux")]

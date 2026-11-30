@@ -53,7 +53,10 @@ Router-level dedup and fragment tables keep their existing caps.
 - `send_result` — an admitted send emits `queued` followed by a terminal result; an immediate refusal emits only its refusal, see below.
 - `goodbye` — last line: `reason` (`eof`, `requested`, `interrupt`, `input_failed`, `output_failed`),
   `radio_released`, `os_held_links`. `radio_released: true` is the explicit
-  successful radio-release report. A missing `goodbye` means radio release
+  successful release report for Witchat's resources. `os_held_links` lists
+  connections the operating system still reports after release. On Linux
+  this check covers known BlueZ subscribers and runs within the shutdown
+  budget. A missing `goodbye` means radio release
   cannot be established. Pending sends get a terminal `uncertain` result
   before `goodbye` if they cannot finish within the drain budget.
 - `error` — refused input: `reason`, `request_id` when one was supplied.

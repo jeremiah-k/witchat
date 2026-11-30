@@ -845,7 +845,13 @@ impl BleCentral {
         self.scan_alive.store(false, Ordering::SeqCst);
         let _ = self.adapter.stop_scan().await;
         #[cfg(any(windows, target_os = "linux"))]
-        let advertised = self.server.lock().unwrap_or_else(|p| p.into_inner()).take().is_some();
+        let server = self.server.lock().unwrap_or_else(|p| p.into_inner()).take();
+        #[cfg(any(windows, target_os = "linux"))]
+        let advertised = server.is_some();
+        #[cfg(target_os = "linux")]
+        let notification_adapter = server.as_ref().map(|server| server.adapter());
+        #[cfg(any(windows, target_os = "linux"))]
+        drop(server);
         #[cfg(not(any(windows, target_os = "linux")))]
         let advertised = false;
         let links: Vec<(String, Link)> = self.links.lock().await.drain().collect();
@@ -856,7 +862,20 @@ impl BleCentral {
         futures::future::join_all(closing).await;
         drop(peripherals);
         let links = ids.len();
+        #[cfg(target_os = "linux")]
+        let held = match notification_adapter {
+            Some(adapter) => tokio::time::timeout(
+                Duration::from_millis(200),
+                crate::bluez_server::connected_subscribers(&adapter, &ids),
+            )
+            .await
+            .unwrap_or_default(),
+            None => Vec::new(),
+        };
+        #[cfg(windows)]
         let held = tokio::task::spawn_blocking(move || held_by_os(&ids)).await.unwrap_or_default();
+        #[cfg(not(any(windows, target_os = "linux")))]
+        let held = Vec::<String>::new();
         info!(advertised, links, still_connected = held.len(), "BLE released for exit");
         held
     }
@@ -942,6 +961,7 @@ async fn recheck_characteristic(peripheral: &Peripheral, id: &str, name: &str) -
 /// each; attaches are serial, so one such phone would stall every other.
 /// The links' phones the OS still reports connected: a connection outliving
 /// witchat is what jams the next run.
+#[cfg(windows)]
 fn held_by_os(ids: &[String]) -> Vec<String> {
     let mut phones: Vec<&str> = ids.iter().map(|id| id.trim_start_matches("in:")).collect();
     phones.sort_unstable();

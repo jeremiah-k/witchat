@@ -1,7 +1,7 @@
 //! BlueZ GATT peripheral with one packet-oriented notification socket per subscriber.
 
 #[cfg(target_os = "linux")]
-pub(crate) use server::{start, Ctx, Server};
+pub(crate) use server::{connected_subscribers, start, Ctx, Server};
 
 #[cfg(target_os = "linux")]
 mod server {
@@ -61,11 +61,16 @@ mod server {
         _advertisement: AdvertisementHandle,
         _application: ApplicationHandle,
         _session: Session,
+        adapter: Adapter,
     }
 
     impl Server {
         pub(crate) fn status(&self) -> String {
             "advertising bitchat service via BlueZ: phones can connect to this PC".into()
+        }
+
+        pub(crate) fn adapter(&self) -> Adapter {
+            self.adapter.clone()
         }
     }
 
@@ -125,7 +130,25 @@ mod server {
             _application: application,
             _session: session,
             _notifications: notifications,
+            adapter,
         })
+    }
+
+    /// Report known inbound devices whose connection still exists after the
+    /// application drops its sockets. BlueZ owns the underlying connection.
+    pub(crate) async fn connected_subscribers(adapter: &Adapter, ids: &[String]) -> Vec<String> {
+        let addresses: Vec<Address> = ids.iter().filter_map(|id| id.strip_prefix("in:")?.parse().ok()).collect();
+        let mut held: Vec<String> = futures::future::join_all(addresses.into_iter().map(|address| async move {
+            let device = adapter.device(address).ok()?;
+            device.is_connected().await.ok()?.then(|| address.to_string())
+        }))
+        .await
+        .into_iter()
+        .flatten()
+        .collect();
+        held.sort_unstable();
+        held.dedup();
+        held
     }
 
     /// Read, write, write-without-response and notify, as iOS

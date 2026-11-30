@@ -285,6 +285,9 @@ impl<S: HeadlessRadio> Node<S> {
     }
 
     pub(super) fn handle_line(&mut self, raw: &str) {
+        if self.evt_tx.stop.output_failed() {
+            return;
+        }
         if raw.len() > MAX_LINE_BYTES {
             self.error(None, "line too long");
             return;
@@ -344,6 +347,9 @@ impl<S: HeadlessRadio> Node<S> {
             return;
         };
         let key = message_key(&hexutil::encode(&packet.sender_id), packet.timestamp, text);
+        if self.evt_tx.stop.output_failed() {
+            return;
+        }
         let rx = match self.out.send_tracked(&packet) {
             Ok(rx) => rx,
             Err(error) => {
@@ -418,8 +424,12 @@ impl<S: HeadlessRadio> Node<S> {
         self.stats.relay_cancelled += self.pending_relays.len();
         self.pending_relays.clear();
         self.relay_order.clear();
-        let deadline = tokio::time::Instant::now() + STOP_WAIT;
-        let _ = tokio::time::timeout(SEND_DRAIN, async {
+        let started_at = self.evt_tx.stop.started_at().map_or_else(tokio::time::Instant::now, Into::into);
+        let deadline = started_at + STOP_WAIT;
+        // Retiring the scheduler must not consume the whole native cleanup budget.
+        let worker_deadline = deadline - Duration::from_millis(500);
+        let drain_deadline = (tokio::time::Instant::now() + SEND_DRAIN).min(worker_deadline);
+        let _ = tokio::time::timeout_at(drain_deadline, async {
             while !self.pending_sends.is_empty() {
                 let Some((request_id, outcome)) = results.recv().await else { break };
                 self.on_send_result(request_id, outcome);
@@ -431,8 +441,6 @@ impl<S: HeadlessRadio> Node<S> {
         for request_id in pending {
             self.on_send_result(request_id, None);
         }
-        // Retiring the scheduler must not consume the whole native cleanup budget.
-        let worker_deadline = deadline - Duration::from_millis(500);
         let _ = tokio::time::timeout_at(worker_deadline, self.out.stop()).await;
         let no_radio = self.out.central().is_none();
         let mut report =

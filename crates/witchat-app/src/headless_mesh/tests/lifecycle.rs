@@ -158,6 +158,36 @@ fn finite_input_is_processed_before_eof_goodbye() {
 }
 
 #[tokio::test]
+async fn eof_does_not_admit_buffered_public_sends_after_stdout_fails() {
+    let radio = Arc::new(FakeRadio::new(&[LINK_OUT]));
+    let (commands, input) = mpsc::channel(1);
+    commands
+        .try_send(CommandLine::Text(
+            r#"{"v":1,"type":"send_public","request_id":"unsendable","text":"buffered"}"#.into(),
+        ))
+        .unwrap();
+    drop(commands);
+    let (output, mut events) = ProtocolOutput::for_test();
+    output.stop.request(ShutdownReason::Eof);
+    output.stop.request(ShutdownReason::OutputFailed);
+    let reason = run_node(
+        Identity::generate("headless-test"),
+        RadioStartup { ready: true, advertising: false, reason: None, advertising_error: None },
+        Some(radio.clone()),
+        None,
+        input,
+        output,
+    )
+    .await;
+    assert_eq!(reason, ShutdownReason::Eof);
+    assert_eq!(radio.message_frames(), 0);
+    assert!(radio.state.lock().unwrap().released);
+    while let Some(line) = events.recv().await {
+        assert_ne!(serde_json::from_str::<Value>(&line).unwrap()["type"], "send_result");
+    }
+}
+
+#[tokio::test]
 async fn shutdown_command_releases_the_radio_within_bounds() {
     let mut h = harness(&[LINK_OUT]).await;
     h.wait_for("radio_state").await;

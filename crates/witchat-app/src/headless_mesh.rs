@@ -358,22 +358,20 @@ async fn node_process(
             Err(_) => tracing::warn!("headless: could not register Ctrl-C handler"),
         }
     });
-    let Ok(mut central) = BleCentral::connect_adapter().await else {
-        let _ = run_node(
-            identity,
-            RadioStartup {
-                ready: false,
-                advertising: false,
-                reason: Some("no Bluetooth adapter".into()),
-                advertising_error: None,
-            },
-            None::<Arc<BleCentral>>,
-            None,
-            cmd_rx,
-            evt_tx,
-        )
-        .await;
-        return Ok(());
+    let mut central = match BleCentral::connect_adapter().await {
+        Ok(central) => central,
+        Err(reason) => {
+            let _ = run_node(
+                identity,
+                RadioStartup { ready: false, advertising: false, reason: Some(reason), advertising_error: None },
+                None::<Arc<BleCentral>>,
+                None,
+                cmd_rx,
+                evt_tx,
+            )
+            .await;
+            return Ok(());
+        }
     };
     central.include_testnet(radio.testnet);
     central.set_low_power(radio.low_power);
@@ -388,9 +386,18 @@ async fn node_process(
     let (advertising, reason) = if !radio.advertise {
         (false, None)
     } else {
-        match scan.start_peripheral().await {
-            Ok(_) => (true, None),
-            Err(err) => (false, Some(format!("central-only: {err}"))),
+        let radio = scan.clone();
+        // Keep native registration owned until the radio shutdown gate can
+        // reclaim its handles. A slow registration cannot delay stopping scan.
+        let startup = tokio::spawn(async move { radio.start_peripheral().await });
+        tokio::select! {
+            biased;
+            _ = evt_tx.stop.wait() => (false, None),
+            result = startup => match result {
+                Ok(Ok(_)) => (true, None),
+                Ok(Err(err)) => (false, Some(format!("central-only: {err}"))),
+                Err(err) => (false, Some(format!("peripheral startup task failed: {err}"))),
+            },
         }
     };
     let _ = run_node(

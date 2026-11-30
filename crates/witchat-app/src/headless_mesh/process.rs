@@ -32,7 +32,7 @@ enum Lifecycle {
 
 #[derive(Clone)]
 pub(super) struct Stop {
-    reason: watch::Sender<Option<ShutdownReason>>,
+    reason: watch::Sender<Option<(ShutdownReason, Instant)>>,
     notices: sync::Sender<Lifecycle>,
     output_failed: Arc<AtomicBool>,
 }
@@ -50,7 +50,7 @@ impl Stop {
             if current.is_some() {
                 return false;
             }
-            *current = Some(reason);
+            *current = Some((reason, began));
             true
         }) {
             let _ = self.notices.send(Lifecycle::Stopping(began));
@@ -58,13 +58,21 @@ impl Stop {
     }
 
     pub(super) fn reason(&self) -> Option<ShutdownReason> {
-        *self.reason.borrow()
+        self.reason.borrow().map(|(reason, _)| reason)
+    }
+
+    pub(super) fn started_at(&self) -> Option<Instant> {
+        self.reason.borrow().map(|(_, began)| began)
+    }
+
+    pub(super) fn output_failed(&self) -> bool {
+        self.output_failed.load(Ordering::Relaxed)
     }
 
     pub(super) async fn wait(&self) -> ShutdownReason {
         let mut changes = self.reason.subscribe();
         loop {
-            if let Some(reason) = *changes.borrow_and_update() {
+            if let Some((reason, _)) = *changes.borrow_and_update() {
                 return reason;
             }
             let _ = changes.changed().await;
@@ -253,7 +261,7 @@ pub(super) fn run_with<F: Future<Output = Result<()>>>(
     worker_result.expect("worker reported completion")?;
     printer_result.expect("printer reported completion").context("headless output failed")?;
     anyhow::ensure!(!stop.output_failed.load(Ordering::Relaxed), "headless output unavailable");
-    anyhow::ensure!(*stop.reason.borrow() != Some(ShutdownReason::InputFailed), "headless input failed");
+    anyhow::ensure!(stop.reason() != Some(ShutdownReason::InputFailed), "headless input failed");
     Ok(())
 }
 

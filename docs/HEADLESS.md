@@ -35,7 +35,7 @@ Router-level dedup and fragment tables keep their existing caps.
 
 ## Events (stdout)
 
-- `hello` — first line. `protocol`, `app_version`, `node` (`peer_id`, `nickname`),
+- `hello` — first line on successful startup. `protocol`, `app_version`, `node` (`peer_id`, `nickname`),
   `identity` path, `advertise`.
 - `radio_state` — on adapter/role/link change, on demand, and every 30 s.
   `ready` (scan startup confirmed), `reason` (current status or failure detail),
@@ -67,14 +67,17 @@ Router-level dedup and fragment tables keep their existing caps.
   release cannot be established. Pending sends get a terminal `uncertain` result
   before `goodbye` if they cannot finish within the drain budget.
 - `error` — refused input: `reason`, `request_id` when one was supplied.
+  A fatal startup error can instead be the first and only line, followed by
+  a failing exit. In that case `request_id` is null.
 
 SIGINT (`Ctrl-C`) takes the `interrupt` path; SIGTERM is not caught and
 kills the process — a parent that owns the child should prefer stdin EOF or
 the `shutdown` command. The shutdown deadline starts on EOF, a shutdown
 command read from stdin, interrupt, or pipe failure. A shutdown command starts
 that deadline even if radio registration is still pending. A full command queue
-allows at most two seconds for admission before reporting input failure and
-starting shutdown; commands not admitted are not accepted sends. After a shutdown command the parent
+allows at most two seconds for admission. If admission expires, this wait
+counts toward the four-second process deadline. Once stdout fails, the node
+stops admitting public sends. After a shutdown command the parent
 can keep stdin open while waiting for the child to exit. Keep draining stdout
 through `goodbye`.
 

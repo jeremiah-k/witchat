@@ -19,7 +19,7 @@ mod server {
     use bluer::gatt::CharacteristicWriter;
     use bluer::{Adapter, Address, DeviceEvent, DeviceProperty, ErrorKind, Session};
     use futures::{FutureExt, StreamExt};
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
     use std::future::Future;
     use std::io;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -34,6 +34,7 @@ mod server {
 
     const MIN_PACKET_BYTES: usize = V1_HEADER_SIZE + SENDER_ID_SIZE;
     const MAX_NOTIFICATION_LINKS: usize = 16;
+    const MAX_CENSUS_SUBSCRIBERS: usize = 64;
     const NOTIFY_TIMEOUT: Duration = Duration::from_secs(2);
     const HELD_QUERY_TIMEOUT: Duration = Duration::from_millis(200);
     const MAX_INCOMING_STREAMS: usize = 16;
@@ -65,6 +66,23 @@ mod server {
         _application: ApplicationHandle,
         _session: Session,
         adapter: Adapter,
+        subscribers: Arc<StdMutex<SubscriberCensus>>,
+    }
+
+    #[derive(Default)]
+    struct SubscriberCensus {
+        addresses: HashSet<Address>,
+        incomplete: bool,
+    }
+
+    impl SubscriberCensus {
+        fn observe(&mut self, address: Address) {
+            if self.addresses.len() < MAX_CENSUS_SUBSCRIBERS {
+                self.addresses.insert(address);
+            } else if !self.addresses.contains(&address) {
+                self.incomplete = true;
+            }
+        }
     }
 
     impl Server {
@@ -78,8 +96,11 @@ mod server {
 
         /// Wait for the notification owner and its socket tasks to exit
         /// before dropping the published application and advertisement.
-        pub(crate) async fn shutdown(mut self) -> bool {
-            stop_notification_tasks(&self.stop_notifications, &mut self.notifications).await
+        pub(crate) async fn shutdown(mut self) -> (bool, Vec<String>, bool) {
+            let released = stop_notification_tasks(&self.stop_notifications, &mut self.notifications).await;
+            let subscribers = self.subscribers.lock().unwrap_or_else(|p| p.into_inner());
+            let ids = subscribers.addresses.iter().copied().map(inbound_id).collect();
+            (released, ids, released && !subscribers.incomplete)
         }
     }
 
@@ -145,7 +166,8 @@ mod server {
         let advertisement = adapter.advertise(advertisement).await.map_err(bluez("advertise"))?;
         let (stop_notifications, stopping) = watch::channel(false);
         let mut notifications = JoinSet::new();
-        notifications.spawn(shared.notifications(control, stopping));
+        let subscribers = Arc::new(StdMutex::new(SubscriberCensus::default()));
+        notifications.spawn(shared.notifications(control, stopping, subscribers.clone()));
         info!(%service, adapter = adapter.name(), "BlueZ GATT server advertising");
         Ok(Server {
             _advertisement: advertisement,
@@ -154,6 +176,7 @@ mod server {
             notifications,
             stop_notifications,
             adapter,
+            subscribers,
         })
     }
 
@@ -215,6 +238,9 @@ mod server {
 
     impl Shared {
         async fn on_write(self: &Arc<Self>, value: Vec<u8>, request: &CharacteristicWriteRequest) {
+            if value.is_empty() {
+                return;
+            }
             let address = request.device_address;
             let from = inbound_id(address);
             let links = self.ctx.links.lock().await;
@@ -299,6 +325,7 @@ mod server {
             self: Arc<Self>,
             mut control: CharacteristicControl,
             mut stopping: watch::Receiver<bool>,
+            subscribers: Arc<StdMutex<SubscriberCensus>>,
         ) {
             let mut serving = JoinSet::new();
             loop {
@@ -308,6 +335,8 @@ mod server {
                     _ = serving.join_next(), if !serving.is_empty() => {}
                     event = control.next() => match event {
                         Some(CharacteristicControlEvent::Notify(writer)) => {
+                            // Closing the notification socket does not necessarily close the ACL.
+                            subscribers.lock().unwrap_or_else(|p| p.into_inner()).observe(writer.device_address());
                             if serving.len() < MAX_NOTIFICATION_LINKS {
                                 self.start_writer(writer, &mut serving).await;
                             } else {
@@ -418,6 +447,21 @@ mod server {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn census_caps_distinct_subscribers_and_retains_earlier_addresses() {
+            let address = |suffix| Address::new([0, 0, 0, 0, 0, suffix]);
+            let mut census = SubscriberCensus::default();
+            for suffix in 0..MAX_CENSUS_SUBSCRIBERS as u8 {
+                census.observe(address(suffix));
+            }
+            census.observe(address(0));
+            assert!(!census.incomplete);
+            census.observe(address(MAX_CENSUS_SUBSCRIBERS as u8));
+            assert!(census.incomplete);
+            assert!(census.addresses.contains(&address(0)));
+            assert_eq!(census.addresses.len(), MAX_CENSUS_SUBSCRIBERS);
+        }
 
         #[tokio::test]
         async fn held_census_keeps_positive_results_when_another_query_times_out() {

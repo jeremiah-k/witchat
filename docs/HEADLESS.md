@@ -57,9 +57,10 @@ Router-level dedup and fragment tables keep their existing caps.
   `os_held_links` lists positively observed connections after release;
   `os_held_links_known: false` means the scoped census was incomplete (for
   example, a failed native query or timeout). An empty list alone is not
-  evidence of no held connections. On Linux the census covers known BlueZ
-  subscribers, not every connection on the adapter. Its completeness is
-  independent of local resource release. A missing `goodbye` means radio
+  evidence of no held connections. On Linux the census covers observed BlueZ
+  subscribers, including those whose notification sockets have closed. It
+  reports incomplete coverage after more than 64 distinct subscribers. Its
+  completeness is independent of local resource release. A missing `goodbye` means radio
   release cannot be established. Pending sends get a terminal `uncertain` result
   before `goodbye` if they cannot finish within the drain budget.
 - `error` — refused input: `reason`, `request_id` when one was supplied.

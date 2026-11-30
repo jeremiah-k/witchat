@@ -938,9 +938,9 @@ impl BleCentral {
         #[cfg(target_os = "linux")]
         let notification_adapter = server.as_ref().map(|server| server.adapter());
         #[cfg(target_os = "linux")]
-        let peripheral_released = match server {
+        let (peripheral_released, subscribers, subscribers_known) = match server {
             Some(server) => server.shutdown().await,
-            None => true,
+            None => (true, Vec::new(), true),
         };
         #[cfg(windows)]
         let peripheral_released = server.is_none_or(|server| server.shutdown());
@@ -976,10 +976,13 @@ impl BleCentral {
         }
         let links = ids.len();
         #[cfg(target_os = "linux")]
-        observed_ids.extend(ids);
+        observed_ids.extend(ids.into_iter().chain(subscribers));
         #[cfg(target_os = "linux")]
         let (held, held_known) = match notification_adapter {
-            Some(adapter) => crate::bluez_server::connected_subscribers(&adapter, &observed_ids).await,
+            Some(adapter) => {
+                let (held, known) = crate::bluez_server::connected_subscribers(&adapter, &observed_ids).await;
+                (held, known && subscribers_known)
+            }
             None => (Vec::new(), !observed_ids.iter().any(|id| id.starts_with("in:"))),
         };
         #[cfg(windows)]

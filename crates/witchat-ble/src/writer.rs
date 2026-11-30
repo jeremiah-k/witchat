@@ -100,9 +100,18 @@ pub(crate) fn spawn(
                 let _ = ctx.events.send(BleEvent::Error(explain_write_error(&id, &msg)));
             }
         }
-        if !peer_closed && !ctx.links.lock().await.contains_key(&id) {
-            // The link was removed on our side; do not leave the phone's
-            // connection half open.
+        let needs_disconnect = if peer_closed {
+            false
+        } else {
+            let mut links = ctx.links.lock().await;
+            if links.get(&id).is_some_and(|link| link.is_writer(&current)) {
+                links.remove(&id);
+                let _ = ctx.events.send(BleEvent::Disconnected(id.clone()));
+            }
+            !links.contains_key(&id)
+        };
+        if needs_disconnect {
+            // Keep ownership until the native connection has been released.
             match peripheral.disconnect().await {
                 Err(err) if ctx.write_fence.is_closed() => {
                     ctx.shutdown_cleanup_failed.store(true, Ordering::SeqCst);

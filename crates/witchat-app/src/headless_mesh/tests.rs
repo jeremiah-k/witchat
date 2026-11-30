@@ -133,11 +133,11 @@ impl FakeRadio {
 }
 
 impl FrameSink for FakeRadio {
-    async fn broadcast(&self, frame: &[u8], skip: &[String]) -> usize {
+    async fn broadcast(&self, frame: &[u8], skip: &[String], _targets: Option<&[LinkKey]>) -> usize {
         self.write(frame, skip).await.len()
     }
 
-    async fn broadcast_tracked(&self, frame: &[u8], skip: &[String]) -> Vec<witchat_ble::LinkHandoff> {
+    async fn broadcast_tracked(&self, frame: &[u8], skip: &[String], _targets: Option<&[LinkKey]>) -> Vec<witchat_ble::LinkHandoff> {
         self.write(frame, skip)
             .await
             .into_iter()

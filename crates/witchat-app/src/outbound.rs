@@ -20,7 +20,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 use tokio::sync::{oneshot, OwnedSemaphorePermit, Semaphore};
-use witchat_ble::{BleCentral, LinkHandoff, LinkKey};
+use witchat_ble::{BleCentral, LinkHandoff, LinkKey, LinkTarget};
 use witchat_core::frames_for_link;
 use witchat_protocol::{MessageType, Packet};
 
@@ -35,20 +35,28 @@ const URGENT_BURST: usize = 8;
 /// deterministic tests of everything above it.
 pub(crate) trait FrameSink: Send + Sync + 'static {
     /// Queue a frame on the live links for untracked traffic.
-    fn broadcast(&self, frame: &[u8], skip: &[String]) -> impl Future<Output = usize> + Send;
+    fn broadcast(&self, frame: &[u8], skip: &[String], targets: Option<&[LinkKey]>) -> impl Future<Output = usize> + Send;
     /// Await the local result for every link whose writer took this frame.
-    fn broadcast_tracked(&self, frame: &[u8], skip: &[String]) -> impl Future<Output = Vec<LinkHandoff>> + Send;
+    fn broadcast_tracked(&self, frame: &[u8], skip: &[String], targets: Option<&[LinkKey]>) -> impl Future<Output = Vec<LinkHandoff>> + Send;
+    /// None denotes a sink without native writer identities (test doubles).
+    fn link_targets(&self) -> impl Future<Output = Option<Vec<LinkTarget>>> + Send {
+        async { None }
+    }
     /// Smallest single-write size across links, once negotiated.
     fn write_limit(&self) -> impl Future<Output = Option<usize>> + Send;
 }
 
 impl FrameSink for BleCentral {
-    async fn broadcast(&self, frame: &[u8], skip: &[String]) -> usize {
-        BleCentral::broadcast(self, frame, skip).await.unwrap_or(0)
+    async fn broadcast(&self, frame: &[u8], skip: &[String], targets: Option<&[LinkKey]>) -> usize {
+        BleCentral::broadcast_on(self, frame, skip, targets).await.unwrap_or(0)
     }
 
-    async fn broadcast_tracked(&self, frame: &[u8], skip: &[String]) -> Vec<LinkHandoff> {
-        BleCentral::broadcast_tracked(self, frame, skip).await
+    async fn broadcast_tracked(&self, frame: &[u8], skip: &[String], targets: Option<&[LinkKey]>) -> Vec<LinkHandoff> {
+        BleCentral::broadcast_tracked_on(self, frame, skip, targets).await
+    }
+
+    async fn link_targets(&self) -> Option<Vec<LinkTarget>> {
+        Some(BleCentral::link_targets(self).await)
     }
 
     async fn write_limit(&self) -> Option<usize> {
@@ -249,7 +257,8 @@ impl<S: FrameSink> Outbound<S> {
     }
 
     /// Queue a packet and get a channel that delivers the radio evidence
-    /// after local write/notify attempts settle for every frame.
+    /// after bounded local receipt collection for every frame. A timeout
+    /// leaves already-started native work uncertain, not settled.
     pub(crate) fn send_tracked(&self, packet: &Packet) -> Result<oneshot::Receiver<SendOutcome>, QueueError> {
         let (tx, rx) = oneshot::channel();
         self.enqueue_full(packet, None, false, None, Some(tx))?;
@@ -344,6 +353,7 @@ impl<S: FrameSink> Outbound<S> {
 struct Transfer {
     job: Job,
     frames: Option<Vec<Vec<u8>>>,
+    targets: Option<Vec<LinkKey>>,
     next: usize,
     delivered: usize,
     reported_step: usize,
@@ -356,6 +366,7 @@ impl Transfer {
         Self {
             job,
             frames: None,
+            targets: None,
             next: 0,
             delivered: 0,
             reported_step: 0,
@@ -414,13 +425,47 @@ async fn run<S: FrameSink>(
     }
 }
 
+/// Choose a common complete frame sequence for the initial eligible writers.
+/// A packet-only writer that cannot fit the sequence within the wire fragment
+/// ceiling must not dictate framing for all the other writers.
+fn plan_frames(packet: &Packet, mut targets: Vec<LinkTarget>, plan: &Plan) -> (Vec<Vec<u8>>, Vec<LinkKey>) {
+    targets.retain(|target| !plan.skip.contains(&target.key.id));
+    loop {
+        let preferred = targets.iter().filter_map(|target| target.write_limit).min();
+        let strict = targets.iter().filter_map(|target| target.packet_capacity).min();
+        let mut frames = frames_for_link(packet, preferred);
+        if let Some(capacity) = strict {
+            // A stream writer's small preferred write size is not a hard
+            // limit. Try the strict limit before excluding packet writers.
+            if frames.iter().any(|frame| frame.len() > capacity) && preferred != strict {
+                frames = frames_for_link(packet, strict);
+            }
+            if frames.iter().any(|frame| frame.len() > capacity) {
+                // Eliminate only the smallest incapable class; a larger
+                // writer may be viable with a different fragment sequence.
+                targets.retain(|target| target.packet_capacity != Some(capacity));
+                continue;
+            }
+        }
+        if frames.len() == 1 {
+            targets.retain(|target| !plan.skip_single.contains(&target.key.id));
+        }
+        return (frames, targets.into_iter().map(|target| target.key).collect());
+    }
+}
+
 /// Send one fragment of a transfer. Returns true when it is finished.
 async fn step<S: FrameSink>(sink: &S, t: &mut Transfer, evt_tx: &Sender<UiEvent>, stats: &Mutex<SendStats>) -> bool {
     if t.frames.is_none() {
-        let limit = sink.write_limit().await;
-        let frames = frames_for_link(&t.job.packet, limit);
+        let frames = if let Some(targets) = sink.link_targets().await {
+            let (frames, selected) = plan_frames(&t.job.packet, targets, &t.job.plan);
+            t.targets = Some(selected);
+            frames
+        } else {
+            frames_for_link(&t.job.packet, sink.write_limit().await)
+        };
         if t.job.progress.is_some() {
-            tracing::info!(frames = frames.len(), link_limit = limit, "file: transfer started");
+            tracing::info!(frames = frames.len(), "file: transfer started");
         }
         t.frames = Some(frames);
     }
@@ -429,9 +474,9 @@ async fn step<S: FrameSink>(sink: &S, t: &mut Transfer, evt_tx: &Sender<UiEvent>
     if let Some(frame) = frames.get(t.next) {
         let skip = t.job.skip(total);
         let count = if t.job.result.is_some() {
-            t.handoffs.observe(sink.broadcast_tracked(frame, &skip).await)
+            t.handoffs.observe(sink.broadcast_tracked(frame, &skip, t.targets.as_deref()).await)
         } else {
-            sink.broadcast(frame, &skip).await
+            sink.broadcast(frame, &skip, t.targets.as_deref()).await
         };
         t.delivered = t.delivered.max(count);
         t.next += 1;
@@ -469,7 +514,7 @@ async fn step<S: FrameSink>(sink: &S, t: &mut Transfer, evt_tx: &Sender<UiEvent>
 
 fn report_undelivered(tx: &Sender<UiEvent>) {
     let _ = tx.send(UiEvent::Error(
-        "not delivered over BLE - no live GATT link. Keep the phone in range; witchat will reconnect.".into(),
+        "not delivered over BLE - no eligible GATT writer accepted a frame. Check the connection and link capacity.".into(),
     ));
 }
 
@@ -484,14 +529,14 @@ mod tests {
     struct Recorder(Mutex<Vec<Vec<u8>>>, Mutex<Vec<Vec<String>>>);
 
     impl FrameSink for Recorder {
-        async fn broadcast(&self, frame: &[u8], skip: &[String]) -> usize {
+        async fn broadcast(&self, frame: &[u8], skip: &[String], _targets: Option<&[LinkKey]>) -> usize {
             tokio::time::sleep(Duration::from_millis(1)).await;
             self.0.lock().unwrap().push(frame.to_vec());
             self.1.lock().unwrap().push(skip.to_vec());
             1
         }
 
-        async fn broadcast_tracked(&self, _frame: &[u8], _skip: &[String]) -> Vec<LinkHandoff> {
+        async fn broadcast_tracked(&self, _frame: &[u8], _skip: &[String], _targets: Option<&[LinkKey]>) -> Vec<LinkHandoff> {
             vec![LinkHandoff { link: LinkKey { id: "test".into(), generation: 1 }, handed_off: true }]
         }
 
@@ -505,6 +550,99 @@ mod tests {
     fn packet(type_id: MessageType, len: usize) -> Packet {
         let payload = (0..len as u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8).collect();
         Packet::new(type_id as u8, [7; 8], payload)
+    }
+
+    #[test]
+    fn packet_planning_excludes_only_incapable_notification_writers() {
+        let packet = packet(MessageType::Message, 2_000);
+        let target = |id: &str, capacity| LinkTarget {
+            key: LinkKey { id: id.into(), generation: 1 },
+            write_limit: capacity,
+            packet_capacity: capacity,
+        };
+        let (frames, selected) = plan_frames(&packet, vec![
+            target("tiny", Some(22)), target("small", Some(64)), target("central", None),
+        ], &Plan::default());
+        assert!(frames.len() > 1);
+        assert!(frames.iter().all(|frame| frame.len() <= 64));
+        assert_eq!(selected.iter().map(|key| key.id.as_str()).collect::<Vec<_>>(), ["small", "central"]);
+        let mut assembler = witchat_protocol::FragmentAssembler::new();
+        let completed = frames.iter().find_map(|frame| {
+            let part = Packet::decode(frame).unwrap();
+            assembler.ingest(Fragment::decode(&part.payload).unwrap())
+        });
+        assert_eq!(completed.unwrap().payload, packet.payload);
+    }
+
+    #[derive(Default)]
+    struct ChangingSink {
+        targets: Mutex<Vec<LinkTarget>>,
+        seen: Mutex<Vec<Vec<LinkKey>>>,
+    }
+
+    impl FrameSink for ChangingSink {
+        async fn broadcast(&self, _: &[u8], _: &[String], _: Option<&[LinkKey]>) -> usize {
+            unreachable!("the regression uses tracked sends")
+        }
+
+        async fn broadcast_tracked(&self, _: &[u8], _: &[String], targets: Option<&[LinkKey]>) -> Vec<LinkHandoff> {
+            let targets = targets.expect("native generation plan");
+            self.seen.lock().unwrap().push(targets.to_vec());
+            self.targets.lock().unwrap().iter()
+                .filter(|target| targets.contains(&target.key))
+                .map(|target| LinkHandoff { link: target.key.clone(), handed_off: true })
+                .collect()
+        }
+
+        async fn write_limit(&self) -> Option<usize> {
+            unreachable!("snapshot supplies the limit")
+        }
+
+        async fn link_targets(&self) -> Option<Vec<LinkTarget>> {
+            Some(self.targets.lock().unwrap().clone())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_replacement_generation_does_not_receive_a_fragment_tail() {
+        let key = LinkKey { id: "peer".into(), generation: 1 };
+        let sink = ChangingSink {
+            targets: Mutex::new(vec![LinkTarget {
+                key: key.clone(), write_limit: Some(64), packet_capacity: Some(64),
+            }]),
+            ..Default::default()
+        };
+        let (result, receipt) = oneshot::channel();
+        let mut transfer = Transfer::new(Job {
+            packet: packet(MessageType::Message, 2_000),
+            plan: Plan::default(), report: false, progress: None, result: Some(result), slot: None,
+        });
+        let (evt_tx, _) = std::sync::mpsc::channel();
+        let stats = Mutex::default();
+        assert!(!step(&sink, &mut transfer, &evt_tx, &stats).await);
+        {
+            let mut targets = sink.targets.lock().unwrap();
+            targets[0].key.generation = 2;
+            targets[0].write_limit = Some(44);
+            targets[0].packet_capacity = Some(44);
+        }
+        while !step(&sink, &mut transfer, &evt_tx, &stats).await {}
+        let outcome = receipt.await.unwrap();
+        assert!(outcome.partial());
+        assert!(!outcome.handed_off());
+        assert!(sink.seen.lock().unwrap().iter().all(|keys| keys == std::slice::from_ref(&key)));
+    }
+
+    #[test]
+    fn a_taken_frame_without_a_positive_receipt_is_not_no_link() {
+        let mut handoffs = Handoffs::default();
+        handoffs.observe(vec![LinkHandoff {
+            link: LinkKey { id: "peer".into(), generation: 1 }, handed_off: false,
+        }]);
+        let outcome = handoffs.finish();
+        assert!(outcome.partial());
+        assert!(!outcome.handed_off());
+        assert!(outcome.uncertain);
     }
 
     #[test]

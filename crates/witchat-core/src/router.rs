@@ -19,7 +19,7 @@ pub fn frames_for_link(packet: &Packet, link_limit: Option<usize>) -> Vec<Vec<u8
     }
     let chunk = witchat_protocol::fragment::chunk_for_link(link_limit, encoded.len());
     match split_packet(packet, Some(chunk)) {
-        Some(parts) => parts.into_iter().filter_map(|p| p.encode(false)).collect(),
+        Some(parts) => parts.into_iter().map(|p| p.encode(false)).collect::<Option<Vec<_>>>().unwrap_or_default(),
         None => vec![encoded],
     }
 }

@@ -58,6 +58,13 @@ impl LinkLimit {
         Self { notification_capacity: Some(capacity) }
     }
 
+    pub(crate) fn packet_capacity(&self) -> Option<usize> {
+        #[cfg(target_os = "linux")]
+        return self.notification_capacity;
+        #[cfg(not(target_os = "linux"))]
+        None
+    }
+
     /// Byte-stream writers can use long writes; packet-oriented
     /// notification sockets must fit the entire frame in one operation.
     pub(crate) fn accepts_frame(&self, size: usize) -> bool {

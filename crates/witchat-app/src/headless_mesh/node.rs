@@ -398,7 +398,9 @@ impl<S: HeadlessRadio> Node<S> {
             );
         } else {
             self.stats.sends_no_link += 1;
-            self.send_result(&request_id, "no_link", Some(&key), Some(&outcome), json!({}));
+            self.send_result(&request_id, "no_link", Some(&key), Some(&outcome), json!({
+                "detail": "no eligible writer accepted a frame (connection, capacity, or generation changed)"
+            }));
         }
     }
 

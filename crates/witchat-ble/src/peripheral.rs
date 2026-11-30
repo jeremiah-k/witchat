@@ -426,6 +426,9 @@ mod server {
         let current = tx.downgrade();
         let spawned = std::thread::Builder::new().name(format!("witchat-notify-{id}")).spawn(move || {
             while let Some(frame) = rx.blocking_recv() {
+                if frame.abandoned() {
+                    continue;
+                }
                 let Some(_permit) = ctx.write_fence.enter() else {
                     frame.complete(false);
                     break;

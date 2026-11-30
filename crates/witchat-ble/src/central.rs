@@ -247,6 +247,14 @@ pub struct LinkKey {
     pub generation: u64,
 }
 
+/// A writer's identity and framing constraints, captured together.
+#[derive(Debug, Clone)]
+pub struct LinkTarget {
+    pub key: LinkKey,
+    pub write_limit: Option<usize>,
+    pub packet_capacity: Option<usize>,
+}
+
 #[derive(Debug)]
 pub struct LinkHandoff {
     pub link: LinkKey,
@@ -803,13 +811,34 @@ impl BleCentral {
         Ok(())
     }
 
-    async fn link_writers(&self, frame_bytes: usize, skip: &[String]) -> Vec<(LinkKey, mpsc::Sender<WriteFrame>)> {
+    pub async fn link_targets(&self) -> Vec<LinkTarget> {
+        let mut targets: Vec<_> = self.links.lock().await.iter()
+            .filter(|(_, link)| !link.tx.is_closed())
+            .map(|(id, link)| LinkTarget {
+                key: LinkKey { id: id.clone(), generation: link.generation },
+                write_limit: link.limit.max_write(),
+                packet_capacity: link.limit.packet_capacity(),
+            })
+            .collect();
+        targets.sort_by(|a, b| a.key.cmp(&b.key));
+        targets
+    }
+
+    async fn link_writers(
+        &self, frame_bytes: usize, skip: &[String], targets: Option<&[LinkKey]>,
+    ) -> Vec<(LinkKey, mpsc::Sender<WriteFrame>)> {
         let mut writers: Vec<_> = self
             .links
             .lock()
             .await
             .iter()
-            .filter(|(id, link)| !skip.contains(id) && link.limit.accepts_frame(frame_bytes))
+            .filter(|(id, link)| {
+                !skip.contains(id)
+                    && link.limit.accepts_frame(frame_bytes)
+                    && targets.is_none_or(|targets| targets.iter().any(|key| {
+                        key.id.as_str() == id.as_str() && key.generation == link.generation
+                    }))
+            })
             .map(|(id, link)| (LinkKey { id: id.clone(), generation: link.generation }, link.tx.clone()))
             .collect();
         writers.sort_by(|(a, _), (b, _)| a.cmp(b));
@@ -826,7 +855,14 @@ impl BleCentral {
     /// Collect local write/notify results on the exact link generations used.
     /// A queued frame without a positive result remains uncertain.
     pub async fn broadcast_tracked(&self, frame: &[u8], skip: &[String]) -> Vec<LinkHandoff> {
-        let writers = self.link_writers(frame.len(), skip).await;
+        self.broadcast_tracked_on(frame, skip, None).await
+    }
+
+    /// Dispatch only to the generations selected for a packet's frame plan.
+    pub async fn broadcast_tracked_on(
+        &self, frame: &[u8], skip: &[String], targets: Option<&[LinkKey]>,
+    ) -> Vec<LinkHandoff> {
+        let writers = self.link_writers(frame.len(), skip, targets).await;
         let results = futures::future::join_all(writers.into_iter().map(|(link, tx)| async move {
             let (write, receipt) = WriteFrame::tracked(frame.to_vec());
             if tx.send_timeout(write, LINK_STALL).await.is_err() {
@@ -842,8 +878,14 @@ impl BleCentral {
 
     /// Queue a frame on every live link not in `skip` and count admissions.
     pub async fn broadcast(&self, frame: &[u8], skip: &[String]) -> Result<usize, String> {
+        self.broadcast_on(frame, skip, None).await
+    }
+
+    pub async fn broadcast_on(
+        &self, frame: &[u8], skip: &[String], targets: Option<&[LinkKey]>,
+    ) -> Result<usize, String> {
         let mut queued = 0;
-        for (link, tx) in self.link_writers(frame.len(), skip).await {
+        for (link, tx) in self.link_writers(frame.len(), skip, targets).await {
             match tx.send_timeout(WriteFrame::untracked(frame.to_vec()), LINK_STALL).await {
                 Ok(()) => {
                     queued += 1;

@@ -52,6 +52,9 @@ pub(crate) fn spawn(
         let mut logged_limit = None;
         let mut peer_closed = false;
         while let Some(frame) = rx.recv().await {
+            if frame.abandoned() {
+                continue;
+            }
             let Some(_permit) = ctx.write_fence.enter() else {
                 frame.complete(false);
                 break;

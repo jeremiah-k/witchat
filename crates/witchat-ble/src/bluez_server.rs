@@ -397,6 +397,9 @@ mod server {
                         None => break,
                     },
                 };
+                if frame.abandoned() {
+                    continue;
+                }
                 let Some(_permit) = self.ctx.write_fence.enter() else {
                     frame.complete(false);
                     break;

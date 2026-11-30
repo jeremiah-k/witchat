@@ -17,6 +17,13 @@ impl WriteFrame {
         (Self { data, result: Some(tx) }, rx)
     }
 
+    /// A timed-out or cancelled receipt no longer owns a queued attempt.
+    /// Once the native operation starts, it may still complete; callers must
+    /// continue treating a missing receipt as uncertain.
+    pub fn abandoned(&self) -> bool {
+        self.result.as_ref().is_some_and(oneshot::Sender::is_closed)
+    }
+
     pub fn complete(self, handed_off: bool) {
         if let Some(result) = self.result {
             let _ = result.send(handed_off);
@@ -78,6 +85,15 @@ impl Drop for WritePermit<'_> {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn abandoned_receipts_do_not_own_queued_frames() {
+        let (frame, receipt) = WriteFrame::tracked(vec![1]);
+        assert!(!frame.abandoned());
+        drop(receipt);
+        assert!(frame.abandoned());
+        assert!(!WriteFrame::untracked(vec![1]).abandoned());
+    }
 
     #[tokio::test]
     async fn closing_refuses_new_frames_and_waits_for_accepted_work() {

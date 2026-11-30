@@ -869,12 +869,13 @@ impl BleCentral {
     ) -> Vec<LinkHandoff> {
         let writers = self.link_writers(frame.len(), skip, targets).await;
         let results = futures::future::join_all(writers.into_iter().map(|(link, tx)| async move {
+            let deadline = tokio::time::Instant::now() + LINK_STALL;
             let (write, receipt) = WriteFrame::tracked(frame.to_vec());
             if tx.send_timeout(write, LINK_STALL).await.is_err() {
                 return None;
             }
             self.count_queued(&link, frame.len()).await;
-            let handed_off = matches!(tokio::time::timeout(LINK_STALL, receipt).await, Ok(Ok(true)));
+            let handed_off = matches!(tokio::time::timeout_at(deadline, receipt).await, Ok(Ok(true)));
             Some(LinkHandoff { link, handed_off })
         }))
         .await;

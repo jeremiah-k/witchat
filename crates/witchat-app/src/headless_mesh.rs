@@ -167,7 +167,7 @@ struct Node<S: HeadlessRadio> {
     advertising_error: Option<String>,
     stats: HeadlessStats,
     pending_sends: HashMap<String, PendingSend>,
-    pending_relays: HashMap<String, (Packet, String, tokio::time::Instant)>,
+    pending_relays: HashMap<String, (Packet, crate::outbound::RelayIngress, tokio::time::Instant)>,
     relay_order: VecDeque<String>,
     seen_messages: HashSet<String>,
     message_order: VecDeque<String>,

@@ -26,8 +26,13 @@ pub struct Plan {
 }
 
 /// `ingress` is the link a relayed packet arrived on.
+#[cfg(test)]
 pub fn plan(packet: &Packet, links: &[LinkView<'_>], ingress: Option<&str>) -> Plan {
     let ingress_peer = ingress.and_then(|id| links.iter().find(|l| l.id == id)?.peer);
+    plan_from(packet, links, ingress, ingress_peer)
+}
+
+pub fn plan_from(packet: &Packet, links: &[LinkView<'_>], ingress: Option<&str>, ingress_peer: Option<&str>) -> Plan {
     let allowed: Vec<&LinkView<'_>> =
         links.iter().filter(|l| Some(l.id) != ingress && (ingress_peer.is_none() || l.peer != ingress_peer)).collect();
 

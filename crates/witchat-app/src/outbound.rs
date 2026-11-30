@@ -17,7 +17,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::future::Future;
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 use tokio::sync::{oneshot, OwnedSemaphorePermit, Semaphore};
 use witchat_ble::{BleCentral, LinkHandoff, LinkKey, LinkTarget};
@@ -30,6 +30,7 @@ const BULK_BYTES: usize = 16 * 469;
 const PROGRESS_STEPS: usize = 20;
 /// Bound control traffic between bulk frames, even with continuously refilled lanes.
 const URGENT_BURST: usize = 8;
+const URGENT_WINDOW: Duration = Duration::from_secs(5);
 
 /// Where frames go: the live BLE links, or a test double. The port for
 /// deterministic tests of everything above it.
@@ -146,6 +147,7 @@ impl Handoffs {
 struct Job {
     packet: Packet,
     plan: Plan,
+    routing: Option<Routing>,
     /// Tell the user when no live link accepted the packet.
     report: bool,
     /// Chat line whose send progress the UI shows.
@@ -153,6 +155,38 @@ struct Job {
     /// A caller waiting for the radio evidence of this packet.
     result: Option<oneshot::Sender<SendOutcome>>,
     slot: Option<OwnedSemaphorePermit>,
+}
+
+struct Routing {
+    links: Arc<Mutex<LinkBindings>>,
+    ingress: Option<RelayIngress>,
+}
+
+#[derive(Clone)]
+pub(crate) struct RelayIngress {
+    link: String,
+    peer: Option<String>,
+}
+
+impl Routing {
+    fn plan(&self, packet: &Packet, targets: Option<&[LinkTarget]>) -> Plan {
+        let links = self.links.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut views = links.views();
+        if let Some(targets) = targets {
+            views.retain(|view| {
+                let observed = links.key(view.id);
+                targets
+                    .iter()
+                    .any(|target| target.key.id == view.id && observed.as_ref().is_none_or(|key| *key == target.key))
+            });
+        }
+        fanout::plan_from(
+            packet,
+            &views,
+            self.ingress.as_ref().map(|ingress| ingress.link.as_str()),
+            self.ingress.as_ref().and_then(|ingress| ingress.peer.as_deref()),
+        )
+    }
 }
 
 impl Job {
@@ -258,6 +292,21 @@ impl<S: FrameSink> Outbound<S> {
     /// Queue a packet to relay; it skips the link it arrived on and every
     /// other link to the same peer.
     pub fn relay(&self, packet: &Packet, ingress: &str) {
+        let peer = self.links().peer_of(ingress).map(str::to_owned);
+        self.relay_from(packet, RelayIngress { link: ingress.into(), peer });
+    }
+
+    pub(crate) fn relay_ingress(&self, link: &str, generation: Option<u64>) -> RelayIngress {
+        let links = self.links();
+        let peer = links
+            .key(link)
+            .filter(|key| Some(key.generation) == generation)
+            .and_then(|_| links.peer_of(link))
+            .map(str::to_owned);
+        RelayIngress { link: link.into(), peer }
+    }
+
+    pub(crate) fn relay_from(&self, packet: &Packet, ingress: RelayIngress) {
         self.enqueue(packet, Some(ingress), false, None);
     }
 
@@ -300,7 +349,7 @@ impl<S: FrameSink> Outbound<S> {
         }
     }
 
-    fn enqueue(&self, packet: &Packet, ingress: Option<&str>, report: bool, progress: Option<String>) {
+    fn enqueue(&self, packet: &Packet, ingress: Option<RelayIngress>, report: bool, progress: Option<String>) {
         if matches!(self.enqueue_full(packet, ingress, report, progress, None), Err(QueueError::Full)) {
             if let Ok(mut stats) = self.stats.lock() {
                 stats.queue_dropped += 1;
@@ -311,13 +360,14 @@ impl<S: FrameSink> Outbound<S> {
     fn enqueue_full(
         &self,
         packet: &Packet,
-        ingress: Option<&str>,
+        ingress: Option<RelayIngress>,
         report: bool,
         progress: Option<String>,
         result: Option<oneshot::Sender<SendOutcome>>,
     ) -> Result<(), QueueError> {
         let type_name = MessageType::from_u8(packet.type_id).map_or("unknown", |t| t.as_str());
-        let plan = fanout::plan(packet, &self.links().views(), ingress);
+        let routing = Routing { links: self.links.clone(), ingress };
+        let plan = routing.plan(packet, None);
         if plan.spool && result.is_none() {
             self.hold(packet);
         }
@@ -341,7 +391,8 @@ impl<S: FrameSink> Outbound<S> {
             .map_err(|_| QueueError::Full)?;
         let large = packet.encode(false).is_some_and(|b| b.len() > BULK_BYTES);
         let lane = if progress.is_some() || large { bulk } else { urgent };
-        lane.send(Job { packet: packet.clone(), plan, report, progress, result, slot }).map_err(|_| QueueError::Closed)
+        lane.send(Job { packet: packet.clone(), plan, routing: Some(routing), report, progress, result, slot })
+            .map_err(|_| QueueError::Closed)
     }
 
     fn hold(&self, packet: &Packet) {
@@ -396,7 +447,11 @@ async fn run<S: FrameSink>(
     let mut bulk: VecDeque<Transfer> = VecDeque::new();
     let mut active_urgent: Option<Transfer> = None;
     loop {
+        let burst_started = tokio::time::Instant::now();
         for _ in 0..URGENT_BURST {
+            if burst_started.elapsed() >= URGENT_WINDOW && (!bulk.is_empty() || !bulk_rx.is_empty()) {
+                break;
+            }
             if active_urgent.is_none() {
                 let Ok(job) = urgent.try_recv() else { break };
                 active_urgent = Some(Transfer::new(job));
@@ -447,10 +502,10 @@ fn plan_frames(packet: &Packet, mut targets: Vec<LinkTarget>, plan: &Plan) -> (V
         if let Some(capacity) = strict {
             // A stream writer's small preferred write size is not a hard
             // limit. Try the strict limit before excluding packet writers.
-            if frames.iter().any(|frame| frame.len() > capacity) && preferred != strict {
+            if (frames.is_empty() || frames.iter().any(|frame| frame.len() > capacity)) && preferred != strict {
                 frames = frames_for_link(packet, strict);
             }
-            if frames.iter().any(|frame| frame.len() > capacity) {
+            if frames.is_empty() || frames.iter().any(|frame| frame.len() > capacity) {
                 // Eliminate only the smallest incapable class; a larger
                 // writer may be viable with a different fragment sequence.
                 targets.retain(|target| target.packet_capacity != Some(capacity));
@@ -467,7 +522,11 @@ fn plan_frames(packet: &Packet, mut targets: Vec<LinkTarget>, plan: &Plan) -> (V
 /// Send one fragment of a transfer. Returns true when it is finished.
 async fn step<S: FrameSink>(sink: &S, t: &mut Transfer, evt_tx: &Sender<UiEvent>, stats: &Mutex<SendStats>) -> bool {
     if t.frames.is_none() {
-        let frames = if let Some(targets) = sink.link_targets().await {
+        let targets = sink.link_targets().await;
+        if let Some(routing) = &t.job.routing {
+            t.job.plan = routing.plan(&t.job.packet, targets.as_deref());
+        }
+        let frames = if let Some(targets) = targets {
             let (frames, selected) = plan_frames(&t.job.packet, targets, &t.job.plan);
             t.targets = Some(selected);
             frames
@@ -484,7 +543,13 @@ async fn step<S: FrameSink>(sink: &S, t: &mut Transfer, evt_tx: &Sender<UiEvent>
     if let Some(frame) = frames.get(t.next) {
         let skip = t.job.skip(total);
         let count = if t.job.result.is_some() {
-            t.handoffs.observe(sink.broadcast_tracked(frame, &skip, t.targets.as_deref()).await)
+            let receipts = sink.broadcast_tracked(frame, &skip, t.targets.as_deref()).await;
+            if let Some(targets) = &mut t.targets {
+                // A writer that missed a frame cannot establish complete
+                // handoff of the transfer by taking only its tail.
+                targets.retain(|key| receipts.iter().any(|receipt| receipt.handed_off && receipt.link == *key));
+            }
+            t.handoffs.observe(receipts)
         } else {
             sink.broadcast(frame, &skip, t.targets.as_deref()).await
         };
@@ -505,7 +570,7 @@ async fn step<S: FrameSink>(sink: &S, t: &mut Transfer, evt_tx: &Sender<UiEvent>
             let secs = t.started.elapsed().as_secs_f32();
             tracing::info!(frames = total, links = t.delivered, secs, "file: transfer finished");
         }
-        if t.delivered == 0 {
+        if t.delivered == 0 && !t.handoffs.uncertain {
             if let Ok(mut stats) = stats.lock() {
                 stats.no_link += 1;
             }
@@ -592,6 +657,66 @@ mod tests {
         assert_eq!(completed.unwrap().payload, packet.payload);
     }
 
+    #[test]
+    fn a_large_public_transfer_falls_back_to_a_stream_writer() {
+        use rand::{Rng, SeedableRng};
+        let mut packet = packet(MessageType::Message, 32 * 1024);
+        rand::rngs::StdRng::seed_from_u64(17).fill(packet.payload.as_mut_slice());
+        let targets = vec![
+            LinkTarget {
+                key: LinkKey { id: "in:tiny".into(), generation: 1 },
+                write_limit: Some(64),
+                packet_capacity: Some(64),
+            },
+            LinkTarget {
+                key: LinkKey { id: "central".into(), generation: 2 },
+                write_limit: Some(244),
+                packet_capacity: None,
+            },
+        ];
+        let (frames, selected) = plan_frames(&packet, targets, &Plan::default());
+        assert_eq!(selected, [LinkKey { id: "central".into(), generation: 2 }]);
+        assert!(frames.len() > 1);
+        let mut assembler = witchat_protocol::FragmentAssembler::public_only();
+        let rebuilt = frames.iter().find_map(|frame| {
+            let part = Packet::decode(frame).unwrap();
+            assembler.ingest(Fragment::decode(&part.payload).unwrap())
+        });
+        assert_eq!(rebuilt.unwrap().payload, packet.payload);
+    }
+
+    #[test]
+    fn routing_refresh_keeps_fallback_writer_and_excludes_the_original_peer() {
+        let packet = packet(MessageType::Message, 32);
+        let targets = [LinkTarget {
+            key: LinkKey { id: "in:peer".into(), generation: 2 },
+            write_limit: None,
+            packet_capacity: None,
+        }];
+        let mut bindings = LinkBindings::default();
+        bindings.observe(&LinkKey { id: "out:peer".into(), generation: 1 }, Instant::now());
+        bindings.observe(&targets[0].key, Instant::now());
+        bindings.bind("out:peer", "peer");
+        bindings.bind("in:peer", "peer");
+        let mut routing = Routing { links: Arc::new(Mutex::new(bindings)), ingress: None };
+        assert_eq!(routing.plan(&packet, None).skip, ["in:peer"]);
+        assert!(routing.plan(&packet, Some(&targets)).skip.is_empty());
+        routing.links.lock().unwrap().down("out:peer");
+        routing.ingress = Some(RelayIngress { link: "out:peer".into(), peer: Some("peer".into()) });
+        assert_eq!(routing.plan(&packet, Some(&targets)).skip, ["in:peer"]);
+
+        let replacement = [LinkTarget {
+            key: LinkKey { id: "in:peer".into(), generation: 3 },
+            write_limit: None,
+            packet_capacity: None,
+        }];
+        assert!(routing.plan(&packet, Some(&replacement)).skip.is_empty());
+        // The desktop supplies address-based bindings without generations.
+        routing.links.lock().unwrap().up("in:peer", Instant::now());
+        routing.links.lock().unwrap().bind("in:peer", "peer");
+        assert_eq!(routing.plan(&packet, Some(&replacement)).skip, ["in:peer"]);
+    }
+
     #[derive(Default)]
     struct ChangingSink {
         targets: Mutex<Vec<LinkTarget>>,
@@ -639,6 +764,7 @@ mod tests {
         let mut transfer = Transfer::new(Job {
             packet: packet(MessageType::Message, 2_000),
             plan: Plan::default(),
+            routing: None,
             report: false,
             progress: None,
             result: Some(result),
@@ -657,7 +783,10 @@ mod tests {
         let outcome = receipt.await.unwrap();
         assert!(outcome.partial());
         assert!(!outcome.handed_off());
-        assert!(sink.seen.lock().unwrap().iter().all(|keys| keys == std::slice::from_ref(&key)));
+        let seen = sink.seen.lock().unwrap();
+        assert_eq!(seen[0].as_slice(), std::slice::from_ref(&key));
+        assert_eq!(seen[1], [key]);
+        assert!(seen[2..].iter().all(Vec::is_empty));
     }
 
     #[test]
@@ -701,6 +830,7 @@ mod tests {
         let mut transfer = Transfer::new(Job {
             packet: packet(MessageType::Message, 40),
             plan: Plan::default(),
+            routing: None,
             report: false,
             progress: None,
             result: Some(result),
@@ -721,6 +851,7 @@ mod tests {
             let job = Job {
                 packet: packet(MessageType::Message, len),
                 plan: plan.clone(),
+                routing: None,
                 report: false,
                 progress: None,
                 result: None,
@@ -742,8 +873,15 @@ mod tests {
         let (urgent_tx, urgent_rx) = unbounded_channel();
         let (bulk_tx, bulk_rx) = unbounded_channel();
         let (evt_tx, _evt_rx) = std::sync::mpsc::channel();
-        let job =
-            |packet| Job { packet, plan: Plan::default(), report: false, progress: None, result: None, slot: None };
+        let job = |packet| Job {
+            packet,
+            plan: Plan::default(),
+            routing: None,
+            report: false,
+            progress: None,
+            result: None,
+            slot: None,
+        };
         for _ in 0..URGENT_BURST * 3 {
             urgent_tx.send(job(packet(MessageType::NoiseEncrypted, 2_000))).unwrap();
         }
@@ -796,6 +934,7 @@ mod tests {
             .send(Job {
                 packet: file,
                 plan: Plan::default(),
+                routing: None,
                 report: true,
                 progress: Some("f".into()),
                 result: None,
@@ -805,7 +944,15 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(20)).await;
         let ack = packet(MessageType::NoiseEncrypted, 40);
         urgent_tx
-            .send(Job { packet: ack, plan: Plan::default(), report: false, progress: None, result: None, slot: None })
+            .send(Job {
+                packet: ack,
+                plan: Plan::default(),
+                routing: None,
+                report: false,
+                progress: None,
+                result: None,
+                slot: None,
+            })
             .unwrap();
         let task_done = async {
             loop {

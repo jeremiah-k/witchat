@@ -89,7 +89,7 @@ impl<S: HeadlessRadio> Node<S> {
         }
     }
 
-    fn schedule_relay(&mut self, packet: Packet, ingress: &str) {
+    fn schedule_relay(&mut self, packet: Packet, link: &str, generation: Option<u64>) {
         let range = relay_policy::relay_delay_ms(&packet, self.router.link_degree);
         let delay = rand::thread_rng().gen_range(range);
         let key = MeshRouter::dedup_key(&packet);
@@ -103,7 +103,7 @@ impl<S: HeadlessRadio> Node<S> {
         }
         self.relay_order.push_back(key.clone());
         let due = tokio::time::Instant::now() + Duration::from_millis(delay);
-        self.pending_relays.insert(key, (packet, ingress.to_string(), due));
+        self.pending_relays.insert(key, (packet, self.out.relay_ingress(link, generation), due));
         self.stats.relay_scheduled += 1;
     }
 
@@ -113,7 +113,7 @@ impl<S: HeadlessRadio> Node<S> {
             if *due > now {
                 return true;
             }
-            self.out.relay(packet, ingress);
+            self.out.relay_from(packet, ingress.clone());
             false
         });
         self.relay_order.retain(|key| self.pending_relays.contains_key(key));
@@ -241,13 +241,15 @@ impl<S: HeadlessRadio> Node<S> {
         let mut ingest = self.router.ingest_packet(packet);
         if let Some(key) = ingest.duplicate.take() {
             self.stats.dedup_drops += 1;
-            self.cancel_relay(&key);
+            if self.router.link_degree > relay_policy::CANCEL_ABOVE_DEGREE {
+                self.cancel_relay(&key);
+            }
         }
         for packet in ingest.outbox.drain(..) {
             self.out.send(&packet);
         }
         if let Some(relay) = ingest.relay.take() {
-            self.schedule_relay(relay, from);
+            self.schedule_relay(relay, from, generation);
         }
         for event in ingest.events {
             if let (MeshEvent::PublicMessage(line), Some(evidence)) = (event, ingest.public_message.take()) {

@@ -267,7 +267,7 @@ impl Harness {
 
     /// Announce the peer, then feed it a frame from its link.
     async fn connect_peer(&mut self) {
-        self.radio.send_event(BleEvent::Connected { id: LINK_IN.to_string(), name: "phone".into() });
+        self.radio.send_event(BleEvent::Connected { id: LINK_IN.to_string(), name: "phone".into(), generation: 1 });
         let announce = self.node.announce_frame();
         self.radio.send_event(BleEvent::Frame { from: LINK_IN.to_string(), generation: None, data: announce });
         self.wait_for_matching("radio_state", |v| v["neighbors"].as_u64().unwrap_or(0) >= 1).await;
@@ -369,7 +369,7 @@ async fn the_key_survives_hops_and_reconnects() {
     h2.connect_peer().await;
     let relayed = h.node.message("mesh text", 1_700_000_000_000, DEFAULT_TTL - 1, false);
     let second_ingress = "in:CC";
-    h2.radio.send_event(BleEvent::Connected { id: second_ingress.into(), name: "other phone".into() });
+    h2.radio.send_event(BleEvent::Connected { id: second_ingress.into(), name: "other phone".into(), generation: 1 });
     h2.radio.send_event(BleEvent::Frame {
         from: second_ingress.into(),
         generation: None,
@@ -423,7 +423,7 @@ async fn fragmented_messages_reassemble_to_one_stable_key() {
     assert_eq!(text_of(&event), body);
     // Use a fresh receiver so deduplication cannot mask the direct path.
     let mut direct = harness(&[LINK_OUT]).await;
-    direct.radio.send_event(BleEvent::Connected { id: LINK_IN.into(), name: "phone".into() });
+    direct.radio.send_event(BleEvent::Connected { id: LINK_IN.into(), name: "phone".into(), generation: 1 });
     direct.radio.send_event(BleEvent::Frame { from: LINK_IN.into(), generation: None, data: h.node.announce_frame() });
     direct.feed_message(full).await;
     let direct_event = direct.wait_for("message").await;

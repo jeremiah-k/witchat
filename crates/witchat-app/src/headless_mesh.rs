@@ -262,7 +262,7 @@ async fn run_node<S: HeadlessRadio>(
                     if matches!(&event, BleEvent::Report(_) | BleEvent::Connected { .. } | BleEvent::Disconnected(_)) {
                         node.refresh_live_links().await;
                     } else if reconciling && matches!(&event, BleEvent::Radio { .. }) {
-                        node.recover_lagged_state(false).await;
+                        node.recover_lagged_state().await;
                     } else {
                         node.on_ble(event);
                     }
@@ -273,7 +273,7 @@ async fn run_node<S: HeadlessRadio>(
                 Err(broadcast::error::RecvError::Lagged(n)) => {
                     node.stats.channel_lagged += n;
                     reconciling = true;
-                    node.recover_lagged_state(true).await;
+                    node.recover_lagged_state().await;
                 }
                 Err(broadcast::error::RecvError::Closed) => {
                     events = None;
@@ -392,12 +392,12 @@ async fn node_process(
         let startup = tokio::spawn(async move { radio.start_peripheral().await });
         tokio::select! {
             biased;
-            _ = evt_tx.stop.wait() => (false, None),
             result = startup => match result {
                 Ok(Ok(_)) => (true, None),
                 Ok(Err(err)) => (false, Some(format!("central-only: {err}"))),
                 Err(err) => (false, Some(format!("peripheral startup task failed: {err}"))),
             },
+            _ = evt_tx.stop.wait() => (false, None),
         }
     };
     let _ = run_node(

@@ -80,6 +80,10 @@ pub(crate) fn spawn(
                     frame.complete(false);
                     continue;
                 }
+                if !ctx.links.lock().await.get(&id).is_some_and(|link| link.is_writer(&current)) {
+                    frame.complete(false);
+                    break;
+                }
                 result = write_frame(&peripheral, &characteristic, kind, &frame.data).await;
             }
             let Err(msg) = result else {

@@ -14,6 +14,11 @@ const RELAYED_FOR_CAP: usize = 4096;
 /// the resulting fragment count is within the wire limit.
 pub fn frames_for_link(packet: &Packet, link_limit: Option<usize>) -> Vec<Vec<u8>> {
     let Some(encoded) = packet.encode(false) else { return Vec::new() };
+    // Repair pieces already belong to a wire stream. A nested Fragment is
+    // not a valid public repair and would also change the requested stream ID.
+    if packet.type_id == MessageType::Fragment as u8 {
+        return vec![encoded];
+    }
     if link_limit.is_some_and(|limit| encoded.len() <= limit) {
         return vec![encoded];
     }
@@ -477,6 +482,15 @@ fn decode_public_content(payload: &[u8]) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn repair_fragment_is_never_nested_for_a_smaller_link() {
+        let message = Packet::new(MessageType::Message as u8, [1; 8], (0..200).map(|n| n as u8).collect());
+        let first = frames_for_link(&message, Some(100)).remove(0);
+        let fragment = Packet::decode(&first).unwrap();
+        assert!(first.len() > 64);
+        assert_eq!(frames_for_link(&fragment, Some(64)), vec![first]);
+    }
+
     #[test]
     fn negotiated_limit_keeps_complete_packets_and_fits_small_fragments() {
         let short = Packet::new(MessageType::Message as u8, [1; 8], vec![b'x'; 26]);

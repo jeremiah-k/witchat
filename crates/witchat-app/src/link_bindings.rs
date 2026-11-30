@@ -36,6 +36,7 @@ impl LinkView<'_> {
 }
 
 impl LinkBindings {
+    #[cfg(test)]
     pub fn up(&mut self, link: &str, now: Instant) {
         self.links.insert(link.to_string(), Link { up_at: now, generation: None, peer: None });
     }
@@ -54,12 +55,6 @@ impl LinkBindings {
         Some(witchat_ble::LinkKey { id: id.to_string(), generation: self.links.get(id)?.generation? })
     }
 
-    pub fn clear_peer_bindings(&mut self) {
-        for link in self.links.values_mut() {
-            link.peer = None;
-        }
-    }
-
     pub fn down(&mut self, link: &str) {
         self.links.remove(link);
     }
@@ -70,6 +65,9 @@ impl LinkBindings {
     /// it, so frames on links we never saw come up bind nothing.
     pub fn bind(&mut self, link: &str, peer: &str) -> Vec<String> {
         let Some(entry) = self.links.get_mut(link) else { return Vec::new() };
+        if entry.generation.is_some() && entry.peer.as_deref().is_some_and(|bound| bound != peer) {
+            return Vec::new();
+        }
         entry.peer = Some(peer.to_string());
         let mut outbound: Vec<(&String, Instant)> = self
             .links
@@ -84,6 +82,34 @@ impl LinkBindings {
         // Equal ages cannot establish which replacement is newer.
         let newest = outbound[0].1;
         outbound.into_iter().filter(|(_, at)| *at < newest).map(|(id, _)| id.clone()).collect()
+    }
+
+    /// Associate an announce with its writer generation before choosing retirement pairs.
+    pub fn bind_current(
+        &mut self,
+        id: &str,
+        generation: u64,
+        peer: &str,
+    ) -> Vec<(witchat_ble::LinkKey, witchat_ble::LinkKey)> {
+        let Some(entry) = self.links.get_mut(id) else { return Vec::new() };
+        if entry.generation.is_some_and(|current| current != generation) {
+            return Vec::new();
+        }
+        entry.generation = Some(generation);
+        if entry.peer.is_some() {
+            return Vec::new();
+        }
+        let retired = self.bind(id, peer);
+        let Some(replacement) = self
+            .views()
+            .into_iter()
+            .filter(|view| !view.inbound() && view.peer == Some(peer))
+            .max_by_key(|view| view.up_at)
+            .and_then(|view| self.key(view.id))
+        else {
+            return Vec::new();
+        };
+        retired.into_iter().filter_map(|id| self.key(&id).map(|old| (old, replacement.clone()))).collect()
     }
 
     pub fn peer_of(&self, link: &str) -> Option<&str> {

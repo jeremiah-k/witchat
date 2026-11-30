@@ -442,9 +442,11 @@ mod server {
             let limit = Arc::new(LinkLimit::for_client(client.clone()));
             let Some(tx) = spawn_notifier(id.clone(), characteristic.clone(), client, ctx.clone()) else { continue };
             sessions.insert(id.clone(), session);
-            links.insert(id.clone(), Link::inbound(tx, limit));
+            let link = Link::inbound(tx, limit);
+            let generation = link.generation();
+            links.insert(id.clone(), link);
             info!(%id, "phone subscribed to our GATT server");
-            let _ = ctx.events.send(BleEvent::Connected { name: id.clone(), id });
+            let _ = ctx.events.send(BleEvent::Connected { name: id.clone(), id, generation });
         }
         Ok(())
     }

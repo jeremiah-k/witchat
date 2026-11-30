@@ -42,6 +42,7 @@ pub enum BleEvent {
     Connected {
         id: String,
         name: String,
+        generation: u64,
     },
     Disconnected(String),
     Error(String),
@@ -179,7 +180,6 @@ impl Link {
         }
     }
 
-    #[cfg(any(windows, target_os = "linux"))]
     pub(crate) fn generation(&self) -> u64 {
         self.generation
     }
@@ -770,12 +770,14 @@ impl BleCentral {
         };
         self.writers.lock().await.insert(id.clone());
         let tx = writer::spawn(id.clone(), peripheral.clone(), characteristic, limit.clone(), ctx);
-        self.links.lock().await.insert(id.clone(), Link::outbound(tx, limit, heard.clone()));
+        let link = Link::outbound(tx, limit, heard.clone());
+        let generation = link.generation();
+        self.links.lock().await.insert(id.clone(), link);
         self.backoff.lock().await.succeeded(&id);
         self.denials.lock().await.linked();
         self.stalls.lock().await.linked();
         self.jammed.lock().await.linked();
-        let _ = self.events.send(BleEvent::Connected { id: id.clone(), name });
+        let _ = self.events.send(BleEvent::Connected { id: id.clone(), name, generation });
         if let Some(mut notifications) = notifications {
             let events = self.events.clone();
             let links = self.links.clone();
@@ -948,19 +950,6 @@ impl BleCentral {
             }
             let _ = self.events.send(BleEvent::Disconnected(id));
         }
-    }
-
-    /// Drop an outbound link that duplicates a newer one to the same peer
-    /// (phones rotate their address, and Windows sees each as a new device).
-    /// The old address is left alone for a while in case it still advertises.
-    pub async fn retire_duplicate(&self, id: &str) -> bool {
-        if id.starts_with("in:") || self.links.lock().await.remove(id).is_none() {
-            return false;
-        }
-        self.backoff.lock().await.hold(id, Instant::now(), DUPLICATE_HOLD);
-        info!(%id, "BLE link retired: same peer on a newer link");
-        let _ = self.events.send(BleEvent::Disconnected(id.to_string()));
-        true
     }
 
     /// Retire only the exact old generation, and only while the replacement

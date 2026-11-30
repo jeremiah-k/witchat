@@ -167,6 +167,7 @@ struct Routing {
 #[derive(Clone)]
 pub(crate) struct RelayIngress {
     link: String,
+    generation: Option<u64>,
     peer: Option<String>,
 }
 
@@ -182,12 +183,30 @@ impl Routing {
                     .any(|target| target.key.id == view.id && observed.as_ref().is_none_or(|key| *key == target.key))
             });
         }
-        fanout::plan_from(
-            packet,
-            &views,
-            self.ingress.as_ref().map(|ingress| ingress.link.as_str()),
-            self.ingress.as_ref().and_then(|ingress| ingress.peer.as_deref()),
-        )
+        let (ingress_link, ingress_peer) = self.ingress.as_ref().map_or((None, None), |ingress| {
+            let observed = links.key(&ingress.link);
+            let same_binding = observed.as_ref().is_some_and(|key| Some(key.generation) == ingress.generation);
+            let same_writer = ingress.generation.is_none()
+                || targets.map_or_else(
+                    || observed.as_ref().is_none_or(|key| Some(key.generation) == ingress.generation),
+                    |targets| {
+                        targets.iter().any(|target| {
+                            target.key.id == ingress.link && Some(target.key.generation) == ingress.generation
+                        })
+                    },
+                );
+            (
+                same_writer.then_some(ingress.link.as_str()),
+                ingress.peer.as_deref().or_else(|| same_binding.then(|| links.peer_of(&ingress.link)).flatten()),
+            )
+        });
+        let mut plan = fanout::plan_from(packet, &views, ingress_link, ingress_peer);
+        if let Some(id) = ingress_link {
+            if !plan.skip.iter().any(|skip| skip == id) {
+                plan.skip.push(id.to_owned());
+            }
+        }
+        plan
     }
 }
 
@@ -291,13 +310,6 @@ impl<S: FrameSink> Outbound<S> {
         self.enqueue(packet, None, false, None);
     }
 
-    /// Queue a packet to relay; it skips the link it arrived on and every
-    /// other link to the same peer.
-    pub fn relay(&self, packet: &Packet, ingress: &str) {
-        let peer = self.links().peer_of(ingress).map(str::to_owned);
-        self.relay_from(packet, RelayIngress { link: ingress.into(), peer });
-    }
-
     pub(crate) fn relay_ingress(&self, link: &str, generation: Option<u64>) -> RelayIngress {
         let links = self.links();
         let peer = links
@@ -305,7 +317,7 @@ impl<S: FrameSink> Outbound<S> {
             .filter(|key| Some(key.generation) == generation)
             .and_then(|_| links.peer_of(link))
             .map(str::to_owned);
-        RelayIngress { link: link.into(), peer }
+        RelayIngress { link: link.into(), generation, peer }
     }
 
     pub(crate) fn relay_from(&self, packet: &Packet, ingress: RelayIngress) {
@@ -495,11 +507,17 @@ async fn run<S: FrameSink>(
 /// Choose a common complete frame sequence for the initial eligible writers.
 /// A packet-only writer that cannot fit the sequence within the wire fragment
 /// ceiling must not dictate framing for all the other writers.
-fn plan_frames(packet: &Packet, mut targets: Vec<LinkTarget>, plan: &Plan) -> (Vec<Vec<u8>>, Vec<LinkKey>) {
-    targets.retain(|target| !plan.skip.contains(&target.key.id));
+fn plan_frames(
+    packet: &Packet,
+    mut targets: Vec<LinkTarget>,
+    default: &Plan,
+    routing: Option<&Routing>,
+) -> (Vec<Vec<u8>>, Vec<LinkKey>) {
     loop {
-        let preferred = targets.iter().filter_map(|target| target.write_limit).min();
-        let strict = targets.iter().filter_map(|target| target.packet_capacity).min();
+        let plan = routing.map_or_else(|| default.clone(), |routing| routing.plan(packet, Some(&targets)));
+        let selected: Vec<_> = targets.iter().filter(|target| !plan.skip.contains(&target.key.id)).collect();
+        let preferred = selected.iter().filter_map(|target| target.write_limit).min();
+        let strict = selected.iter().filter_map(|target| target.packet_capacity).min();
         let mut frames = frames_for_link(packet, preferred);
         if let Some(capacity) = strict {
             // A stream writer's small preferred write size is not a hard
@@ -514,10 +532,13 @@ fn plan_frames(packet: &Packet, mut targets: Vec<LinkTarget>, plan: &Plan) -> (V
                 continue;
             }
         }
-        if frames.len() == 1 {
-            targets.retain(|target| !plan.skip_single.contains(&target.key.id));
-        }
-        return (frames, targets.into_iter().map(|target| target.key).collect());
+        let one_frame = frames.len() == 1;
+        let keys = selected
+            .into_iter()
+            .filter(|target| !one_frame || !plan.skip_single.contains(&target.key.id))
+            .map(|target| target.key.clone())
+            .collect();
+        return (frames, keys);
     }
 }
 
@@ -525,14 +546,14 @@ fn plan_frames(packet: &Packet, mut targets: Vec<LinkTarget>, plan: &Plan) -> (V
 async fn step<S: FrameSink>(sink: &S, t: &mut Transfer, evt_tx: &Sender<UiEvent>, stats: &Mutex<SendStats>) -> bool {
     if t.frames.is_none() {
         let targets = sink.link_targets().await;
-        if let Some(routing) = &t.job.routing {
-            t.job.plan = routing.plan(&t.job.packet, targets.as_deref());
-        }
         let frames = if let Some(targets) = targets {
-            let (frames, selected) = plan_frames(&t.job.packet, targets, &t.job.plan);
+            let (frames, selected) = plan_frames(&t.job.packet, targets, &t.job.plan, t.job.routing.as_ref());
             t.targets = Some(selected);
             frames
         } else {
+            if let Some(routing) = &t.job.routing {
+                t.job.plan = routing.plan(&t.job.packet, None);
+            }
             frames_for_link(&t.job.packet, sink.write_limit().await)
         };
         if t.job.progress.is_some() {
@@ -543,7 +564,7 @@ async fn step<S: FrameSink>(sink: &S, t: &mut Transfer, evt_tx: &Sender<UiEvent>
     let frames = t.frames.as_deref().unwrap_or_default();
     let total = frames.len();
     if let Some(frame) = frames.get(t.next) {
-        let skip = t.job.skip(total);
+        let skip = if t.targets.is_some() { Vec::new() } else { t.job.skip(total) };
         let count = if t.job.result.is_some() {
             let receipts = sink.broadcast_tracked(frame, &skip, t.targets.as_deref()).await;
             if let Some(targets) = &mut t.targets {
@@ -651,6 +672,7 @@ mod tests {
             &packet,
             vec![target("tiny", Some(22)), target("small", Some(64)), target("central", None)],
             &Plan::default(),
+            None,
         );
         assert!(frames.len() > 1);
         assert!(frames.iter().all(|frame| frame.len() <= 64));
@@ -680,7 +702,7 @@ mod tests {
                 packet_capacity: None,
             },
         ];
-        let (frames, selected) = plan_frames(&packet, targets, &Plan::default());
+        let (frames, selected) = plan_frames(&packet, targets, &Plan::default(), None);
         assert_eq!(selected, [LinkKey { id: "central".into(), generation: 2 }]);
         assert!(frames.len() > 1);
         let mut assembler = witchat_protocol::FragmentAssembler::public_only();
@@ -689,6 +711,47 @@ mod tests {
             assembler.ingest(Fragment::decode(&part.payload).unwrap())
         });
         assert_eq!(rebuilt.unwrap().payload, packet.payload);
+    }
+
+    #[test]
+    fn plan_retries_same_peer_on_a_larger_notification_writer() {
+        use rand::{Rng, SeedableRng};
+        let mut packet = packet(MessageType::Message, 32 * 1024);
+        rand::rngs::StdRng::seed_from_u64(17).fill(packet.payload.as_mut_slice());
+        let target = |id: &str, generation, capacity| LinkTarget {
+            key: LinkKey { id: id.into(), generation },
+            write_limit: Some(capacity),
+            packet_capacity: Some(capacity),
+        };
+        let targets = vec![target("in:small", 1, 64), target("in:large", 2, 244)];
+        let mut bindings = LinkBindings::default();
+        let now = Instant::now();
+        bindings.observe(&targets[0].key, now);
+        bindings.observe(&targets[1].key, now + std::time::Duration::from_millis(1));
+        for target in &targets {
+            bindings.bind(&target.key.id, "peer");
+        }
+        let expected = targets[1].key.clone();
+        let routing = Routing { links: Arc::new(Mutex::new(bindings)), ingress: None };
+        assert_eq!(routing.plan(&packet, Some(&targets)).skip, ["in:large"]);
+        let (frames, selected) = plan_frames(&packet, targets, &Plan::default(), Some(&routing));
+        assert_eq!(selected, [expected]);
+        assert!(frames.len() > 1);
+        assert!(frames.iter().all(|frame| frame.len() <= 244));
+    }
+
+    #[test]
+    fn relay_ingress_is_excluded_only_for_its_original_unbound_generation() {
+        let packet = packet(MessageType::Message, 32);
+        let targets = |generation| {
+            [LinkTarget { key: LinkKey { id: "in:peer".into(), generation }, write_limit: None, packet_capacity: None }]
+        };
+        let routing = Routing {
+            links: Default::default(),
+            ingress: Some(RelayIngress { link: "in:peer".into(), generation: Some(1), peer: None }),
+        };
+        assert_eq!(routing.plan(&packet, Some(&targets(1))).skip, ["in:peer"]);
+        assert!(routing.plan(&packet, Some(&targets(2))).skip.is_empty());
     }
 
     #[test]
@@ -708,7 +771,8 @@ mod tests {
         assert_eq!(routing.plan(&packet, None).skip, ["in:peer"]);
         assert!(routing.plan(&packet, Some(&targets)).skip.is_empty());
         routing.links.lock().unwrap().down("out:peer");
-        routing.ingress = Some(RelayIngress { link: "out:peer".into(), peer: Some("peer".into()) });
+        routing.ingress =
+            Some(RelayIngress { link: "out:peer".into(), generation: Some(1), peer: Some("peer".into()) });
         assert_eq!(routing.plan(&packet, Some(&targets)).skip, ["in:peer"]);
 
         let replacement = [LinkTarget {
@@ -717,7 +781,7 @@ mod tests {
             packet_capacity: None,
         }];
         assert!(routing.plan(&packet, Some(&replacement)).skip.is_empty());
-        // The desktop supplies address-based bindings without generations.
+        // Bindings without a generation can still express a known peer.
         routing.links.lock().unwrap().up("in:peer", Instant::now());
         routing.links.lock().unwrap().bind("in:peer", "peer");
         assert_eq!(routing.plan(&packet, Some(&replacement)).skip, ["in:peer"]);

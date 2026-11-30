@@ -393,8 +393,10 @@ mod server {
                 }
                 // A fresh subscription owns a fresh generation, including
                 // when an earlier socket for this address is still closing.
-                links.insert(id.clone(), Link::new(tx, Arc::new(LinkLimit::for_notification(capacity))));
-                let _ = self.ctx.events.send(BleEvent::Connected { name: id.clone(), id: id.clone() });
+                let link = Link::new(tx, Arc::new(LinkLimit::for_notification(capacity)));
+                let generation = link.generation();
+                links.insert(id.clone(), link);
+                let _ = self.ctx.events.send(BleEvent::Connected { name: id.clone(), id: id.clone(), generation });
             }
             info!(%id, capacity, "phone subscribed to our GATT server");
             serving.spawn(self.clone().serve(id, writer, current, rx));

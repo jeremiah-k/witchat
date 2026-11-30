@@ -120,24 +120,8 @@ impl<S: HeadlessRadio> Node<S> {
     }
 
     fn bind_link(&mut self, link: &str, generation: Option<u64>, peer: &str) {
-        let retire = {
-            let mut links = self.out.links();
-            let Some(key) = links.key(link) else { return };
-            // A retained frame from a retired writer cannot bind its replacement.
-            if Some(key.generation) != generation || links.peer_of(link) == Some(peer) {
-                return;
-            }
-            let old = links.bind(link, peer);
-            let newest = links
-                .views()
-                .into_iter()
-                .filter(|view| !view.inbound() && view.peer == Some(peer))
-                .max_by_key(|view| view.up_at)
-                .and_then(|view| links.key(view.id));
-            newest.map_or_else(Vec::new, |replacement| {
-                old.into_iter().filter_map(|id| links.key(&id).map(|key| (key, replacement.clone()))).collect()
-            })
-        };
+        let Some(generation) = generation else { return };
+        let retire = self.out.links().bind_current(link, generation, peer);
         if let Some(central) = self.out.central().cloned() {
             for (old, replacement) in retire {
                 let central = central.clone();
@@ -151,12 +135,9 @@ impl<S: HeadlessRadio> Node<S> {
         self.radio_state();
     }
 
-    fn sync_links(&mut self, known: &[(LinkKey, Instant)], reset_bindings: bool) {
+    fn sync_links(&mut self, known: &[(LinkKey, Instant)]) {
         let added = {
             let mut links = self.out.links();
-            if reset_bindings {
-                links.clear_peer_bindings();
-            }
             let retired: Vec<_> = links
                 .views()
                 .iter()
@@ -180,18 +161,26 @@ impl<S: HeadlessRadio> Node<S> {
 
     pub(super) async fn refresh_live_links(&mut self) {
         if let Some(radio) = self.out.central() {
-            let snapshot = radio.snapshot().await;
-            self.sync_links(&snapshot.writable, false);
+            let snapshot = tokio::select! {
+                biased;
+                _ = self.evt_tx.stop.wait() => return,
+                snapshot = radio.snapshot() => snapshot,
+            };
+            self.sync_links(&snapshot.writable);
             self.radio_state();
         }
     }
 
-    pub(super) async fn recover_lagged_state(&mut self, reset_bindings: bool) {
+    pub(super) async fn recover_lagged_state(&mut self) {
         let snapshot = match self.out.central() {
-            Some(radio) => radio.snapshot().await,
+            Some(radio) => tokio::select! {
+                biased;
+                _ = self.evt_tx.stop.wait() => return,
+                snapshot = radio.snapshot() => snapshot,
+            },
             None => RadioSnapshot::default(),
         };
-        self.sync_links(&snapshot.writable, reset_bindings);
+        self.sync_links(&snapshot.writable);
         let (ready, detail) = snapshot.scan_status.unwrap_or_else(|| (false, "BLE state unavailable".into()));
         self.ready = ready;
         self.reason = (!ready).then_some(detail);

@@ -54,11 +54,14 @@ const MAX_ASSEMBLIES: usize = 128;
 
 /// Chunk size so each fragment fits one write of `link_limit` bytes, as iOS
 /// `fragmentChunkSize(forLinkLimit:)`, but never more than `MAX_FRAGMENTS`
-/// pieces (those then exceed the limit and travel as long writes).
+/// pieces. Where fitting all fragments is impossible, keep the fragment
+/// count bounded. Stream writers can use long writes; packet writers refuse
+/// a frame that exceeds their capacity.
 pub fn chunk_for_link(link_limit: Option<usize>, packet_len: usize) -> usize {
     let fit = link_limit.map_or(DEFAULT_FRAGMENT_SIZE, |l| l.saturating_sub(FRAGMENT_FRAME_OVERHEAD));
     let floor = packet_len.div_ceil(MAX_FRAGMENTS);
-    fit.min(DEFAULT_FRAGMENT_SIZE).max(floor).max(MIN_CHUNK)
+    let preferred = if fit == 0 { MIN_CHUNK } else { fit.min(DEFAULT_FRAGMENT_SIZE) };
+    preferred.max(floor)
 }
 
 pub fn split_packet(packet: &Packet, chunk_size: Option<usize>) -> Option<Vec<Packet>> {

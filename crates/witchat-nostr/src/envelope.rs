@@ -6,7 +6,7 @@
 //! by HKDF-SHA256(compressed ECDH point, salt empty, info "nip44-v2").
 
 use crate::kdf::hkdf_sha256;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::engine::general_purpose::{URL_SAFE, URL_SAFE_NO_PAD};
 use base64::Engine as _;
 use chacha20poly1305::aead::{Aead, KeyInit};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
@@ -145,7 +145,8 @@ fn decrypt(ciphertext: &str, me: &SecretKey, sender: &PublicKey) -> Result<Strin
         return Err(EnvelopeError::Malformed("oversized"));
     }
     let encoded = ciphertext.strip_prefix("v2:").ok_or(EnvelopeError::Malformed("missing v2 prefix"))?;
-    let data = URL_SAFE_NO_PAD.decode(encoded.trim_end_matches('=')).map_err(|_| EnvelopeError::Malformed("base64"))?;
+    let data = if encoded.ends_with('=') { URL_SAFE.decode(encoded) } else { URL_SAFE_NO_PAD.decode(encoded) }
+        .map_err(|_| EnvelopeError::Malformed("base64"))?;
     if data.len() <= 24 + 16 {
         return Err(EnvelopeError::Malformed("short"));
     }
@@ -197,6 +198,14 @@ mod tests {
         assert!(skew < 5, "rumor keeps the real send time");
     }
 
+    fn mutate_ascii_byte(s: &str, idx: usize) -> String {
+        let mut bytes = s.as_bytes().to_vec();
+        bytes[idx] = if bytes[idx] == b'A' { b'B' } else { b'A' };
+        let mutated = String::from_utf8(bytes).unwrap();
+        assert_ne!(mutated, s);
+        mutated
+    }
+
     #[test]
     fn rejects_other_recipients_and_tampering() {
         let alice = Keys::generate();
@@ -205,12 +214,84 @@ mod tests {
         let event = wrap("hi", &alice, &bob.public_key()).unwrap();
         assert!(unwrap(&event, &eve).is_err());
 
-        let mut json: serde_json::Value = serde_json::from_str(&event.as_json()).unwrap();
-        let content = json["content"].as_str().unwrap().to_string();
-        let flipped = format!("{}A{}", &content[..10], &content[11..]);
-        json["content"] = serde_json::Value::String(flipped);
-        if let Ok(tampered) = Event::from_json(json.to_string()) {
-            assert!(unwrap(&tampered, &bob).is_err());
+        let base_json: serde_json::Value = serde_json::from_str(&event.as_json()).unwrap();
+        let content = base_json["content"].as_str().unwrap();
+        for idx in 0..content.len() {
+            let mut json = base_json.clone();
+            json["content"] = serde_json::Value::String(mutate_ascii_byte(content, idx));
+            let tampered = Event::from_json(json.to_string()).unwrap();
+            assert_eq!(
+                unwrap(&tampered, &bob),
+                Err(EnvelopeError::Signature),
+                "tampered wrap content at offset {idx} must be rejected"
+            );
+        }
+
+        for suffix in ["=", "=="] {
+            let mut json = base_json.clone();
+            json["content"] = serde_json::Value::String(format!("{content}{suffix}"));
+            let tampered = Event::from_json(json.to_string()).unwrap();
+            assert_eq!(unwrap(&tampered, &bob), Err(EnvelopeError::Signature));
+        }
+
+        // Re-signing a tampered ciphertext passes the outer signature check,
+        // so unwrap must still reject it at AEAD decryption.
+        let one_time = Keys::generate();
+        let valid_ct = encrypt("{\"kind\":13}", one_time.secret_key(), &bob.public_key()).unwrap();
+        let tampered_ct = mutate_ascii_byte(&valid_ct, 10);
+        let signed_bad_ct = EventBuilder::new(Kind::from(KIND_GIFT_WRAP), tampered_ct)
+            .tags([Tag::public_key(bob.public_key())])
+            .finalize(&one_time)
+            .unwrap();
+        assert_eq!(unwrap(&signed_bad_ct, &bob), Err(EnvelopeError::Decrypt));
+    }
+
+    #[test]
+    fn decrypt_rejects_every_tampered_offset_and_bad_padding() {
+        let alice = Keys::generate();
+        let bob = Keys::generate();
+
+        // Cover all three base64url length remainders (41, 42, 43 raw bytes).
+        for plaintext in ["a", "hi", "abc"] {
+            let ct = encrypt(plaintext, alice.secret_key(), &bob.public_key()).unwrap();
+            assert_eq!(decrypt(&ct, bob.secret_key(), &alice.public_key()).unwrap(), plaintext);
+
+            let raw = URL_SAFE_NO_PAD.decode(ct.strip_prefix("v2:").unwrap()).unwrap();
+            let canonical_padded = format!("v2:{}", URL_SAFE.encode(&raw));
+            assert_eq!(decrypt(&canonical_padded, bob.secret_key(), &alice.public_key()).unwrap(), plaintext);
+
+            let bad_paddings: &[&str] = match raw.len() % 3 {
+                0 => &["=", "==", "===", "===="],
+                1 => &["=", "===", "===="],
+                _ => &["==", "===", "===="],
+            };
+            for suffix in bad_paddings {
+                let bad = format!("{ct}{suffix}");
+                assert_eq!(
+                    decrypt(&bad, bob.secret_key(), &alice.public_key()),
+                    Err(EnvelopeError::Malformed("base64")),
+                    "malformed padding {suffix:?} for plaintext {plaintext:?} must fail"
+                );
+            }
+
+            for idx in 0..ct.len() {
+                let tampered = mutate_ascii_byte(&ct, idx);
+                assert!(
+                    decrypt(&tampered, bob.secret_key(), &alice.public_key()).is_err(),
+                    "tampered wire byte at offset {idx} for plaintext {plaintext:?} must fail"
+                );
+            }
+
+            for idx in 0..raw.len() {
+                let mut tampered_raw = raw.clone();
+                tampered_raw[idx] ^= 1;
+                let tampered = format!("v2:{}", URL_SAFE_NO_PAD.encode(&tampered_raw));
+                assert_eq!(
+                    decrypt(&tampered, bob.secret_key(), &alice.public_key()),
+                    Err(EnvelopeError::Decrypt),
+                    "tampered decoded byte at offset {idx} for plaintext {plaintext:?} must fail AEAD"
+                );
+            }
         }
     }
 

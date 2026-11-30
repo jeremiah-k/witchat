@@ -34,7 +34,11 @@ Run it as a user service from the repo (one line each):
 
 Stop it with `systemctl --user disable --now witchat-relay`. The relay connects to Nostr relays directly unless its own `relay/social.json` has a `tor_proxy` (copy the field from your main `social.json`). Run the relay or the GUI on one machine, not both: they share the Bluetooth adapter, so whichever starts second exits and names the one already running (the unit retries every 10 s, so the relay resumes once the window app quits).
 
-The unit and the logind inhibitor are tested in CI but have not run on a real Linux desktop with a phone yet, any more than the GATT server above. If you have both, the [Linux lab](../CONTRIBUTING.md#linux-lab) steps say what to check.
+The systemd unit and logind inhibitor still need a combined run with a phone. See the [Linux lab](../CONTRIBUTING.md#linux-lab) for that procedure.
+
+## Headless Bluetooth interface
+
+Use `witchat --headless-mesh` when another application owns the process. The [headless protocol](HEADLESS.md) describes the command stream, local send results, and shutdown handshake. On Linux, stock Bitchat Android 2.2.0 displayed a fragmented message sent over two notifications on a peripheral-only link. `sent_local` reports a completed local write. Check the receiving app to verify display.
 
 ## Tor (opt-in)
 

@@ -15,6 +15,12 @@ witchat always scans for and connects to phones that are advertising. If `Blueto
 
 The independent [BitChat Desktop](https://github.com/youhanasheriff/bitchat-desktop) Windows preview is a 30-second advertisement scanner. It does not connect, handshake, or chat. Witchat is the messenger; do not treat that preview as a second PC on the mesh.
 
+A WinRT notification carries one complete Bitchat packet or protocol fragment.
+Witchat plans around the subscriber's current capacity and rechecks it before
+the write. For phone qualification, use `--no-advertise` for the central
+path. With advertising enabled, a send result listing an `in:` writer
+shows that the peripheral path carried every frame of the message.
+
 ## cargo not recognized
 
 A PowerShell session opened before rustup was installed, or without `%USERPROFILE%\.cargo\bin` on PATH, throws `CommandNotFoundException`. The portable `dist\windows\witchat.exe` does not need cargo.

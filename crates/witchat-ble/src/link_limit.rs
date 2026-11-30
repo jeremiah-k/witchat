@@ -61,20 +61,19 @@ impl LinkLimit {
     pub(crate) fn packet_capacity(&self) -> Option<usize> {
         #[cfg(target_os = "linux")]
         return self.notification_capacity;
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(windows)]
+        return match self.source.as_ref() {
+            Some(platform::Source::Client(client)) => Some(client.MaxNotificationSize().map(usize::from).unwrap_or(20)),
+            _ => None,
+        };
+        #[cfg(not(any(windows, target_os = "linux")))]
         None
     }
 
     /// Byte-stream writers can use long writes; packet-oriented
     /// notification sockets must fit the entire frame in one operation.
     pub(crate) fn accepts_frame(&self, size: usize) -> bool {
-        #[cfg(target_os = "linux")]
-        return self.notification_capacity.is_none_or(|capacity| size <= capacity);
-        #[cfg(not(target_os = "linux"))]
-        {
-            let _ = size;
-            true
-        }
+        self.packet_capacity().is_none_or(|capacity| size <= capacity)
     }
 
     /// Largest payload one unacknowledged write or notification can carry,
@@ -83,9 +82,9 @@ impl LinkLimit {
         #[cfg(target_os = "linux")]
         return self.notification_capacity;
         #[cfg(windows)]
-        let payload = self.source.as_ref().and_then(|s| s.max_payload());
-        #[cfg(windows)]
-        return payload.filter(|n| *n >= NEGOTIATED_MIN);
+        return self
+            .packet_capacity()
+            .or_else(|| self.source.as_ref().and_then(|s| s.max_payload()).filter(|n| *n >= NEGOTIATED_MIN));
         #[cfg(not(any(windows, target_os = "linux")))]
         return None;
     }
@@ -117,7 +116,7 @@ mod platform {
         pub(super) fn max_payload(&self) -> Option<usize> {
             match self {
                 Self::Session { session, .. } => session.MaxPduSize().ok().map(|p| usize::from(p).saturating_sub(3)),
-                Self::Client(client) => client.MaxNotificationSize().ok().map(usize::from),
+                Self::Client(_) => None,
             }
         }
     }

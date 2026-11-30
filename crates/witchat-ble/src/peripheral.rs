@@ -482,32 +482,31 @@ mod server {
                     frame.complete(false);
                     break;
                 }
-                // Phones reassemble a notification stream, so a frame larger
-                // than one notification is split rather than dropped.
-                let max = client.MaxNotificationSize().map(usize::from).unwrap_or(20).max(20);
+                // Android parses each notification as one complete packet.
+                // Recheck the live capacity because WinRT can change it after planning.
+                let max = client.MaxNotificationSize().map(usize::from).unwrap_or(20);
                 if frame.abandoned() {
                     continue;
                 }
-                let mut handed_off = true;
-                for chunk in frame.data.chunks(max) {
-                    match notify(&characteristic, &client, chunk) {
-                        Ok(GattCommunicationStatus::Success) => {}
-                        Ok(status) => {
-                            warn!(%id, status = status.0, "notification refused; retiring stream");
-                            handed_off = false;
-                            break;
-                        }
-                        Err(err) => {
-                            warn!(%id, %err, "notification failed; retiring stream");
-                            handed_off = false;
-                            break;
-                        }
-                    }
+                if frame.data.len() > max {
+                    frame.complete(false);
+                    continue;
                 }
+                let handed_off = match notify(&characteristic, &client, &frame.data) {
+                    Ok(GattCommunicationStatus::Success) => true,
+                    Ok(status) => {
+                        warn!(%id, status = status.0, "notification refused; retiring writer");
+                        false
+                    }
+                    Err(err) => {
+                        warn!(%id, %err, "notification failed; retiring writer");
+                        false
+                    }
+                };
                 frame.complete(handed_off);
                 if !handed_off {
-                    // A missing chunk leaves the receiver's stream ambiguous.
-                    // Do not append later frames until the subscriber leaves.
+                    // Keep this failed WinRT writer retired until the
+                    // subscriber presents a new session.
                     let mut links = ctx.links.blocking_lock();
                     if links.get(&id).is_some_and(|link| link.is_writer(&current)) {
                         links.remove(&id);

@@ -27,6 +27,7 @@ const VERBOSE: &str = "info,witchat=debug,witchat_ble=trace,witchat_core=debug,w
 
 static LOG_DIR: OnceLock<PathBuf> = OnceLock::new();
 static GUARD: OnceLock<WorkerGuard> = OnceLock::new();
+static STDERR_GUARD: OnceLock<WorkerGuard> = OnceLock::new();
 static RELOAD: OnceLock<reload::Handle<EnvFilter, Registry>> = OnceLock::new();
 static PINNED: AtomicBool = AtomicBool::new(false);
 static VERBOSE_ON: AtomicBool = AtomicBool::new(false);
@@ -135,8 +136,10 @@ fn init_with_console(verbose: bool, console: Console) -> Result<PathBuf> {
                 .init();
         }
         Console::Stderr => {
+            let (stderr, guard) = tracing_appender::non_blocking(std::io::stderr());
+            let _ = STDERR_GUARD.set(guard);
             registry
-                .with(fmt::layer().with_ansi(false).with_target(true).with_writer(std::io::stderr))
+                .with(fmt::layer().with_ansi(false).with_target(true).with_writer(stderr))
                 .with(fmt::layer().with_ansi(false).with_target(true).with_writer(file_writer))
                 .init();
         }

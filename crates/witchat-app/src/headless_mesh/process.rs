@@ -2,8 +2,7 @@ use super::{ShutdownReason, MAX_LINE_BYTES, STOP_WAIT};
 use anyhow::{Context, Result};
 use std::future::Future;
 use std::io::{self, BufRead, Write};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc as sync, Arc};
+use std::sync::{mpsc as sync, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch};
@@ -34,7 +33,7 @@ enum Lifecycle {
 pub(super) struct Stop {
     reason: watch::Sender<Option<(ShutdownReason, Instant)>>,
     notices: sync::Sender<Lifecycle>,
-    output_failed: Arc<AtomicBool>,
+    output_failed: Arc<Mutex<bool>>,
 }
 
 impl Stop {
@@ -44,7 +43,7 @@ impl Stop {
 
     fn request_at(&self, reason: ShutdownReason, began: Instant) {
         if reason == ShutdownReason::OutputFailed {
-            self.output_failed.store(true, Ordering::Relaxed);
+            *self.output_failed.lock().unwrap_or_else(|p| p.into_inner()) = true;
         }
         if self.reason.send_if_modified(|current| {
             if current.is_some() {
@@ -66,7 +65,7 @@ impl Stop {
     }
 
     pub(super) fn output_failed(&self) -> bool {
-        self.output_failed.load(Ordering::Relaxed)
+        *self.output_failed.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     pub(super) async fn wait(&self) -> ShutdownReason {
@@ -91,6 +90,23 @@ impl ProtocolOutput {
         if self.lines.try_send(line).is_err() {
             self.stop.request(ShutdownReason::OutputFailed);
         }
+    }
+
+    /// Reserve a protocol record before accepting work, serialized with output failure.
+    pub(super) fn admit<T>(&self, accept: impl FnOnce() -> (String, T)) -> Option<T> {
+        let mut failed = self.stop.output_failed.lock().unwrap_or_else(|p| p.into_inner());
+        if *failed {
+            return None;
+        }
+        let Ok(slot) = self.lines.try_reserve() else {
+            *failed = true;
+            drop(failed);
+            self.stop.request(ShutdownReason::OutputFailed);
+            return None;
+        };
+        let (line, value) = accept();
+        slot.send(line);
+        Some(value)
     }
 
     #[cfg(test)]
@@ -260,7 +276,7 @@ pub(super) fn run_with<F: Future<Output = Result<()>>>(
     printer.join().map_err(|_| anyhow::anyhow!("headless output panicked"))?;
     worker_result.expect("worker reported completion")?;
     printer_result.expect("printer reported completion").context("headless output failed")?;
-    anyhow::ensure!(!stop.output_failed.load(Ordering::Relaxed), "headless output unavailable");
+    anyhow::ensure!(!stop.output_failed(), "headless output unavailable");
     anyhow::ensure!(stop.reason() != Some(ShutdownReason::InputFailed), "headless input failed");
     Ok(())
 }
@@ -268,6 +284,21 @@ pub(super) fn run_with<F: Future<Output = Result<()>>>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_or_full_stdout_refuses_admission_before_starting_work() {
+        let (output, mut lines) = ProtocolOutput::for_test();
+        assert_eq!(output.admit(|| ("queued".into(), 7)), Some(7));
+        assert_eq!(lines.try_recv().unwrap(), "queued");
+        for _ in 0..OUTPUT_BACKLOG {
+            output.send("event".into());
+        }
+        assert_eq!(output.admit(|| -> (String, ()) { panic!("unreportable admission") }), None);
+        assert!(output.stop.output_failed());
+        assert_eq!(output.stop.reason(), Some(ShutdownReason::OutputFailed));
+        assert_eq!(lines.try_recv().unwrap(), "event");
+        assert_eq!(output.admit(|| -> (String, ()) { panic!("admission after stdout failure") }), None);
+    }
 
     #[test]
     fn oversized_and_invalid_lines_leave_the_next_command_intact() {

@@ -349,26 +349,35 @@ impl<S: HeadlessRadio> Node<S> {
             return;
         };
         let key = message_key(&hexutil::encode(&packet.sender_id), packet.timestamp, text);
-        if self.evt_tx.stop.output_failed() {
+        let admission = self.evt_tx.admit(|| {
+            let queued = self.out.send_tracked(&packet);
+            let line = match &queued {
+                Ok(_) => json!({"state": "queued", "key": key}),
+                Err(error) => {
+                    let (state, detail) = match error {
+                        QueueError::NoRadio => ("no_radio", "no radio attached"),
+                        QueueError::Full => ("overflow", "outbound queue is full"),
+                        QueueError::Closed => ("no_radio", "outbound worker has stopped"),
+                    };
+                    json!({"state": state, "key": null, "detail": detail})
+                }
+            };
+            let mut line = line;
+            line["v"] = json!(PROTOCOL_VERSION);
+            line["type"] = json!("send_result");
+            line["request_id"] = json!(request_id);
+            line["frames"] = Value::Null;
+            line["links"] = Value::Null;
+            (line.to_string(), queued)
+        });
+        let Some(admission) = admission else { return };
+        let Ok(rx) = admission else {
+            self.stats.sends_refused += 1;
             return;
-        }
-        let rx = match self.out.send_tracked(&packet) {
-            Ok(rx) => rx,
-            Err(error) => {
-                self.stats.sends_refused += 1;
-                let (state, detail) = match error {
-                    QueueError::NoRadio => ("no_radio", "no radio attached"),
-                    QueueError::Full => ("overflow", "outbound queue is full"),
-                    QueueError::Closed => ("no_radio", "outbound worker has stopped"),
-                };
-                self.send_result(&request_id, state, None, None, json!({"detail": detail}));
-                return;
-            }
         };
         self.last_public_timestamp = timestamp;
         self.stats.sends_admitted += 1;
         self.pending_sends.insert(request_id.clone(), PendingSend { key: key.clone(), packet });
-        self.send_result(&request_id, "queued", Some(&key), None, json!({}));
         let results = self.results_tx.clone();
         tokio::spawn(async move {
             let outcome = rx.await.ok();

@@ -25,7 +25,7 @@ mod server {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, Mutex as StdMutex};
     use std::time::{Duration, Instant};
-    use tokio::sync::{broadcast, mpsc, Mutex};
+    use tokio::sync::{broadcast, mpsc, watch, Mutex};
     use tokio::task::{AbortHandle, JoinSet};
     use tracing::{debug, info, warn};
     use uuid::Uuid;
@@ -59,7 +59,8 @@ mod server {
 
     /// Dropping it unpublishes the service and stops advertising.
     pub(crate) struct Server {
-        _notifications: JoinSet<()>,
+        notifications: JoinSet<()>,
+        stop_notifications: watch::Sender<bool>,
         _advertisement: AdvertisementHandle,
         _application: ApplicationHandle,
         _session: Session,
@@ -74,6 +75,24 @@ mod server {
         pub(crate) fn adapter(&self) -> Adapter {
             self.adapter.clone()
         }
+
+        /// Wait for the notification owner and its socket tasks to exit
+        /// before dropping the published application and advertisement.
+        pub(crate) async fn shutdown(mut self) -> bool {
+            stop_notification_tasks(&self.stop_notifications, &mut self.notifications).await
+        }
+    }
+
+    async fn stop_notification_tasks(stop: &watch::Sender<bool>, tasks: &mut JoinSet<()>) -> bool {
+        stop.send_replace(true);
+        let mut clean = true;
+        while let Some(result) = tasks.join_next().await {
+            if let Err(err) = result {
+                warn!(%err, "BlueZ notification supervisor did not stop cleanly");
+                clean = false;
+            }
+        }
+        clean
     }
 
     struct Shared {
@@ -124,14 +143,16 @@ mod server {
             ..Default::default()
         };
         let advertisement = adapter.advertise(advertisement).await.map_err(bluez("advertise"))?;
+        let (stop_notifications, stopping) = watch::channel(false);
         let mut notifications = JoinSet::new();
-        notifications.spawn(shared.notifications(control));
+        notifications.spawn(shared.notifications(control, stopping));
         info!(%service, adapter = adapter.name(), "BlueZ GATT server advertising");
         Ok(Server {
             _advertisement: advertisement,
             _application: application,
             _session: session,
-            _notifications: notifications,
+            notifications,
+            stop_notifications,
             adapter,
         })
     }
@@ -197,6 +218,9 @@ mod server {
             let address = request.device_address;
             let from = inbound_id(address);
             let links = self.ctx.links.lock().await;
+            if self.ctx.write_fence.is_closed() {
+                return;
+            }
             let generation = links.get(&from).map(Link::generation);
             let frames = {
                 let mut map = self.assemblers.lock().unwrap_or_else(|p| p.into_inner());
@@ -271,11 +295,16 @@ mod server {
             })
         }
 
-        async fn notifications(self: Arc<Self>, mut control: CharacteristicControl) {
+        async fn notifications(
+            self: Arc<Self>,
+            mut control: CharacteristicControl,
+            mut stopping: watch::Receiver<bool>,
+        ) {
             let mut serving = JoinSet::new();
             loop {
                 tokio::select! {
                     biased;
+                    _ = stopping.changed() => break,
                     _ = serving.join_next(), if !serving.is_empty() => {}
                     event = control.next() => match event {
                         Some(CharacteristicControlEvent::Notify(writer)) => {
@@ -290,6 +319,10 @@ mod server {
                     },
                 }
             }
+            // The headless caller has already settled accepted native
+            // writes. Join cancelled idle socket tasks instead of merely
+            // dropping the JoinSet and racing their asynchronous destruction.
+            serving.shutdown().await;
         }
 
         async fn start_writer(self: &Arc<Self>, writer: CharacteristicWriter, serving: &mut JoinSet<()>) {
@@ -396,6 +429,38 @@ mod server {
                 summarize_held([("AA".into(), connected), ("BB".into(), unknown)]),
                 (vec!["AA".to_string()], false)
             );
+        }
+
+        #[tokio::test]
+        async fn notification_shutdown_waits_for_supervisor_cleanup() {
+            let (stop, mut stopping) = watch::channel(false);
+            let (entered, started) = tokio::sync::oneshot::channel();
+            let (finished, completed) = tokio::sync::oneshot::channel();
+            struct SocketDrop(Option<tokio::sync::oneshot::Sender<()>>);
+            impl Drop for SocketDrop {
+                fn drop(&mut self) {
+                    if let Some(finished) = self.0.take() {
+                        let _ = finished.send(());
+                    }
+                }
+            }
+            let mut tasks = JoinSet::new();
+            tasks.spawn(async move {
+                let mut sockets = JoinSet::new();
+                sockets.spawn(async move {
+                    let _socket = SocketDrop(Some(finished));
+                    let _ = entered.send(());
+                    std::future::pending::<()>().await;
+                });
+                let _ = stopping.changed().await;
+                sockets.shutdown().await;
+            });
+            tokio::time::timeout(Duration::from_secs(1), started).await.unwrap().unwrap();
+            assert!(tokio::time::timeout(Duration::from_secs(1), stop_notification_tasks(&stop, &mut tasks))
+                .await
+                .unwrap());
+            assert!(tasks.is_empty());
+            tokio::time::timeout(Duration::from_secs(1), completed).await.unwrap().unwrap();
         }
 
         #[tokio::test]

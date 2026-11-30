@@ -937,8 +937,15 @@ impl BleCentral {
         let advertised = server.is_some();
         #[cfg(target_os = "linux")]
         let notification_adapter = server.as_ref().map(|server| server.adapter());
-        #[cfg(any(windows, target_os = "linux"))]
+        #[cfg(target_os = "linux")]
+        let peripheral_released = match server {
+            Some(server) => server.shutdown().await,
+            None => true,
+        };
+        #[cfg(windows)]
         drop(server);
+        #[cfg(not(target_os = "linux"))]
+        let peripheral_released = true;
         #[cfg(not(any(windows, target_os = "linux")))]
         let advertised = false;
         // Attach preparation has been notified already; finish its cleanup
@@ -981,7 +988,8 @@ impl BleCentral {
             .unwrap_or_else(|_| (Vec::new(), false));
         #[cfg(not(any(windows, target_os = "linux")))]
         let (held, held_known) = (Vec::<String>::new(), ids.is_empty());
-        let released = scan_stopped && disconnected && !self.shutdown_cleanup_failed.load(Ordering::SeqCst);
+        let released =
+            scan_stopped && peripheral_released && disconnected && !self.shutdown_cleanup_failed.load(Ordering::SeqCst);
         info!(
             advertised,
             links,

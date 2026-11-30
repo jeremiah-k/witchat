@@ -161,7 +161,9 @@ impl FragmentAssembler {
                 self.remove_assembly(&quietest);
             }
         }
-        if self.buffered_chunks >= MAX_BUFFERED_CHUNKS {
+        let finishing =
+            self.assemblies.get(&fragment.id).map_or(0, |entry| entry.chunks.len()) + 1 == usize::from(fragment.total);
+        if self.buffered_chunks >= MAX_BUFFERED_CHUNKS && !finishing {
             return None;
         }
         let entry = self.assemblies.entry(fragment.id).or_insert_with(|| Assembly {
@@ -184,19 +186,20 @@ impl FragmentAssembler {
             self.remove_assembly(&fragment.id);
             return None;
         }
-        entry.bytes += fragment.data.len();
-        entry.has_replay |= replay;
-        entry.chunks.insert(fragment.index, fragment.data);
-        self.buffered_chunks += 1;
-        entry.seen = Instant::now();
-        if entry.chunks.len() as u16 != entry.total {
+        if !finishing {
+            entry.bytes += fragment.data.len();
+            entry.has_replay |= replay;
+            entry.chunks.insert(fragment.index, fragment.data);
+            self.buffered_chunks += 1;
+            entry.seen = Instant::now();
             return None;
         }
-        let mut full = Vec::with_capacity(entry.bytes);
+        // Assemble the final piece directly, leaving the buffered budget unchanged.
+        let mut full = Vec::with_capacity(entry.bytes + fragment.data.len());
         for i in 0..entry.total {
-            full.extend_from_slice(entry.chunks.get(&i)?);
+            full.extend_from_slice(if i == fragment.index { &fragment.data } else { entry.chunks.get(&i)? });
         }
-        let has_replay = entry.has_replay;
+        let has_replay = entry.has_replay || replay;
         self.remove_assembly(&fragment.id);
         Packet::decode(&full).map(|packet| (packet, has_replay))
     }
@@ -275,6 +278,12 @@ mod tests {
         assert!(assembler.ingest(piece(3, 0, 2)).is_none());
         assert_eq!(assembler.buffered_chunks, MAX_BUFFERED_CHUNKS);
         assert!(!assembler.assemblies.contains_key(&[3; 8]));
+        let mut last = piece(1, total - 1, total);
+        last.original_type = MessageType::FileTransfer as u8;
+        // The synthetic bytes cannot decode as a packet, but completion releases its slots.
+        assert!(assembler.ingest(last).is_none());
+        assert_eq!(assembler.buffered_chunks, 1);
+        assert!(!assembler.assemblies.contains_key(&[1; 8]));
         assembler.gc(Duration::ZERO);
         assert_eq!(assembler.buffered_chunks, 0);
         assert!(assembler.assemblies.is_empty());

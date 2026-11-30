@@ -972,20 +972,28 @@ impl BleCentral {
     /// the log line counts those, since they jam the next run.
     /// Returns the positively observed held phones for the desktop caller.
     pub async fn shutdown(&self) -> Vec<String> {
-        self.shutdown_report(false).await.os_held_links
+        match tokio::time::timeout(4 * SHUTDOWN_DISCONNECT, async {
+            let observed_ids = self.begin_shutdown().await;
+            self.shutdown_report(false, observed_ids).await
+        })
+        .await
+        {
+            Ok(report) => report.os_held_links,
+            Err(_) => {
+                warn!("BLE desktop shutdown timed out without a complete OS census");
+                Vec::new()
+            }
+        }
     }
 
-    async fn shutdown_report(&self, wait_for_writers: bool) -> ShutdownReport {
-        self.begin_shutdown();
+    async fn shutdown_report(&self, wait_for_writers: bool, observed_ids: Vec<String>) -> ShutdownReport {
         let mut scan_owned = self.scan_owned.lock().await;
         self.scan_alive.store(false, Ordering::SeqCst);
         let scan_stopped = self.stop_owned_scan(&mut scan_owned).await;
         #[cfg(any(windows, target_os = "linux"))]
         let _startup = self.peripheral_gate.lock().await;
-        // A socket can disappear while the peripheral shuts down. Preserve
-        // the subscriber IDs observed before closing it for the OS census.
         #[cfg(any(windows, target_os = "linux"))]
-        let mut observed_ids: Vec<String> = self.links.lock().await.keys().cloned().collect();
+        let mut observed_ids = observed_ids;
         #[cfg(any(windows, target_os = "linux"))]
         let server = self.server.lock().unwrap_or_else(|p| p.into_inner()).take();
         #[cfg(any(windows, target_os = "linux"))]
@@ -1050,7 +1058,7 @@ impl BleCentral {
             tokio::task::spawn_blocking(move || held_by_os(&observed_ids)).await.unwrap_or_else(|_| (Vec::new(), false))
         };
         #[cfg(not(any(windows, target_os = "linux")))]
-        let (held, held_known) = (Vec::<String>::new(), ids.is_empty());
+        let (held, held_known) = (Vec::<String>::new(), ids.is_empty() && observed_ids.is_empty());
         let released =
             scan_stopped && peripheral_released && disconnected && !self.shutdown_cleanup_failed.load(Ordering::SeqCst);
         info!(
@@ -1068,17 +1076,21 @@ impl BleCentral {
     /// The process supervisor bounds this wait; if a native call stalls, the
     /// parent receives radio_released=false rather than a false success.
     pub async fn shutdown_headless(&self) -> ShutdownReport {
-        self.begin_shutdown();
+        let observed_ids = self.begin_shutdown().await;
         self.write_fence.wait_settled().await;
         // Wait for native writer ownership to end before the OS census;
         // the caller owns the overall deadline, including this wait.
-        self.shutdown_report(true).await
+        self.shutdown_report(true, observed_ids).await
     }
 
-    fn begin_shutdown(&self) {
+    async fn begin_shutdown(&self) -> Vec<String> {
+        // Observe the published links before closing the fence and waking
+        // their owners. They may disappear before native cleanup finishes.
+        let links = self.links.lock().await;
         self.stopping.store(true, Ordering::SeqCst);
         self.write_fence.close();
         self.stop_signal.send_replace(true);
+        links.keys().cloned().collect()
     }
 
     /// Forget an attach backoff so the next scan pass tries the device.

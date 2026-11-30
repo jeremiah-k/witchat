@@ -49,6 +49,7 @@ impl BleCentral {
                 events: self.events.clone(),
                 assemblers: Default::default(),
                 subscriber_sessions: Default::default(),
+                subscriber_refresh: Default::default(),
                 failed_notifiers: Default::default(),
                 notifiers: Default::default(),
                 write_fence: self.write_fence.clone(),
@@ -134,6 +135,7 @@ mod server {
         pub events: broadcast::Sender<BleEvent>,
         pub assemblers: StdMutex<HashMap<String, (GattSession, Instant, NotificationStreamAssembler)>>,
         pub subscriber_sessions: StdMutex<HashMap<String, GattSession>>,
+        pub subscriber_refresh: StdMutex<()>,
         pub failed_notifiers: StdMutex<HashSet<String>>,
         pub notifiers: StdMutex<Vec<tokio::sync::oneshot::Receiver<()>>>,
         pub write_fence: Arc<crate::write_frame::WriteFence>,
@@ -328,14 +330,19 @@ mod server {
             move |sender: windows::core::Ref<GattLocalCharacteristic>,
                   args: windows::core::Ref<GattWriteRequestedEventArgs>| {
                 let Some(args) = args.as_ref() else { return Ok(()) };
-                let deferral = args.GetDeferral()?;
-                let request = args.GetRequestAsync()?.get()?;
-                let data = bytes_of(&request.Value()?)?;
-                if request.Option()? == GattWriteOption::WriteWithResponse {
-                    request.Respond()?;
-                }
-                deferral.Complete()?;
                 let Some(_permit) = ctx.write_fence.enter() else { return Ok(()) };
+                let deferral = args.GetDeferral()?;
+                let read = (|| -> windows::core::Result<Vec<u8>> {
+                    let request = args.GetRequestAsync()?.get()?;
+                    let data = bytes_of(&request.Value()?)?;
+                    if request.Option()? == GattWriteOption::WriteWithResponse {
+                        request.Respond()?;
+                    }
+                    Ok(data)
+                })();
+                let completed = deferral.Complete();
+                let data = read?;
+                completed?;
                 if data.is_empty() {
                     return Ok(());
                 }
@@ -412,6 +419,11 @@ mod server {
     }
 
     fn sync_subscribers(characteristic: &GattLocalCharacteristic, ctx: &Arc<Ctx>) -> windows::core::Result<()> {
+        let Some(_permit) = ctx.write_fence.enter() else { return Ok(()) };
+        let _refresh = ctx.subscriber_refresh.lock().unwrap_or_else(|p| p.into_inner());
+        if ctx.write_fence.is_closed() {
+            return Ok(());
+        }
         let mut current = HashMap::new();
         for client in characteristic.SubscribedClients()? {
             let session = client.Session()?;
@@ -572,6 +584,7 @@ mod tests {
             events: tokio::sync::broadcast::channel(8).0,
             assemblers: Default::default(),
             subscriber_sessions: Default::default(),
+            subscriber_refresh: Default::default(),
             failed_notifiers: Default::default(),
             notifiers: Default::default(),
             write_fence: Default::default(),

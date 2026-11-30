@@ -40,7 +40,7 @@ The systemd unit and logind inhibitor still need a combined run with a phone. Se
 
 ## Headless Bluetooth interface
 
-Use `witchat --headless-mesh` when another application owns the process. The [headless protocol](HEADLESS.md) describes the command stream, local send results, and shutdown handshake. On Linux, stock Bitchat Android 2.2.0 displayed a fragmented message sent over two notifications on a peripheral-only link. `sent_local` reports a completed local write. Check the receiving app to verify display.
+Use `witchat --headless-mesh` when another application owns the process. The [headless protocol](HEADLESS.md) describes the command stream, local send results, and shutdown handshake. On Linux, stock Bitchat Android 2.2.0 displayed a fragmented message sent over two notifications on a peripheral-only link. `sent_local` requires every frame to complete a local write on one writer generation. Check the receiving app to verify display.
 
 ## Tor (opt-in)
 
@@ -69,6 +69,7 @@ CI builds the Linux binary in [`.github/workflows/ci.yml`](../.github/workflows/
 A notification writer represents a BlueZ socket, not proof of delivery to an
 individual phone. BlueZ 5.66 can share one socket across subscribers; it may
 not expose every subscriber separately. The negotiated capacity and successful
-local datagram write describe that socket. Multi-phone delivery, including
-mixed MTUs and fallback from AcquireNotify to StartNotify, requires native
-qualification. A subscription log does not require the phone to send a write.
+local datagram write describe that socket. Multi-phone delivery with mixed
+MTUs requires native qualification. This implementation uses AcquireNotify;
+a client that cannot acquire a socket has no peripheral notification writer.
+A subscription log means a socket was acquired, even before the phone sends a write.

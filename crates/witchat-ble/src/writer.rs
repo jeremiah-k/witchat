@@ -126,12 +126,9 @@ pub(crate) fn spawn(
         };
         if needs_disconnect {
             // Keep ownership until the native connection has been released.
-            match peripheral.disconnect().await {
-                Err(err) if ctx.write_fence.is_closed() => {
-                    ctx.shutdown_cleanup_failed.store(true, Ordering::SeqCst);
-                    warn!(%id, %err, "could not confirm writer disconnect during shutdown");
-                }
-                _ => {}
+            if let Err(err) = peripheral.disconnect().await {
+                ctx.shutdown_cleanup_failed.store(true, Ordering::SeqCst);
+                warn!(%id, %err, "could not confirm writer disconnect");
             }
         }
         ctx.writers.lock().await.remove(&id);

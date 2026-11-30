@@ -812,7 +812,11 @@ impl BleCentral {
     }
 
     pub async fn link_targets(&self) -> Vec<LinkTarget> {
-        let mut targets: Vec<_> = self.links.lock().await.iter()
+        let mut targets: Vec<_> = self
+            .links
+            .lock()
+            .await
+            .iter()
             .filter(|(_, link)| !link.tx.is_closed())
             .map(|(id, link)| LinkTarget {
                 key: LinkKey { id: id.clone(), generation: link.generation },
@@ -825,7 +829,10 @@ impl BleCentral {
     }
 
     async fn link_writers(
-        &self, frame_bytes: usize, skip: &[String], targets: Option<&[LinkKey]>,
+        &self,
+        frame_bytes: usize,
+        skip: &[String],
+        targets: Option<&[LinkKey]>,
     ) -> Vec<(LinkKey, mpsc::Sender<WriteFrame>)> {
         let mut writers: Vec<_> = self
             .links
@@ -835,9 +842,9 @@ impl BleCentral {
             .filter(|(id, link)| {
                 !skip.contains(id)
                     && link.limit.accepts_frame(frame_bytes)
-                    && targets.is_none_or(|targets| targets.iter().any(|key| {
-                        key.id.as_str() == id.as_str() && key.generation == link.generation
-                    }))
+                    && targets.is_none_or(|targets| {
+                        targets.iter().any(|key| key.id.as_str() == id.as_str() && key.generation == link.generation)
+                    })
             })
             .map(|(id, link)| (LinkKey { id: id.clone(), generation: link.generation }, link.tx.clone()))
             .collect();
@@ -860,7 +867,10 @@ impl BleCentral {
 
     /// Dispatch only to the generations selected for a packet's frame plan.
     pub async fn broadcast_tracked_on(
-        &self, frame: &[u8], skip: &[String], targets: Option<&[LinkKey]>,
+        &self,
+        frame: &[u8],
+        skip: &[String],
+        targets: Option<&[LinkKey]>,
     ) -> Vec<LinkHandoff> {
         let writers = self.link_writers(frame.len(), skip, targets).await;
         let results = futures::future::join_all(writers.into_iter().map(|(link, tx)| async move {
@@ -882,7 +892,10 @@ impl BleCentral {
     }
 
     pub async fn broadcast_on(
-        &self, frame: &[u8], skip: &[String], targets: Option<&[LinkKey]>,
+        &self,
+        frame: &[u8],
+        skip: &[String],
+        targets: Option<&[LinkKey]>,
     ) -> Result<usize, String> {
         let mut queued = 0;
         for (link, tx) in self.link_writers(frame.len(), skip, targets).await {

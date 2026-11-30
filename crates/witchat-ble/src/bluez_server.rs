@@ -235,7 +235,11 @@ mod server {
     }
 
     impl Shared {
-        async fn on_write(self: &Arc<Self>, value: Vec<u8>, request: &CharacteristicWriteRequest) -> Result<(), ReqError> {
+        async fn on_write(
+            self: &Arc<Self>,
+            value: Vec<u8>,
+            request: &CharacteristicWriteRequest,
+        ) -> Result<(), ReqError> {
             if value.is_empty() {
                 return Ok(());
             }

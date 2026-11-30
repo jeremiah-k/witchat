@@ -35,9 +35,19 @@ const URGENT_BURST: usize = 8;
 /// deterministic tests of everything above it.
 pub(crate) trait FrameSink: Send + Sync + 'static {
     /// Queue a frame on the live links for untracked traffic.
-    fn broadcast(&self, frame: &[u8], skip: &[String], targets: Option<&[LinkKey]>) -> impl Future<Output = usize> + Send;
+    fn broadcast(
+        &self,
+        frame: &[u8],
+        skip: &[String],
+        targets: Option<&[LinkKey]>,
+    ) -> impl Future<Output = usize> + Send;
     /// Await the local result for every link whose writer took this frame.
-    fn broadcast_tracked(&self, frame: &[u8], skip: &[String], targets: Option<&[LinkKey]>) -> impl Future<Output = Vec<LinkHandoff>> + Send;
+    fn broadcast_tracked(
+        &self,
+        frame: &[u8],
+        skip: &[String],
+        targets: Option<&[LinkKey]>,
+    ) -> impl Future<Output = Vec<LinkHandoff>> + Send;
     /// None denotes a sink without native writer identities (test doubles).
     fn link_targets(&self) -> impl Future<Output = Option<Vec<LinkTarget>>> + Send {
         async { None }
@@ -514,7 +524,8 @@ async fn step<S: FrameSink>(sink: &S, t: &mut Transfer, evt_tx: &Sender<UiEvent>
 
 fn report_undelivered(tx: &Sender<UiEvent>) {
     let _ = tx.send(UiEvent::Error(
-        "not delivered over BLE - no eligible GATT writer accepted a frame. Check the connection and link capacity.".into(),
+        "not delivered over BLE - no eligible GATT writer accepted a frame. Check the connection and link capacity."
+            .into(),
     ));
 }
 
@@ -536,7 +547,12 @@ mod tests {
             1
         }
 
-        async fn broadcast_tracked(&self, _frame: &[u8], _skip: &[String], _targets: Option<&[LinkKey]>) -> Vec<LinkHandoff> {
+        async fn broadcast_tracked(
+            &self,
+            _frame: &[u8],
+            _skip: &[String],
+            _targets: Option<&[LinkKey]>,
+        ) -> Vec<LinkHandoff> {
             vec![LinkHandoff { link: LinkKey { id: "test".into(), generation: 1 }, handed_off: true }]
         }
 
@@ -560,9 +576,11 @@ mod tests {
             write_limit: capacity,
             packet_capacity: capacity,
         };
-        let (frames, selected) = plan_frames(&packet, vec![
-            target("tiny", Some(22)), target("small", Some(64)), target("central", None),
-        ], &Plan::default());
+        let (frames, selected) = plan_frames(
+            &packet,
+            vec![target("tiny", Some(22)), target("small", Some(64)), target("central", None)],
+            &Plan::default(),
+        );
         assert!(frames.len() > 1);
         assert!(frames.iter().all(|frame| frame.len() <= 64));
         assert_eq!(selected.iter().map(|key| key.id.as_str()).collect::<Vec<_>>(), ["small", "central"]);
@@ -588,7 +606,10 @@ mod tests {
         async fn broadcast_tracked(&self, _: &[u8], _: &[String], targets: Option<&[LinkKey]>) -> Vec<LinkHandoff> {
             let targets = targets.expect("native generation plan");
             self.seen.lock().unwrap().push(targets.to_vec());
-            self.targets.lock().unwrap().iter()
+            self.targets
+                .lock()
+                .unwrap()
+                .iter()
                 .filter(|target| targets.contains(&target.key))
                 .map(|target| LinkHandoff { link: target.key.clone(), handed_off: true })
                 .collect()
@@ -608,14 +629,20 @@ mod tests {
         let key = LinkKey { id: "peer".into(), generation: 1 };
         let sink = ChangingSink {
             targets: Mutex::new(vec![LinkTarget {
-                key: key.clone(), write_limit: Some(64), packet_capacity: Some(64),
+                key: key.clone(),
+                write_limit: Some(64),
+                packet_capacity: Some(64),
             }]),
             ..Default::default()
         };
         let (result, receipt) = oneshot::channel();
         let mut transfer = Transfer::new(Job {
             packet: packet(MessageType::Message, 2_000),
-            plan: Plan::default(), report: false, progress: None, result: Some(result), slot: None,
+            plan: Plan::default(),
+            report: false,
+            progress: None,
+            result: Some(result),
+            slot: None,
         });
         let (evt_tx, _) = std::sync::mpsc::channel();
         let stats = Mutex::default();
@@ -636,9 +663,7 @@ mod tests {
     #[test]
     fn a_taken_frame_without_a_positive_receipt_is_not_no_link() {
         let mut handoffs = Handoffs::default();
-        handoffs.observe(vec![LinkHandoff {
-            link: LinkKey { id: "peer".into(), generation: 1 }, handed_off: false,
-        }]);
+        handoffs.observe(vec![LinkHandoff { link: LinkKey { id: "peer".into(), generation: 1 }, handed_off: false }]);
         let outcome = handoffs.finish();
         assert!(outcome.partial());
         assert!(!outcome.handed_off());

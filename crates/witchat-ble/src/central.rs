@@ -983,9 +983,8 @@ impl BleCentral {
             None => (Vec::new(), !observed_ids.iter().any(|id| id.starts_with("in:"))),
         };
         #[cfg(windows)]
-        let (held, held_known) = tokio::task::spawn_blocking(move || held_by_os(&ids))
-            .await
-            .unwrap_or_else(|_| (Vec::new(), false));
+        let (held, held_known) =
+            tokio::task::spawn_blocking(move || held_by_os(&ids)).await.unwrap_or_else(|_| (Vec::new(), false));
         #[cfg(not(any(windows, target_os = "linux")))]
         let (held, held_known) = (Vec::<String>::new(), ids.is_empty());
         let released =

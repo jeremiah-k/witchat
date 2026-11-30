@@ -425,11 +425,8 @@ impl<S: HeadlessRadio> Node<S> {
         }
         let _ = tokio::time::timeout_at(deadline, self.out.stop()).await;
         let no_radio = self.out.central().is_none();
-        let mut report = ShutdownReport {
-            radio_released: no_radio,
-            os_held_links: Vec::new(),
-            os_held_links_known: no_radio,
-        };
+        let mut report =
+            ShutdownReport { radio_released: no_radio, os_held_links: Vec::new(), os_held_links_known: no_radio };
         if let Some(radio) = self.out.central().cloned() {
             if let Ok(release) = tokio::time::timeout_at(deadline, radio.release()).await {
                 report = release;

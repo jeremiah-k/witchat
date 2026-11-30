@@ -17,7 +17,9 @@ Add your user to the `bluetooth` group, then log out and back in:
 sudo usermod -aG bluetooth "$USER"
 ```
 
-witchat scans for and connects to phones, and also publishes the bitchat GATT service through BlueZ (`GattManager1` + `LEAdvertisingManager1`) so phones can connect to the PC. The status line reads `advertising bitchat service via BlueZ…` or `central-only: <reason>` (adapter off, no advertising support, or a D-Bus policy refusal). A phone that connects in logs `phone writing to our GATT server` and `phone subscribed to our GATT server`; BlueZ supplies a separate `in:<address>` notification link for each subscriber through AcquireNotify. Each notification carries one complete packet or protocol fragment within that link’s capacity. Links too small for a frame cannot confirm handoff. `--no-advertise` turns off the peripheral role. The independent [BitChat Desktop](https://github.com/youhanasheriff/bitchat-desktop) Linux preview is GTK4 discovery only; it does not message. Witchat on Linux is the iced messenger from this repo, not that scanner.
+Witchat scans for phones and publishes the Bitchat GATT service through BlueZ (`GattManager1` and `LEAdvertisingManager1`) so phones can connect to the PC. The status line reads `advertising bitchat service via BlueZ…` or `central-only: <reason>` if peripheral setup fails. Incoming writes log `phone writing to our GATT server`. BlueZ notification sockets acquired through AcquireNotify log `phone subscribed to our GATT server` and appear as `in:<address>` links. A socket can serve multiple subscribers. Each notification carries one complete packet or fragment within that socket’s capacity. `--no-advertise` turns off the peripheral role.
+
+The independent [BitChat Desktop](https://github.com/youhanasheriff/bitchat-desktop) Linux preview provides GTK4 discovery. Witchat on Linux uses the iced messenger from this repository.
 
 The public download is this portable binary in a `.tar.gz`, with `witchat.sha256` beside it, shipped in the same release as the Windows zip. Unzip and run it; there is no distro package. Copying the folder to a USB stick does not replace the checksum.
 

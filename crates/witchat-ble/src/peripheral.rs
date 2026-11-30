@@ -26,6 +26,17 @@ impl BleCentral {
     /// Publish the bitchat service and advertise it. Returns a status line.
     pub async fn start_peripheral(&self) -> Result<String, PeripheralError> {
         #[cfg(any(windows, target_os = "linux"))]
+        let _startup = self.peripheral_gate.lock().await;
+        #[cfg(any(windows, target_os = "linux"))]
+        {
+            if self.write_fence.is_closed() {
+                return Err(PeripheralError::Unsupported("BLE radio is stopping"));
+            }
+            if let Some(server) = self.server.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
+                return Ok(server.status());
+            }
+        }
+        #[cfg(any(windows, target_os = "linux"))]
         let service = if self.include_testnet {
             witchat_protocol::constants::SERVICE_UUID_TESTNET
         } else {
@@ -37,7 +48,9 @@ impl BleCentral {
                 links: self.links.clone(),
                 events: self.events.clone(),
                 assemblers: Default::default(),
+                subscriber_sessions: Default::default(),
                 failed_notifiers: Default::default(),
+                notifiers: Default::default(),
                 write_fence: self.write_fence.clone(),
             };
             let started = tokio::task::spawn_blocking(move || server::Server::start(service, ctx))
@@ -119,8 +132,10 @@ mod server {
     pub(crate) struct Ctx {
         pub links: Arc<Mutex<HashMap<String, Link>>>,
         pub events: broadcast::Sender<BleEvent>,
-        pub assemblers: StdMutex<HashMap<String, (Instant, NotificationStreamAssembler)>>,
+        pub assemblers: StdMutex<HashMap<String, (GattSession, Instant, NotificationStreamAssembler)>>,
+        pub subscriber_sessions: StdMutex<HashMap<String, GattSession>>,
         pub failed_notifiers: StdMutex<HashSet<String>>,
+        pub notifiers: StdMutex<Vec<tokio::sync::oneshot::Receiver<()>>>,
         pub write_fence: Arc<crate::write_frame::WriteFence>,
     }
 
@@ -131,6 +146,7 @@ mod server {
         tokens: [i64; 3],
         status: GattServiceProviderAdvertisementStatus,
         advertising: bool,
+        ctx: Arc<Ctx>,
     }
 
     fn guid(id: Uuid) -> GUID {
@@ -264,11 +280,15 @@ mod server {
                     error => bt_error("advertising", error),
                 });
             }
-            Ok(Self { provider, characteristic, tokens, status, advertising: true })
+            Ok(Self { provider, characteristic, tokens, status, advertising: true, ctx })
         }
 
-        pub(crate) fn shutdown(mut self) -> bool {
-            self.stop_advertising()
+        pub(crate) async fn shutdown(mut self) -> bool {
+            let stopped = self.stop_advertising();
+            self.ctx.links.lock().await.retain(|id, _| !id.starts_with("in:"));
+            let notifiers = std::mem::take(&mut *self.ctx.notifiers.lock().unwrap_or_else(|p| p.into_inner()));
+            let joined = futures::future::join_all(notifiers).await.into_iter().all(|result| result.is_ok());
+            stopped && joined
         }
 
         fn stop_advertising(&mut self) -> bool {
@@ -319,7 +339,8 @@ mod server {
                 if data.is_empty() {
                     return Ok(());
                 }
-                let from = session_link_id(&args.Session()?)?;
+                let session = args.Session()?;
+                let from = session_link_id(&session)?;
                 let known = match ctx.links.blocking_lock().get(&from) {
                     Some(link) => {
                         link.touch();
@@ -332,18 +353,28 @@ mod server {
                         sync_subscribers(characteristic, &ctx)?;
                     }
                 }
-                let generation = ctx.links.blocking_lock().get(&from).map(Link::generation);
+                let links = ctx.links.blocking_lock();
+                let sessions = ctx.subscriber_sessions.lock().unwrap_or_else(|p| p.into_inner());
+                let generation = sessions
+                    .get(&from)
+                    .filter(|known| **known == session)
+                    .and_then(|_| links.get(&from))
+                    .map(Link::generation);
                 let frames = {
                     let mut map = ctx.assemblers.lock().unwrap_or_else(|p| p.into_inner());
                     let now = Instant::now();
                     // A valid long write can pause for more than a second.
                     // Keep a bounded number of streams for a full fragment-repair window.
-                    map.retain(|_, (seen, _)| now.duration_since(*seen) < Duration::from_secs(30));
+                    map.retain(|_, (_, seen, _)| now.duration_since(*seen) < Duration::from_secs(30));
+                    if map.get(&from).is_some_and(|(owner, _, _)| *owner != session) {
+                        map.remove(&from);
+                    }
                     if !map.contains_key(&from) && map.len() >= 16 {
                         let _ = ctx.events.send(BleEvent::Error("incoming BLE stream capacity exhausted".into()));
                         return Ok(());
                     }
-                    let (seen, stream) = map.entry(from.clone()).or_insert_with(|| (now, Default::default()));
+                    let (_, seen, stream) =
+                        map.entry(from.clone()).or_insert_with(|| (session, now, Default::default()));
                     *seen = now;
                     let frames = stream.append(&data).frames;
                     if !stream.is_pending() {
@@ -381,32 +412,36 @@ mod server {
     }
 
     fn sync_subscribers(characteristic: &GattLocalCharacteristic, ctx: &Arc<Ctx>) -> windows::core::Result<()> {
-        let mut current: HashMap<String, GattSubscribedClient> = HashMap::new();
+        let mut current = HashMap::new();
         for client in characteristic.SubscribedClients()? {
-            if let Ok(id) = session_link_id(&client.Session()?) {
-                current.insert(id, client);
+            let session = client.Session()?;
+            if let Ok(id) = session_link_id(&session) {
+                current.insert(id, (session, client));
             }
         }
         let mut links = ctx.links.blocking_lock();
         if ctx.write_fence.is_closed() {
             return Ok(());
         }
+        let mut sessions = ctx.subscriber_sessions.lock().unwrap_or_else(|p| p.into_inner());
         let mut failed = ctx.failed_notifiers.lock().unwrap_or_else(|p| p.into_inner());
-        failed.retain(|id| current.contains_key(id));
-        let gone: Vec<String> =
-            links.keys().filter(|id| id.starts_with("in:") && !current.contains_key(*id)).cloned().collect();
+        let same_session = |id: &str| current.get(id).is_some_and(|(session, _)| sessions.get(id) == Some(session));
+        failed.retain(|id| same_session(id));
+        let gone: Vec<String> = links.keys().filter(|id| id.starts_with("in:") && !same_session(id)).cloned().collect();
         for id in gone {
             links.remove(&id);
             ctx.assemblers.lock().unwrap_or_else(|p| p.into_inner()).remove(&id);
             info!(%id, "phone unsubscribed from our GATT server");
             let _ = ctx.events.send(BleEvent::Disconnected(id));
         }
-        for (id, client) in current {
+        sessions.retain(|id, session| current.get(id).is_some_and(|(known, _)| known == session));
+        for (id, (session, client)) in current {
             if links.contains_key(&id) || failed.contains(&id) {
                 continue;
             }
             let limit = Arc::new(LinkLimit::for_client(client.clone()));
-            let tx = spawn_notifier(id.clone(), characteristic.clone(), client, ctx.clone());
+            let Some(tx) = spawn_notifier(id.clone(), characteristic.clone(), client, ctx.clone()) else { continue };
+            sessions.insert(id.clone(), session);
             links.insert(id.clone(), Link::inbound(tx, limit));
             info!(%id, "phone subscribed to our GATT server");
             let _ = ctx.events.send(BleEvent::Connected { name: id.clone(), id });
@@ -421,9 +456,17 @@ mod server {
         characteristic: GattLocalCharacteristic,
         client: GattSubscribedClient,
         ctx: Arc<Ctx>,
-    ) -> mpsc::Sender<WriteFrame> {
+    ) -> Option<mpsc::Sender<WriteFrame>> {
+        let mut notifiers = ctx.notifiers.lock().unwrap_or_else(|p| p.into_inner());
+        notifiers.retain_mut(|done| matches!(done.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Empty)));
+        if notifiers.len() >= 16 {
+            warn!("Windows notification link capacity exhausted");
+            return None;
+        }
+        let (finished, done) = tokio::sync::oneshot::channel();
         let (tx, mut rx) = mpsc::channel::<WriteFrame>(LINK_QUEUE);
         let current = tx.downgrade();
+        let ctx = ctx.clone();
         let spawned = std::thread::Builder::new().name(format!("witchat-notify-{id}")).spawn(move || {
             while let Some(frame) = rx.blocking_recv() {
                 if frame.abandoned() {
@@ -473,12 +516,18 @@ mod server {
                     break;
                 }
             }
+            drop(characteristic);
+            drop(client);
+            drop(ctx);
+            let _ = finished.send(());
             debug!(%id, "notify thread stopped");
         });
         if let Err(err) = spawned {
             warn!(%err, "could not start notify thread");
+            return None;
         }
-        tx
+        notifiers.push(done);
+        Some(tx)
     }
 
     fn notify(
@@ -521,7 +570,9 @@ mod tests {
             links: Default::default(),
             events: tokio::sync::broadcast::channel(8).0,
             assemblers: Default::default(),
+            subscriber_sessions: Default::default(),
             failed_notifiers: Default::default(),
+            notifiers: Default::default(),
             write_fence: Default::default(),
         };
         match Server::start(witchat_protocol::constants::SERVICE_UUID_TESTNET, ctx) {

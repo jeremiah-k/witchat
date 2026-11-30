@@ -252,7 +252,12 @@ mod server {
                 let mut map = self.assemblers.lock().unwrap_or_else(|p| p.into_inner());
                 let now = Instant::now();
                 map.retain(|_, stream| now.duration_since(stream.seen) < Duration::from_secs(30));
-                if map.get(&address).is_some_and(|stream| stream.link_generation != generation) {
+                // A subscription may start after the phone's first write on
+                // the same connection. Reset only across a known replacement.
+                if map
+                    .get(&address)
+                    .is_some_and(|stream| stream.link_generation.zip(generation).is_some_and(|(old, new)| old != new))
+                {
                     map.remove(&address);
                 }
                 if !map.contains_key(&address) && map.len() >= MAX_INCOMING_STREAMS {
@@ -267,6 +272,9 @@ mod server {
                         entry.insert(stream)
                     }
                 };
+                if generation.is_some() {
+                    stream.link_generation = generation;
+                }
                 stream.seen = now;
                 let frames = stream.stream.append(&value).frames;
                 if !stream.stream.is_pending() {
@@ -336,7 +344,16 @@ mod server {
             loop {
                 tokio::select! {
                     biased;
-                    _ = stopping.changed() => break,
+                    _ = stopping.changed() => {
+                        // The control stream can already hold a socket we will
+                        // discard without starting a writer for it.
+                        if let Some(Some(CharacteristicControlEvent::Notify(writer))) = control.next().now_or_never() {
+                            let mut census = subscribers.lock().unwrap_or_else(|p| p.into_inner());
+                            census.observe(writer.device_address());
+                            census.incomplete = true;
+                        }
+                        break;
+                    }
                     _ = serving.join_next(), if !serving.is_empty() => {}
                     event = control.next() => match event {
                         Some(CharacteristicControlEvent::Notify(writer)) => {

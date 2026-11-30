@@ -53,7 +53,10 @@ Router-level dedup and fragment tables keep their existing caps.
 - `send_result` — an admitted send emits `queued` followed by a terminal result; an immediate refusal emits only its refusal, see below.
 - `goodbye` — last line: `reason` (`eof`, `requested`, `interrupt`, `input_failed`, `output_failed`),
   `radio_released`, `os_held_links`, `os_held_links_known`. `radio_released: true`
-  is the explicit successful release report for Witchat's resources.
+  confirms that Witchat settled its native I/O and released its radio owners.
+  On Linux, dropping the BlueR registration handles requests GATT and
+  advertisement unregistration. The locked BlueR API does not return the
+  daemon's replies, so the flag cannot confirm either unregistration.
   `os_held_links` lists positively observed connections after release;
   `os_held_links_known: false` means the scoped census was incomplete (for
   example, a failed native query or timeout). An empty list alone is not
@@ -131,10 +134,11 @@ original request active. A send that entered the lane carries its message
 
 The evidence for `sent_local` comes from native write or notify completion
 on the same writer generation for every frame. A reconnect at the same address
-has a new generation. On Linux, BlueZ provides a separate notification socket
-and negotiated capacity for each subscriber. Each notification carries one
-complete encoded packet or protocol fragment. A frame that does not fit is
-refused before notification. A successful socket write is local handoff evidence.
+has a new generation. On Linux, each BlueZ notification socket reports its
+negotiated capacity. BlueZ can share a socket across subscribers and may
+expose only the initial subscriber's address. Each notification carries one
+complete encoded packet or protocol fragment within that socket's capacity.
+A successful write confirms handoff to that socket.
 Public broadcast has no recipient acknowledgement. A timed-out native
 receipt does not cancel an already queued frame. `partial` and `uncertain`
 are not retry-safe refusals: a frame can still be written after the result.

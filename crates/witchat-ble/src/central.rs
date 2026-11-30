@@ -151,8 +151,6 @@ pub(crate) struct Link {
     since: Instant,
     /// When the phone last sent, when used for quiet-link retirement.
     heard: Option<Arc<Heard>>,
-    /// Links we opened, so [`BleCentral::shutdown`] can close them itself.
-    peripheral: Option<Peripheral>,
     frames_out: u64,
     bytes_out: u64,
 }
@@ -161,25 +159,11 @@ impl Link {
     pub(crate) fn new(tx: tokio::sync::mpsc::Sender<WriteFrame>, limit: Arc<LinkLimit>) -> Self {
         static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
         let generation = NEXT_GENERATION.fetch_add(1, Ordering::Relaxed);
-        Self {
-            tx,
-            generation,
-            limit,
-            since: Instant::now(),
-            heard: None,
-            peripheral: None,
-            frames_out: 0,
-            bytes_out: 0,
-        }
+        Self { tx, generation, limit, since: Instant::now(), heard: None, frames_out: 0, bytes_out: 0 }
     }
 
-    fn outbound(
-        tx: tokio::sync::mpsc::Sender<WriteFrame>,
-        limit: Arc<LinkLimit>,
-        heard: Arc<Heard>,
-        peripheral: Peripheral,
-    ) -> Self {
-        Self { heard: Some(heard), peripheral: Some(peripheral), ..Self::new(tx, limit) }
+    fn outbound(tx: tokio::sync::mpsc::Sender<WriteFrame>, limit: Arc<LinkLimit>, heard: Arc<Heard>) -> Self {
+        Self { heard: Some(heard), ..Self::new(tx, limit) }
     }
 
     /// A phone subscribed to our server; [`Self::touch`] on each write.
@@ -298,6 +282,8 @@ pub struct BleCentral {
     pub(crate) include_testnet: bool,
     #[cfg(any(windows, target_os = "linux"))]
     pub(crate) server: std::sync::Mutex<Option<crate::peripheral::Server>>,
+    #[cfg(any(windows, target_os = "linux"))]
+    pub(crate) peripheral_gate: Mutex<()>,
 }
 
 /// Name and power state of the first adapter, without scanning.
@@ -343,6 +329,8 @@ impl BleCentral {
             include_testnet: false,
             #[cfg(any(windows, target_os = "linux"))]
             server: std::sync::Mutex::new(None),
+            #[cfg(any(windows, target_os = "linux"))]
+            peripheral_gate: Mutex::new(()),
         })
     }
 
@@ -751,9 +739,15 @@ impl BleCentral {
     }
 
     async fn attach_inner(&self, peripheral: Peripheral, id: String, name: String) -> Result<(), String> {
-        let characteristic = until_stopping(&self.stop_signal, Self::prepare_attach(&peripheral, &id, &name))
-            .await
-            .ok_or_else(|| format!("{name}: shutting down"))??;
+        let prepared = until_stopping(&self.stop_signal, Self::prepare_attach(&peripheral, &id, &name)).await;
+        let Some(characteristic) = prepared else {
+            // WinRT can start a connection inside async service discovery.
+            // Dropping that future does not acknowledge its native cancellation.
+            #[cfg(windows)]
+            self.shutdown_cleanup_failed.store(true, Ordering::SeqCst);
+            return Err(format!("{name}: shutting down"));
+        };
+        let characteristic = characteristic?;
         let notifications = until_stopping(&self.stop_signal, peripheral.notifications())
             .await
             .ok_or_else(|| format!("{name}: shutting down"))?
@@ -776,7 +770,7 @@ impl BleCentral {
         };
         self.writers.lock().await.insert(id.clone());
         let tx = writer::spawn(id.clone(), peripheral.clone(), characteristic, limit.clone(), ctx);
-        self.links.lock().await.insert(id.clone(), Link::outbound(tx, limit, heard.clone(), peripheral));
+        self.links.lock().await.insert(id.clone(), Link::outbound(tx, limit, heard.clone()));
         self.backoff.lock().await.succeeded(&id);
         self.denials.lock().await.linked();
         self.stalls.lock().await.linked();
@@ -785,9 +779,10 @@ impl BleCentral {
         if let Some(mut notifications) = notifications {
             let events = self.events.clone();
             let links = self.links.clone();
+            let stopping = self.stop_signal.clone();
             tokio::spawn(async move {
                 let mut assembler = NotificationStreamAssembler::new();
-                while let Some(n) = notifications.next().await {
+                while let Some(n) = until_stopping(&stopping, notifications.next()).await.flatten() {
                     let current = links.lock().await;
                     let Some(link) =
                         current.get(&id).filter(|link| link.heard.as_ref().is_some_and(|h| Arc::ptr_eq(h, &heard)))
@@ -995,9 +990,11 @@ impl BleCentral {
         let mut scan_owned = self.scan_owned.lock().await;
         self.scan_alive.store(false, Ordering::SeqCst);
         let scan_stopped = self.stop_owned_scan(&mut scan_owned).await;
+        #[cfg(any(windows, target_os = "linux"))]
+        let _startup = self.peripheral_gate.lock().await;
         // A socket can disappear while the peripheral shuts down. Preserve
         // the subscriber IDs observed before closing it for the OS census.
-        #[cfg(target_os = "linux")]
+        #[cfg(any(windows, target_os = "linux"))]
         let mut observed_ids: Vec<String> = self.links.lock().await.keys().cloned().collect();
         #[cfg(any(windows, target_os = "linux"))]
         let server = self.server.lock().unwrap_or_else(|p| p.into_inner()).take();
@@ -1011,7 +1008,11 @@ impl BleCentral {
             None => (true, Vec::new(), true),
         };
         #[cfg(windows)]
-        let peripheral_released = server.is_none_or(|server| server.shutdown());
+        let peripheral_released = match server {
+            Some(server) if wait_for_writers => server.shutdown().await,
+            Some(server) => tokio::time::timeout(SHUTDOWN_DISCONNECT, server.shutdown()).await.unwrap_or(false),
+            None => true,
+        };
         #[cfg(not(any(windows, target_os = "linux")))]
         let peripheral_released = true;
         #[cfg(not(any(windows, target_os = "linux")))]
@@ -1022,23 +1023,21 @@ impl BleCentral {
         let _attach = self.attach_gate.lock().await;
         let links: Vec<(String, Link)> = self.links.lock().await.drain().collect();
         let ids: Vec<String> = links.iter().map(|(id, _)| id.clone()).collect();
-        let peripherals: Vec<Peripheral> = links.iter().filter_map(|(_, l)| l.peripheral.clone()).collect();
         drop(links);
-        let disconnected = if wait_for_writers {
-            // The writer owns its native disconnect, including after a link
-            // has been retired. Do not start a competing disconnect here.
-            drop(peripherals);
+        // Only the writer owns disconnect, even for a retired link. Do not
+        // issue a second native disconnect from the desktop reset path.
+        let wait = async {
             while !self.writers.lock().await.is_empty() {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
-            !self.shutdown_cleanup_failed.load(Ordering::SeqCst)
-        } else {
-            // Desktop callers retain their bounded best-effort cleanup.
-            let closing = peripherals.iter().map(|p| tokio::time::timeout(SHUTDOWN_DISCONNECT, p.disconnect()));
-            let complete = futures::future::join_all(closing).await.into_iter().all(|r| matches!(r, Ok(Ok(()))));
-            drop(peripherals);
-            complete
         };
+        let writers_finished = if wait_for_writers {
+            wait.await;
+            true
+        } else {
+            tokio::time::timeout(SHUTDOWN_DISCONNECT, wait).await.is_ok()
+        };
+        let disconnected = writers_finished && !self.shutdown_cleanup_failed.load(Ordering::SeqCst);
         if !disconnected {
             warn!("could not confirm every BLE disconnect completed");
         }
@@ -1054,8 +1053,12 @@ impl BleCentral {
             None => (Vec::new(), !observed_ids.iter().any(|id| id.starts_with("in:"))),
         };
         #[cfg(windows)]
-        let (held, held_known) =
-            tokio::task::spawn_blocking(move || held_by_os(&ids)).await.unwrap_or_else(|_| (Vec::new(), false));
+        let (held, held_known) = {
+            observed_ids.extend(ids);
+            observed_ids.sort_unstable();
+            observed_ids.dedup();
+            tokio::task::spawn_blocking(move || held_by_os(&observed_ids)).await.unwrap_or_else(|_| (Vec::new(), false))
+        };
         #[cfg(not(any(windows, target_os = "linux")))]
         let (held, held_known) = (Vec::<String>::new(), ids.is_empty());
         let released =

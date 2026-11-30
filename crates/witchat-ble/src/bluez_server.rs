@@ -5,7 +5,7 @@ pub(crate) use server::{connected_subscribers, start, Ctx, Server};
 
 #[cfg(target_os = "linux")]
 mod server {
-    use crate::central::{BleEvent, Link};
+    use crate::central::{summarize_held, BleEvent, Link};
     use crate::link_limit::LinkLimit;
     use crate::peripheral::PeripheralError;
     use crate::write_frame::WriteFrame;
@@ -20,6 +20,7 @@ mod server {
     use bluer::{Adapter, Address, DeviceEvent, DeviceProperty, ErrorKind, Session};
     use futures::{FutureExt, StreamExt};
     use std::collections::HashMap;
+    use std::future::Future;
     use std::io;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, Mutex as StdMutex};
@@ -34,6 +35,7 @@ mod server {
     const MIN_PACKET_BYTES: usize = V1_HEADER_SIZE + SENDER_ID_SIZE;
     const MAX_NOTIFICATION_LINKS: usize = 16;
     const NOTIFY_TIMEOUT: Duration = Duration::from_secs(2);
+    const HELD_QUERY_TIMEOUT: Duration = Duration::from_millis(200);
     const MAX_INCOMING_STREAMS: usize = 16;
 
     struct PeerStream {
@@ -136,19 +138,25 @@ mod server {
 
     /// Report known inbound devices whose connection still exists after the
     /// application drops its sockets. BlueZ owns the underlying connection.
-    pub(crate) async fn connected_subscribers(adapter: &Adapter, ids: &[String]) -> Vec<String> {
-        let addresses: Vec<Address> = ids.iter().filter_map(|id| id.strip_prefix("in:")?.parse().ok()).collect();
-        let mut held: Vec<String> = futures::future::join_all(addresses.into_iter().map(|address| async move {
-            let device = adapter.device(address).ok()?;
-            device.is_connected().await.ok()?.then(|| address.to_string())
+    pub(crate) async fn connected_subscribers(adapter: &Adapter, ids: &[String]) -> (Vec<String>, bool) {
+        let mut addresses: Vec<_> = ids.iter().filter_map(|id| id.strip_prefix("in:")).collect();
+        addresses.sort_unstable();
+        addresses.dedup();
+        let observations = futures::future::join_all(addresses.into_iter().map(|id| async move {
+            let connected = bounded_held_query(async {
+                let address = id.parse::<Address>().ok()?;
+                let device = adapter.device(address).ok()?;
+                device.is_connected().await.ok()
+            })
+            .await;
+            (id.to_string(), connected)
         }))
-        .await
-        .into_iter()
-        .flatten()
-        .collect();
-        held.sort_unstable();
-        held.dedup();
-        held
+        .await;
+        summarize_held(observations)
+    }
+
+    async fn bounded_held_query(query: impl Future<Output = Option<bool>>) -> Option<bool> {
+        tokio::time::timeout(HELD_QUERY_TIMEOUT, query).await.ok().flatten()
     }
 
     /// Read, write, write-without-response and notify, as iOS
@@ -377,6 +385,18 @@ mod server {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[tokio::test]
+        async fn held_census_keeps_positive_results_when_another_query_times_out() {
+            let (connected, unknown) = tokio::join!(
+                bounded_held_query(async { Some(true) }),
+                bounded_held_query(std::future::pending::<Option<bool>>()),
+            );
+            assert_eq!(
+                summarize_held([("AA".into(), connected), ("BB".into(), unknown)]),
+                (vec!["AA".to_string()], false)
+            );
+        }
 
         #[tokio::test]
         async fn frames_fit_one_notification_or_are_refused_without_writing() {

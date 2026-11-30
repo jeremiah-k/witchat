@@ -98,6 +98,25 @@ fn process_stays_alive_past_the_former_shutdown_budget() {
     drop(client);
 }
 
+#[tokio::test]
+async fn goodbye_keeps_census_uncertainty_separate_from_radio_release() {
+    for (released, known) in [(true, false), (false, true)] {
+        let mut h = harness(&[LINK_OUT]).await;
+        h.wait_for("radio_state").await;
+        h.radio.state.lock().unwrap().release_report = Some(ShutdownReport {
+            radio_released: released,
+            os_held_links: vec!["AA:BB:CC:DD:EE:FF".into()],
+            os_held_links_known: known,
+        });
+        h.line(r#"{"v":1,"type":"shutdown"}"#).await;
+        let goodbye = h.wait_for("goodbye").await;
+        assert_eq!(goodbye["radio_released"], released);
+        assert_eq!(goodbye["os_held_links_known"], known);
+        assert_eq!(goodbye["os_held_links"], json!(["AA:BB:CC:DD:EE:FF"]));
+        h.finish().await;
+    }
+}
+
 #[test]
 fn finite_input_is_processed_before_eof_goodbye() {
     use std::io::{Cursor, Write};
@@ -146,6 +165,7 @@ async fn shutdown_command_releases_the_radio_within_bounds() {
     let goodbye = h.wait_for("goodbye").await;
     assert_eq!(goodbye["reason"], "requested");
     assert_eq!(goodbye["radio_released"], true);
+    assert_eq!(goodbye["os_held_links_known"], true);
     assert!(h.radio.released());
     let report = h.finish().await;
     assert_eq!(report, ShutdownReason::Requested);

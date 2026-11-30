@@ -12,10 +12,11 @@ use btleplug::api::{Central, CentralState, CharPropFlags, Characteristic, Manage
 use btleplug::platform::{Adapter, Manager, Peripheral};
 use futures::StreamExt;
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::{broadcast, mpsc, Mutex};
+use tokio::sync::{broadcast, mpsc, watch, Mutex};
 use tracing::{debug, info, trace, warn};
 use uuid::Uuid;
 use witchat_protocol::constants::{CHARACTERISTIC_UUID, SERVICE_UUID_MAINNET, SERVICE_UUID_TESTNET};
@@ -252,13 +253,27 @@ pub struct LinkHandoff {
     pub handed_off: bool,
 }
 
+/// Release of local radio resources and the independent OS connection census.
+/// An incomplete census does not itself imply that local release failed.
+#[derive(Debug)]
+pub struct ShutdownReport {
+    pub radio_released: bool,
+    pub os_held_links: Vec<String>,
+    pub os_held_links_known: bool,
+}
+
 pub struct BleCentral {
     adapter: Adapter,
     pub(crate) links: Arc<Mutex<HashMap<String, Link>>>,
     inflight: Arc<Mutex<HashSet<String>>>,
     // A retired writer owns its address until native teardown finishes.
     writers: Arc<Mutex<HashSet<String>>>,
+    // Scan start and attach preparation are independent. Shutdown closes
+    // both admission gates, but a slow phone must not delay scan restarts.
     lifecycle_gate: Mutex<()>,
+    attach_gate: Mutex<()>,
+    stop_signal: watch::Sender<bool>,
+    shutdown_cleanup_failed: Arc<AtomicBool>,
     backoff: Arc<Mutex<AttachBackoff>>,
     denials: Mutex<DenialWatch>,
     /// Phones that connected but timed out, for [`denials::STALL_HINT`].
@@ -304,6 +319,9 @@ impl BleCentral {
             inflight: Arc::new(Mutex::new(HashSet::new())),
             writers: Default::default(),
             lifecycle_gate: Mutex::new(()),
+            attach_gate: Mutex::new(()),
+            stop_signal: watch::channel(false).0,
+            shutdown_cleanup_failed: Arc::new(AtomicBool::new(false)),
             backoff: Arc::new(Mutex::new(AttachBackoff::default())),
             denials: Mutex::new(DenialWatch::default()),
             stalls: Mutex::new(DenialWatch::needing(STALLED_PHONES)),
@@ -364,7 +382,7 @@ impl BleCentral {
         } else {
             ScanFilter { services: self.service_uuids() }
         };
-        match self.adapter.start_scan(filter).await {
+        let result = match self.adapter.start_scan(filter).await {
             Ok(()) => Ok(()),
             Err(err) => {
                 let msg = err.to_string();
@@ -374,6 +392,17 @@ impl BleCentral {
                     Err(msg)
                 }
             }
+        };
+        if result.is_ok() && !self.stopping.load(Ordering::SeqCst) {
+            self.scan_alive.store(true, Ordering::SeqCst);
+        }
+        result
+    }
+
+    async fn stop_scan_for_maintenance(&self) {
+        let _lifecycle = self.lifecycle_gate.lock().await;
+        if !self.stopping.load(Ordering::SeqCst) {
+            let _ = self.adapter.stop_scan().await;
         }
     }
 
@@ -430,17 +459,20 @@ impl BleCentral {
 
         loop {
             if self.stopping.load(Ordering::SeqCst) {
-                let _ = self.adapter.stop_scan().await;
+                // Shutdown owns the final stop_scan operation.
                 return;
             }
             let state = self.radio_state().await;
+            if self.stopping.load(Ordering::SeqCst) {
+                return;
+            }
             if scanning && !self.scan_alive.load(Ordering::SeqCst) {
                 scanning = false;
-                let _ = self.adapter.stop_scan().await;
+                self.stop_scan_for_maintenance().await;
             }
             if matches!(state, CentralState::PoweredOff) {
                 if scanning {
-                    let _ = self.adapter.stop_scan().await;
+                    self.stop_scan_for_maintenance().await;
                     scanning = false;
                 }
                 self.scan_alive.store(false, Ordering::SeqCst);
@@ -455,7 +487,7 @@ impl BleCentral {
                 match next_scan_step(self.low_power.load(Ordering::SeqCst), scan_started.elapsed()) {
                     ScanStep::Keep(wait) => tokio::time::sleep(wait).await,
                     ScanStep::Rest(rest) => {
-                        let _ = self.adapter.stop_scan().await;
+                        self.stop_scan_for_maintenance().await;
                         scanning = false;
                         trace!(rest_s = rest.as_secs(), "BLE scan resting");
                         tokio::time::sleep(rest).await;
@@ -464,11 +496,14 @@ impl BleCentral {
                 continue;
             }
 
-            match self.start_scan_now().await {
+            let started = self.start_scan_now().await;
+            if self.stopping.load(Ordering::SeqCst) {
+                return;
+            }
+            match started {
                 Ok(()) => {
                     scanning = true;
                     scan_started = Instant::now();
-                    self.scan_alive.store(true, Ordering::SeqCst);
                     delay = Duration::from_millis(400);
                     self.publish_scan_status(true, "BLE scan started for official service UUID".into());
                 }
@@ -491,6 +526,9 @@ impl BleCentral {
     async fn drop_all_links(&self) {
         let ids: Vec<String> = {
             let mut links = self.links.lock().await;
+            if self.stopping.load(Ordering::SeqCst) {
+                return;
+            }
             links.drain().map(|(id, _)| id).collect()
         };
         self.inflight.lock().await.clear();
@@ -600,7 +638,7 @@ impl BleCentral {
     }
 
     async fn attach(&self, peripheral: Peripheral, id: String, name: String) -> Result<(), String> {
-        let _lifecycle = self.lifecycle_gate.lock().await;
+        let _attach = self.attach_gate.lock().await;
         if self.stopping.load(Ordering::SeqCst)
             || self.write_fence.is_closed()
             || self.writers.lock().await.contains(&id)
@@ -615,17 +653,39 @@ impl BleCentral {
         }
         // A phone that connected in to our GATT server also shows connected,
         // so this only means something when the attach then times out.
-        let held = peripheral.is_connected().await.unwrap_or(false);
+        let held = until_stopping(&self.stop_signal, peripheral.is_connected()).await;
+        let Some(held) = held else {
+            self.inflight.lock().await.remove(&id);
+            return Ok(());
+        };
         let result = self.attach_inner(peripheral.clone(), id.clone(), name).await;
         if result.is_err() {
-            // Finish teardown before another attach or shutdown may proceed.
-            let _ = peripheral.disconnect().await;
+            // Keep address ownership until native cleanup finishes. If
+            // shutdown interrupts cleanup, give the same disconnect future
+            // a bounded grace period rather than starting a second call.
+            let disconnect = peripheral.disconnect();
+            tokio::pin!(disconnect);
+            let cleanup = tokio::select! {
+                biased;
+                _ = wait_for_stop(&self.stop_signal) => {
+                    tokio::time::timeout(SHUTDOWN_DISCONNECT, &mut disconnect).await.ok()
+                }
+                result = &mut disconnect => Some(result),
+            };
+            if self.stopping.load(Ordering::SeqCst) && !matches!(cleanup, Some(Ok(()))) {
+                self.shutdown_cleanup_failed.store(true, Ordering::SeqCst);
+                warn!(%id, "attach disconnect did not complete successfully during shutdown");
+            }
         }
         self.inflight.lock().await.remove(&id);
+        if self.stopping.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        let held = held.unwrap_or(false);
         result.map_err(|err| if held && err.contains("timed out") { format!("{err}{LEFTOVER}") } else { err })
     }
 
-    async fn attach_inner(&self, peripheral: Peripheral, id: String, name: String) -> Result<(), String> {
+    async fn prepare_attach(peripheral: &Peripheral, id: &str, name: &str) -> Result<Characteristic, String> {
         info!(%id, %name, "GATT connect");
         match tokio::time::timeout(Duration::from_secs(12), peripheral.connect()).await {
             Ok(Ok(())) => info!(%id, "connected"),
@@ -636,7 +696,7 @@ impl BleCentral {
         tokio::time::sleep(Duration::from_millis(250)).await;
         let mut characteristic = None;
         for attempt in 0..3 {
-            if let Err(err) = discover(&peripheral).await {
+            if let Err(err) = discover(peripheral).await {
                 if attempt == 2 {
                     return Err(format!("discover {name}: {err}"));
                 }
@@ -649,7 +709,7 @@ impl BleCentral {
         }
         let characteristic = match characteristic {
             Some(found) => found,
-            None => recheck_characteristic(&peripheral, &id, &name).await?,
+            None => recheck_characteristic(peripheral, id, name).await?,
         };
         if characteristic.properties.contains(CharPropFlags::NOTIFY)
             || characteristic.properties.contains(CharPropFlags::INDICATE)
@@ -660,9 +720,22 @@ impl BleCentral {
                 Err(_) => return Err(format!("subscribe {name}: timed out")),
             }
         }
-        let heard = Arc::new(Heard::new());
-        let notifications = peripheral.notifications().await.ok();
+        Ok(characteristic)
+    }
+
+    async fn attach_inner(&self, peripheral: Peripheral, id: String, name: String) -> Result<(), String> {
+        let characteristic = until_stopping(&self.stop_signal, Self::prepare_attach(&peripheral, &id, &name))
+            .await
+            .ok_or_else(|| format!("{name}: shutting down"))??;
+        let notifications = until_stopping(&self.stop_signal, peripheral.notifications())
+            .await
+            .ok_or_else(|| format!("{name}: shutting down"))?
+            .ok();
+        // On Windows this may own a blocking native session query. Do not
+        // abandon it and then report successful release; the outer shutdown
+        // deadline still bounds the headless process if the query stalls.
         let limit = Arc::new(LinkLimit::open(&id).await);
+        let heard = Arc::new(Heard::new());
         if self.stopping.load(Ordering::SeqCst) {
             return Err(format!("{name}: shutting down"));
         }
@@ -672,6 +745,7 @@ impl BleCentral {
             events: self.events.clone(),
             write_fence: self.write_fence.clone(),
             writers: self.writers.clone(),
+            shutdown_cleanup_failed: self.shutdown_cleanup_failed.clone(),
         };
         self.writers.lock().await.insert(id.clone());
         let tx = writer::spawn(id.clone(), peripheral.clone(), characteristic, limit.clone(), ctx);
@@ -837,13 +911,26 @@ impl BleCentral {
     /// stop scanning and advertising, drop the GATT server and close our
     /// links. Windows may still keep a phone's connection open afterwards;
     /// the log line counts those, since they jam the next run.
-    /// Returns the phones the OS still reports connected afterwards.
+    /// Returns the positively observed held phones for the desktop caller.
     pub async fn shutdown(&self) -> Vec<String> {
-        self.stopping.store(true, Ordering::SeqCst);
-        self.write_fence.close();
+        self.shutdown_report(false).await.os_held_links
+    }
+
+    async fn shutdown_report(&self, wait_for_writers: bool) -> ShutdownReport {
+        self.begin_shutdown();
         let _lifecycle = self.lifecycle_gate.lock().await;
         self.scan_alive.store(false, Ordering::SeqCst);
-        let _ = self.adapter.stop_scan().await;
+        let scan_stopped = match self.adapter.stop_scan().await {
+            Ok(()) => true,
+            Err(err) => {
+                warn!(%err, "could not confirm BLE scan stopped");
+                false
+            }
+        };
+        // A socket can disappear while the peripheral shuts down. Preserve
+        // the subscriber IDs observed before closing it for the OS census.
+        #[cfg(target_os = "linux")]
+        let mut observed_ids: Vec<String> = self.links.lock().await.keys().cloned().collect();
         #[cfg(any(windows, target_os = "linux"))]
         let server = self.server.lock().unwrap_or_else(|p| p.into_inner()).take();
         #[cfg(any(windows, target_os = "linux"))]
@@ -854,46 +941,73 @@ impl BleCentral {
         drop(server);
         #[cfg(not(any(windows, target_os = "linux")))]
         let advertised = false;
+        // Attach preparation has been notified already; finish its cleanup
+        // before draining the published links. Advertising and scanning do
+        // not have to wait for that phone's native disconnect.
+        let _attach = self.attach_gate.lock().await;
         let links: Vec<(String, Link)> = self.links.lock().await.drain().collect();
         let ids: Vec<String> = links.iter().map(|(id, _)| id.clone()).collect();
         let peripherals: Vec<Peripheral> = links.iter().filter_map(|(_, l)| l.peripheral.clone()).collect();
         drop(links);
-        let closing = peripherals.iter().map(|p| tokio::time::timeout(SHUTDOWN_DISCONNECT, p.disconnect()));
-        futures::future::join_all(closing).await;
-        drop(peripherals);
+        let disconnected = if wait_for_writers {
+            // The writer owns its native disconnect, including after a link
+            // has been retired. Do not start a competing disconnect here.
+            drop(peripherals);
+            while !self.writers.lock().await.is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            !self.shutdown_cleanup_failed.load(Ordering::SeqCst)
+        } else {
+            // Desktop callers retain their bounded best-effort cleanup.
+            let closing = peripherals.iter().map(|p| tokio::time::timeout(SHUTDOWN_DISCONNECT, p.disconnect()));
+            let complete = futures::future::join_all(closing).await.into_iter().all(|r| matches!(r, Ok(Ok(()))));
+            drop(peripherals);
+            complete
+        };
+        if !disconnected {
+            warn!("could not confirm every BLE disconnect completed");
+        }
         let links = ids.len();
         #[cfg(target_os = "linux")]
-        let held = match notification_adapter {
-            Some(adapter) => tokio::time::timeout(
-                Duration::from_millis(200),
-                crate::bluez_server::connected_subscribers(&adapter, &ids),
-            )
-            .await
-            .unwrap_or_default(),
-            None => Vec::new(),
+        observed_ids.extend(ids);
+        #[cfg(target_os = "linux")]
+        let (held, held_known) = match notification_adapter {
+            Some(adapter) => crate::bluez_server::connected_subscribers(&adapter, &observed_ids).await,
+            None => (Vec::new(), !observed_ids.iter().any(|id| id.starts_with("in:"))),
         };
         #[cfg(windows)]
-        let held = tokio::task::spawn_blocking(move || held_by_os(&ids)).await.unwrap_or_default();
+        let (held, held_known) = tokio::task::spawn_blocking(move || held_by_os(&ids))
+            .await
+            .unwrap_or_else(|_| (Vec::new(), false));
         #[cfg(not(any(windows, target_os = "linux")))]
-        let held = Vec::<String>::new();
-        info!(advertised, links, still_connected = held.len(), "BLE released for exit");
-        held
+        let (held, held_known) = (Vec::<String>::new(), ids.is_empty());
+        let released = scan_stopped && disconnected && !self.shutdown_cleanup_failed.load(Ordering::SeqCst);
+        info!(
+            advertised,
+            links,
+            radio_released = released,
+            observed_held = held.len(),
+            os_held_links_known = held_known,
+            "BLE shutdown report"
+        );
+        ShutdownReport { radio_released: released, os_held_links: held, os_held_links_known: held_known }
     }
 
     /// Headless shutdown fences native writes before releasing the links.
     /// The process supervisor bounds this wait; if a native call stalls, the
     /// parent receives radio_released=false rather than a false success.
-    pub async fn shutdown_headless(&self) -> Vec<String> {
+    pub async fn shutdown_headless(&self) -> ShutdownReport {
+        self.begin_shutdown();
+        self.write_fence.wait_settled().await;
+        // Wait for native writer ownership to end before the OS census;
+        // the caller owns the overall deadline, including this wait.
+        self.shutdown_report(true).await
+    }
+
+    fn begin_shutdown(&self) {
         self.stopping.store(true, Ordering::SeqCst);
         self.write_fence.close();
-        self.write_fence.wait_settled().await;
-        let held = self.shutdown().await;
-        // Retired writers can still own a disconnect even after their link
-        // disappeared from the table. The headless deadline bounds this wait.
-        while !self.writers.lock().await.is_empty() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        held
+        self.stop_signal.send_replace(true);
     }
 
     /// Forget an attach backoff so the next scan pass tries the device.
@@ -962,11 +1076,43 @@ async fn recheck_characteristic(peripheral: &Peripheral, id: &str, name: &str) -
 /// The links' phones the OS still reports connected: a connection outliving
 /// witchat is what jams the next run.
 #[cfg(windows)]
-fn held_by_os(ids: &[String]) -> Vec<String> {
+fn held_by_os(ids: &[String]) -> (Vec<String>, bool) {
     let mut phones: Vec<&str> = ids.iter().map(|id| id.trim_start_matches("in:")).collect();
     phones.sort_unstable();
     phones.dedup();
-    phones.into_iter().filter(|id| crate::radio::os_connected(id) == Some(true)).map(str::to_string).collect()
+    summarize_held(phones.into_iter().map(|id| (id.to_string(), crate::radio::os_connected(id))))
+}
+
+/// Retain positive observations without treating failed queries as a negative.
+#[cfg(any(windows, target_os = "linux", test))]
+pub(crate) fn summarize_held(observations: impl IntoIterator<Item = (String, Option<bool>)>) -> (Vec<String>, bool) {
+    let mut held = Vec::new();
+    let mut known = true;
+    for (id, connected) in observations {
+        match connected {
+            Some(true) => held.push(id),
+            Some(false) => {}
+            None => known = false,
+        }
+    }
+    held.sort_unstable();
+    held.dedup();
+    (held, known)
+}
+
+// A retained watch value also stops preparation that starts after shutdown
+// was requested. Only pre-publication operations use this cancellation path.
+async fn wait_for_stop(signal: &watch::Sender<bool>) {
+    let mut receiver = signal.subscribe();
+    let _ = receiver.wait_for(|stopping| *stopping).await;
+}
+
+async fn until_stopping<T>(signal: &watch::Sender<bool>, work: impl Future<Output = T>) -> Option<T> {
+    tokio::select! {
+        biased;
+        _ = wait_for_stop(signal) => None,
+        result = work => Some(result),
+    }
 }
 
 async fn discover(peripheral: &Peripheral) -> Result<(), String> {
@@ -1014,6 +1160,36 @@ fn advertisement_matches(props: Option<&btleplug::api::PeripheralProperties>, wa
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn held_connection_observations_distinguish_empty_from_incomplete() {
+        assert_eq!(summarize_held([]), (Vec::<String>::new(), true));
+        assert_eq!(summarize_held([("AA".into(), Some(false))]), (Vec::<String>::new(), true));
+        assert_eq!(summarize_held([("AA".into(), None)]), (Vec::<String>::new(), false));
+        assert_eq!(
+            summarize_held([("BB".into(), Some(true)), ("AA".into(), None), ("BB".into(), Some(true))]),
+            (vec!["BB".to_string()], false)
+        );
+    }
+
+    #[tokio::test]
+    async fn attach_preparation_observes_shutdown_before_and_during_a_native_wait() {
+        let (signal, _) = watch::channel(false);
+        assert_eq!(until_stopping(&signal, async { 7 }).await, Some(7));
+        let (entered, started) = tokio::sync::oneshot::channel();
+        let task_signal = signal.clone();
+        let task = tokio::spawn(async move {
+            until_stopping(&task_signal, async {
+                let _ = entered.send(());
+                std::future::pending::<()>().await;
+            })
+            .await
+        });
+        tokio::time::timeout(Duration::from_secs(1), started).await.unwrap().unwrap();
+        signal.send_replace(true);
+        assert_eq!(tokio::time::timeout(Duration::from_secs(1), task).await.unwrap().unwrap(), None);
+        assert_eq!(until_stopping(&signal, async { 7 }).await, None);
+    }
 
     #[test]
     fn duplicate_retirement_requires_both_live_generations() {

@@ -18,6 +18,6 @@ mod scan_error;
 mod write_frame;
 mod writer;
 
-pub use central::{probe_adapter, BleCentral, BleEvent, LinkHandoff, LinkKey};
+pub use central::{probe_adapter, BleCentral, BleEvent, LinkHandoff, LinkKey, ShutdownReport};
 pub use peripheral::PeripheralError;
 pub use report::{LinkEntry, RadioReport, ScanEntry};

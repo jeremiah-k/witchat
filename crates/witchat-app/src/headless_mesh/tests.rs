@@ -27,6 +27,7 @@ struct FakeState {
     /// whose frames split across two links.
     alternate: Option<(Vec<String>, Vec<String>)>,
     released: bool,
+    release_report: Option<ShutdownReport>,
     observed_links: Vec<(LinkKey, Instant)>,
     scan_status: Option<(bool, String)>,
     next_generation: u64,
@@ -155,9 +156,14 @@ impl HeadlessRadio for FakeRadio {
         RadioSnapshot { writable: state.observed_links.clone(), scan_status: state.scan_status.clone() }
     }
 
-    async fn release(&self) -> Vec<String> {
-        self.state.lock().unwrap().released = true;
-        Vec::new()
+    async fn release(&self) -> ShutdownReport {
+        let mut state = self.state.lock().unwrap();
+        state.released = true;
+        state.release_report.take().unwrap_or(ShutdownReport {
+            radio_released: true,
+            os_held_links: Vec::new(),
+            os_held_links_known: true,
+        })
     }
 
     async fn retire(&self, _old: &LinkKey, _replacement: &LinkKey) -> bool {

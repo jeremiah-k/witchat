@@ -26,7 +26,7 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, mpsc};
-use witchat_ble::{BleCentral, BleEvent, LinkKey};
+use witchat_ble::{BleCentral, BleEvent, LinkKey, ShutdownReport};
 use witchat_core::MeshRouter;
 use witchat_crypto::Identity;
 use witchat_protocol::{hexutil, Packet};
@@ -68,8 +68,8 @@ const STOP_WAIT: Duration = Duration::from_secs(3);
 /// lifecycle calls it makes directly. The real radio is [`BleCentral`];
 /// tests drive a fake.
 trait HeadlessRadio: FrameSink {
-    /// Release the radio; returns the ids the OS still holds afterwards.
-    fn release(&self) -> impl Future<Output = Vec<String>> + Send;
+    /// Release the radio and report the independent OS connection census.
+    fn release(&self) -> impl Future<Output = ShutdownReport> + Send;
     /// Read authoritative link and scan state after losing events.
     fn snapshot(&self) -> impl Future<Output = RadioSnapshot> + Send;
     /// Drop an outbound link that duplicates a newer one to the same peer.
@@ -83,7 +83,7 @@ struct RadioSnapshot {
 }
 
 impl HeadlessRadio for BleCentral {
-    async fn release(&self) -> Vec<String> {
+    async fn release(&self) -> ShutdownReport {
         BleCentral::shutdown_headless(self).await
     }
 

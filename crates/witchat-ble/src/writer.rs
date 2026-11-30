@@ -14,6 +14,7 @@ use crate::write_frame::{WriteFence, WriteFrame};
 use btleplug::api::{CharPropFlags, Characteristic, Peripheral as _, WriteType};
 use btleplug::platform::Peripheral;
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, mpsc, Mutex};
@@ -33,6 +34,7 @@ pub(crate) struct WriterCtx {
     pub events: broadcast::Sender<BleEvent>,
     pub write_fence: Arc<WriteFence>,
     pub writers: Arc<Mutex<HashSet<String>>>,
+    pub shutdown_cleanup_failed: Arc<AtomicBool>,
 }
 
 pub(crate) fn spawn(
@@ -101,7 +103,13 @@ pub(crate) fn spawn(
         if !peer_closed && !ctx.links.lock().await.contains_key(&id) {
             // The link was removed on our side; do not leave the phone's
             // connection half open.
-            let _ = peripheral.disconnect().await;
+            match peripheral.disconnect().await {
+                Err(err) if ctx.write_fence.is_closed() => {
+                    ctx.shutdown_cleanup_failed.store(true, Ordering::SeqCst);
+                    warn!(%id, %err, "could not confirm writer disconnect during shutdown");
+                }
+                _ => {}
+            }
         }
         ctx.writers.lock().await.remove(&id);
         debug!(%id, "link writer stopped");

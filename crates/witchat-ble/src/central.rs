@@ -943,8 +943,8 @@ impl BleCentral {
             None => true,
         };
         #[cfg(windows)]
-        drop(server);
-        #[cfg(not(target_os = "linux"))]
+        let peripheral_released = server.is_none_or(|server| server.shutdown());
+        #[cfg(not(any(windows, target_os = "linux")))]
         let peripheral_released = true;
         #[cfg(not(any(windows, target_os = "linux")))]
         let advertised = false;

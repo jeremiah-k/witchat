@@ -130,6 +130,7 @@ mod server {
         characteristic: GattLocalCharacteristic,
         tokens: [i64; 3],
         status: GattServiceProviderAdvertisementStatus,
+        advertising: bool,
     }
 
     fn guid(id: Uuid) -> GUID {
@@ -263,7 +264,22 @@ mod server {
                     error => bt_error("advertising", error),
                 });
             }
-            Ok(Self { provider, characteristic, tokens, status })
+            Ok(Self { provider, characteristic, tokens, status, advertising: true })
+        }
+
+        pub(crate) fn shutdown(mut self) -> bool {
+            self.stop_advertising()
+        }
+
+        fn stop_advertising(&mut self) -> bool {
+            if self.advertising {
+                if let Err(err) = self.provider.StopAdvertising() {
+                    warn!(%err, "could not confirm Windows advertising stopped");
+                    return false;
+                }
+                self.advertising = false;
+            }
+            true
         }
 
         pub(crate) fn status(&self) -> String {
@@ -280,7 +296,7 @@ mod server {
             let _ = self.characteristic.RemoveWriteRequested(self.tokens[0]);
             let _ = self.characteristic.RemoveReadRequested(self.tokens[1]);
             let _ = self.characteristic.RemoveSubscribedClientsChanged(self.tokens[2]);
-            let _ = self.provider.StopAdvertising();
+            self.stop_advertising();
         }
     }
 
@@ -299,6 +315,10 @@ mod server {
                     request.Respond()?;
                 }
                 deferral.Complete()?;
+                let Some(_permit) = ctx.write_fence.enter() else { return Ok(()) };
+                if data.is_empty() {
+                    return Ok(());
+                }
                 let from = session_link_id(&args.Session()?)?;
                 let known = match ctx.links.blocking_lock().get(&from) {
                     Some(link) => {

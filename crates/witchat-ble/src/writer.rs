@@ -69,10 +69,17 @@ pub(crate) fn spawn(
                 logged_limit = max_write;
             }
             let kind = pick_write_type(frame.data.len(), fast_ok, max_write, reliable);
+            if frame.abandoned() {
+                continue;
+            }
             let mut result = write_frame(&peripheral, &characteristic, kind, &frame.data).await;
             if matches!(&result, Err(msg) if is_transient_write_error(msg)) {
                 debug!(%id, "transient GATT write error; retrying once");
                 tokio::time::sleep(Duration::from_millis(150)).await;
+                if frame.abandoned() || ctx.write_fence.is_closed() {
+                    frame.complete(false);
+                    continue;
+                }
                 result = write_frame(&peripheral, &characteristic, kind, &frame.data).await;
             }
             let Err(msg) = result else {

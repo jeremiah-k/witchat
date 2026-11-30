@@ -440,6 +440,9 @@ mod server {
                 // Phones reassemble a notification stream, so a frame larger
                 // than one notification is split rather than dropped.
                 let max = client.MaxNotificationSize().map(usize::from).unwrap_or(20).max(20);
+                if frame.abandoned() {
+                    continue;
+                }
                 let mut handed_off = true;
                 for chunk in frame.data.chunks(max) {
                     match notify(&characteristic, &client, chunk) {

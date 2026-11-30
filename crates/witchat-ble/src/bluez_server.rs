@@ -413,6 +413,9 @@ mod server {
                     frame.complete(false);
                     break;
                 }
+                if frame.abandoned() {
+                    continue;
+                }
                 match send_notification(frame, capacity, async |data| writer.send(data).await).await {
                     Ok(()) => {}
                     Err(err) => {

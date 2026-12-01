@@ -1,6 +1,29 @@
 use crate::binary;
 use crate::constants::{RECIPIENT_ID_SIZE, SENDER_ID_SIZE};
 
+/// Payload bytes as the originator put them on the wire, set by
+/// [`Packet::decode`] so re-encodes reuse them (Android `WirePayload`).
+///
+/// DEFLATE output is not canonical: clients compress with different encoders
+/// (java.util.zip on Android, Apple's COMPRESSION_ZLIB on iOS, miniz_oxide
+/// here), so re-compressing a decoded packet can change the bytes a signature
+/// covers and reject a valid packet. Signatures are verified over a re-encode
+/// (`encode_for_signing`), and a relay re-encodes on TTL decrement, so both
+/// must reuse the originator's bytes instead of re-applying the compression
+/// policy.
+///
+/// `bytes` is the compressed stream exactly as received when `compressed`,
+/// and empty otherwise (the uncompressed payload is already `Packet::payload`).
+/// The decoded payload digest ties the retained wire form to its contents.
+/// Editing the public payload field invalidates that form; fresh encoding
+/// then follows the normal compression policy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct WirePayload {
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) compressed: bool,
+    pub(crate) payload_digest: [u8; 32],
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Packet {
     pub version: u8,
@@ -13,6 +36,7 @@ pub struct Packet {
     pub ttl: u8,
     pub route: Option<Vec<[u8; SENDER_ID_SIZE]>>,
     pub is_rsr: bool,
+    pub(crate) wire_payload: Option<WirePayload>,
 }
 
 impl Packet {
@@ -28,6 +52,7 @@ impl Packet {
             ttl: crate::constants::DEFAULT_TTL,
             route: None,
             is_rsr: false,
+            wire_payload: None,
         }
     }
 
@@ -39,7 +64,9 @@ impl Packet {
         binary::decode(data)
     }
 
-    /// Signing canonical form: TTL=0, no signature, is_rsr=false, padded encode.
+    /// Signing canonical form: TTL=0, no signature, is_rsr=false, padded
+    /// encode. The payload keeps the wire form (`wire_payload`) so the
+    /// preimage is the bytes the originator signed, not a re-compression.
     pub fn encode_for_signing(&self) -> Option<Vec<u8>> {
         let mut unsigned = self.clone();
         unsigned.signature = None;

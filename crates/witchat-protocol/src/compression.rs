@@ -1,8 +1,11 @@
-//! zlib/DEFLATE matching Apple `COMPRESSION_ZLIB` as used by `CompressionUtil.swift`.
+//! Raw DEFLATE on the wire, with legacy zlib decoding.
+//!
+//! [Apple's COMPRESSION_ZLIB](https://developer.apple.com/documentation/compression/compression_zlib)
+//! uses raw DEFLATE.
 
 use crate::constants::{COMPRESSION_THRESHOLD, MAX_DEFLATE_RATIO};
 use flate2::read::{DeflateDecoder, ZlibDecoder};
-use flate2::write::{DeflateEncoder, ZlibEncoder};
+use flate2::write::DeflateEncoder;
 use flate2::Compression;
 use std::io::{Read, Write};
 
@@ -19,9 +22,7 @@ pub fn compress(data: &[u8]) -> Option<Vec<u8>> {
     if data.len() < COMPRESSION_THRESHOLD {
         return None;
     }
-    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
-    encoder.write_all(data).ok()?;
-    let out = encoder.finish().ok()?;
+    let out = compress_raw(data)?;
     if out.is_empty() || out.len() >= data.len() {
         None
     } else {
@@ -55,7 +56,7 @@ fn read_exactly(reader: impl Read, size: usize) -> Option<Vec<u8>> {
     (out.len() == size).then_some(out)
 }
 
-/// Used only by tests that want a known-compressed payload.
+/// Encode raw DEFLATE independently of the packet compression policy.
 pub fn compress_raw(data: &[u8]) -> Option<Vec<u8>> {
     let mut encoder = DeflateEncoder::new(Vec::new(), Compression::default());
     encoder.write_all(data).ok()?;
@@ -65,13 +66,24 @@ pub fn compress_raw(data: &[u8]) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use flate2::write::ZlibEncoder;
 
     #[test]
-    fn zlib_and_raw_deflate_roundtrip() {
+    fn outbound_stream_decodes_without_a_zlib_wrapper() {
         let text = b"bitchat ".repeat(40);
-        assert_eq!(decompress(&compress(&text).unwrap(), text.len()).unwrap(), text);
-        assert_eq!(decompress(&compress_raw(&text).unwrap(), text.len()).unwrap(), text);
-        assert!(decompress(&compress(&text).unwrap(), text.len() - 1).is_none());
+        let encoded = compress(&text).unwrap();
+        let mut decoded = Vec::new();
+        DeflateDecoder::new(encoded.as_slice()).read_to_end(&mut decoded).unwrap();
+        assert_eq!(decoded, text);
+        assert!(decompress(&encoded, text.len() - 1).is_none());
+    }
+
+    #[test]
+    fn legacy_zlib_stream_still_decodes() {
+        let text = b"bitchat ".repeat(40);
+        let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(&text).unwrap();
+        assert_eq!(decompress(&encoder.finish().unwrap(), text.len()).unwrap(), text);
     }
 
     #[test]

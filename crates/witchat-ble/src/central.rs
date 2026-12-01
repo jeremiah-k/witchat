@@ -1,7 +1,9 @@
+use crate::attach;
 use crate::backoff::{AttachBackoff, SILENT_COOLDOWN};
 use crate::denials::{self, DenialWatch};
-use crate::gatt_probe::{self, Probe};
+use crate::gatt_probe;
 use crate::link_limit::LinkLimit;
+use crate::native::BtleplugGatt;
 use crate::report::{LinkEntry, RadioReport, ScanEntry};
 use crate::scan_error::{
     explain_scan_error, is_already_scanning, is_expected_attach_error, is_retryable_scan_error, is_stale_object_error,
@@ -9,7 +11,7 @@ use crate::scan_error::{
 };
 use crate::write_frame::{WriteFence, WriteFrame};
 use crate::writer::{self, WriterCtx};
-use btleplug::api::{Central, CentralState, CharPropFlags, Characteristic, Manager as _, Peripheral as _, ScanFilter};
+use btleplug::api::{Central, CentralState, Manager as _, Peripheral as _, ScanFilter};
 use btleplug::platform::{Adapter, Manager, Peripheral};
 use futures::StreamExt;
 use std::collections::{HashMap, HashSet};
@@ -20,7 +22,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, mpsc, watch, Mutex};
 use tracing::{debug, info, trace, warn};
 use uuid::Uuid;
-use witchat_protocol::constants::{CHARACTERISTIC_UUID, SERVICE_UUID_MAINNET, SERVICE_UUID_TESTNET};
+use witchat_protocol::constants::{SERVICE_UUID_MAINNET, SERVICE_UUID_TESTNET};
 use witchat_protocol::NotificationStreamAssembler;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,12 +62,6 @@ const CENSUS_EVERY: Duration = Duration::from_secs(5);
 
 /// A link whose queue stays full this long is dying; drop its copy.
 const LINK_STALL: Duration = Duration::from_secs(5);
-/// Extra wait before the last discovery when the phone was only busy.
-const LATE_DISCOVERY: Duration = Duration::from_millis(1500);
-const DISCOVER_TIMEOUT: Duration = Duration::from_secs(10);
-/// iOS gives up on a connect after 8 s; a subscribe that takes longer is a
-/// link that will not carry traffic.
-const SUBSCRIBE_TIMEOUT: Duration = Duration::from_secs(8);
 /// Phones announce on every link at least every ~38 s (iOS: 30 s + 8 s
 /// jitter when dense), so a link quiet this long is dead even if Windows
 /// still reports it connected or subscribed.
@@ -754,73 +750,19 @@ impl BleCentral {
         self.native_attach_unknown.store(true, Ordering::SeqCst);
     }
 
-    async fn prepare_attach(
-        &self,
-        peripheral: &Peripheral,
-        id: &str,
-        name: &str,
-        native: &AtomicBool,
-    ) -> Result<Characteristic, String> {
-        info!(%id, %name, "GATT connect");
-        match attach_operation(native, tokio::time::timeout(Duration::from_secs(12), peripheral.connect())).await {
-            Ok(Ok(())) => info!(%id, "connected"),
-            Ok(Err(err)) => return Err(format!("connect {name}: {err}")),
-            Err(_) => {
-                self.note_cancelled_attach();
-                return Err(format!("connect {name}: timed out"));
-            }
-        }
-        // iOS/Android often need a beat after connect before the GATT database is visible.
-        tokio::time::sleep(Duration::from_millis(250)).await;
-        let mut characteristic = None;
-        for attempt in 0..3 {
-            if let Err(err) = discover(peripheral, self, native).await {
-                if attempt == 2 {
-                    return Err(format!("discover {name}: {err}"));
-                }
-            } else if let Some(found) = peripheral.characteristics().into_iter().find(|c| c.uuid == CHARACTERISTIC_UUID)
-            {
-                characteristic = Some(found);
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(350)).await;
-        }
-        let characteristic = match characteristic {
-            Some(found) => found,
-            None => recheck_characteristic(peripheral, id, name, self, native).await?,
-        };
-        if characteristic.properties.contains(CharPropFlags::NOTIFY)
-            || characteristic.properties.contains(CharPropFlags::INDICATE)
-        {
-            match attach_operation(
-                native,
-                tokio::time::timeout(SUBSCRIBE_TIMEOUT, peripheral.subscribe(&characteristic)),
-            )
-            .await
-            {
-                Ok(Ok(())) => info!(%name, "subscribed to notifications"),
-                Ok(Err(err)) => warn!(%name, "subscribe failed: {err}"),
-                Err(_) => {
-                    self.note_cancelled_attach();
-                    return Err(format!("subscribe {name}: timed out"));
-                }
-            }
-        }
-        Ok(characteristic)
-    }
-
     async fn attach_inner(&self, peripheral: Peripheral, id: String, name: String) -> Result<(), String> {
         let native = AtomicBool::new(false);
-        let prepared = until_stopping(&self.stop_signal, self.prepare_attach(&peripheral, &id, &name, &native)).await;
-        let Some(characteristic) = prepared else {
-            // WinRT can start a connection inside async service discovery.
-            // Dropping that future does not acknowledge its native cancellation.
-            if native.load(Ordering::SeqCst) {
-                self.note_cancelled_attach();
-            }
-            return Err(format!("{name}: shutting down"));
+        let link = BtleplugGatt::new(peripheral.clone());
+        let prepared = until_stopping(&self.stop_signal, attach::prepare_attach(&link, &id, &name, &native)).await;
+        // A dropped future leaves a native operation unacknowledged; a later
+        // OS census cannot settle it.
+        if native.load(Ordering::SeqCst) {
+            self.note_cancelled_attach();
+        }
+        let characteristic = match prepared {
+            Some(found) => found?,
+            None => return Err(format!("{name}: shutting down")),
         };
-        let characteristic = characteristic?;
         let notifications = until_stopping(&self.stop_signal, peripheral.notifications())
             .await
             .ok_or_else(|| format!("{name}: shutting down"))?
@@ -1252,35 +1194,6 @@ impl BleCentral {
     }
 }
 
-/// Discovery came back without our characteristic. Ask the phone why (see
-/// `gatt_probe`); if it was only busy, give it one more chance before the
-/// attach backs off.
-async fn recheck_characteristic(
-    peripheral: &Peripheral,
-    id: &str,
-    name: &str,
-    central: &BleCentral,
-    native: &AtomicBool,
-) -> Result<Characteristic, String> {
-    let seen: Vec<String> =
-        peripheral.services().iter().map(|s| format!("{}({})", s.uuid, s.characteristics.len())).collect();
-    let mut probe = probe_within(id, SERVICE_UUID_MAINNET, central, native).await;
-    if matches!(&probe, Probe::Missing(d) if d == gatt_probe::NO_SERVICE) {
-        probe = probe_within(id, SERVICE_UUID_TESTNET, central, native).await;
-    }
-    info!(%id, ?seen, probe = probe.detail(), "bitchat characteristic not found; GATT probe");
-    if matches!(probe, Probe::Ready | Probe::Unreachable(_)) {
-        tokio::time::sleep(LATE_DISCOVERY).await;
-        if discover(peripheral, central, native).await.is_ok() {
-            if let Some(found) = peripheral.characteristics().into_iter().find(|c| c.uuid == CHARACTERISTIC_UUID) {
-                info!(%id, "bitchat characteristic found on late retry");
-                return Ok(found);
-            }
-        }
-    }
-    Err(format!("{name} missing bitchat characteristic ({})", probe.detail()))
-}
-
 /// Windows GATT queries against a phone that stopped answering run ~30 s
 /// each; attaches are serial, so one such phone would stall every other.
 /// The links' phones the OS still reports connected: a connection outliving
@@ -1349,35 +1262,6 @@ async fn until_stopping<T>(signal: &watch::Sender<bool>, work: impl Future<Outpu
         _ = wait_for_stop(signal) => None,
         result = work => Some(result),
     }
-}
-
-async fn attach_operation<T>(active: &AtomicBool, work: impl Future<Output = T>) -> T {
-    active.store(true, Ordering::SeqCst);
-    let result = work.await;
-    active.store(false, Ordering::SeqCst);
-    result
-}
-
-async fn discover(peripheral: &Peripheral, central: &BleCentral, native: &AtomicBool) -> Result<(), String> {
-    match attach_operation(native, tokio::time::timeout(DISCOVER_TIMEOUT, peripheral.discover_services())).await {
-        Ok(result) => result.map_err(|e| e.to_string()),
-        Err(_) => {
-            central.note_cancelled_attach();
-            Err("service discovery timed out".into())
-        }
-    }
-}
-
-async fn probe_within(id: &str, service: Uuid, central: &BleCentral, native: &AtomicBool) -> Probe {
-    attach_operation(
-        native,
-        tokio::time::timeout(DISCOVER_TIMEOUT, gatt_probe::probe(id, service, CHARACTERISTIC_UUID)),
-    )
-    .await
-    .unwrap_or_else(|_| {
-        central.note_cancelled_attach();
-        Probe::Unreachable("service query: timed out".into())
-    })
 }
 
 fn duplicate_is_current(links: &HashMap<String, Link>, old: &LinkKey, replacement: &LinkKey) -> bool {

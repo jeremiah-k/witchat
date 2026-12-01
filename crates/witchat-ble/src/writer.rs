@@ -352,6 +352,10 @@ mod tests {
 
     #[async_trait::async_trait]
     impl NativeGatt for FakeGatt {
+        async fn connect(&self) -> Result<(), String> {
+            unreachable!("the writer never connects")
+        }
+
         async fn discover(&self) -> Result<Vec<Characteristic>, String> {
             self.discovery_calls.fetch_add(1, Ordering::SeqCst);
             script(&self.discoveries)
@@ -360,6 +364,10 @@ mod tests {
         async fn write(&self, _characteristic: &Characteristic, _data: &[u8], _kind: WriteType) -> Result<(), String> {
             self.write_calls.fetch_add(1, Ordering::SeqCst);
             script(&self.writes)
+        }
+
+        async fn subscribe(&self, _characteristic: &Characteristic) -> Result<(), String> {
+            unreachable!("the writer never subscribes")
         }
 
         async fn disconnect(&self) -> Result<(), String> {

@@ -12,8 +12,10 @@ use btleplug::platform::Peripheral;
 /// text, since the classifiers in `scan_error` match on it.
 #[async_trait::async_trait]
 pub(crate) trait NativeGatt: Send + Sync {
+    async fn connect(&self) -> Result<(), String>;
     /// One full GATT discovery; returns every characteristic now visible.
     async fn discover(&self) -> Result<Vec<Characteristic>, String>;
+    async fn subscribe(&self, characteristic: &Characteristic) -> Result<(), String>;
     async fn write(&self, characteristic: &Characteristic, data: &[u8], kind: WriteType) -> Result<(), String>;
     async fn disconnect(&self) -> Result<(), String>;
 }
@@ -32,9 +34,17 @@ impl BtleplugGatt {
 
 #[async_trait::async_trait]
 impl NativeGatt for BtleplugGatt {
+    async fn connect(&self) -> Result<(), String> {
+        self.peripheral.connect().await.map_err(|e| e.to_string())
+    }
+
     async fn discover(&self) -> Result<Vec<Characteristic>, String> {
         self.peripheral.discover_services().await.map_err(|e| e.to_string())?;
         Ok(self.peripheral.characteristics().into_iter().collect())
+    }
+
+    async fn subscribe(&self, characteristic: &Characteristic) -> Result<(), String> {
+        self.peripheral.subscribe(characteristic).await.map_err(|e| e.to_string())
     }
 
     async fn write(&self, characteristic: &Characteristic, data: &[u8], kind: WriteType) -> Result<(), String> {

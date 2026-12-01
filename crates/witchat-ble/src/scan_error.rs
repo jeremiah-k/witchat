@@ -25,13 +25,18 @@ pub fn explain_scan_error(err: &str) -> String {
     }
 }
 
+/// WinRT disposed the object behind an operation (`0x80000013`
+/// E_OBJECT_CLOSED, "The object has been closed"): the proxies we hold are
+/// dead until the device is rebuilt from the radio, which is different from
+/// the phone being gone.
+pub fn is_object_closed_error(err: &str) -> bool {
+    let e = err.to_ascii_lowercase();
+    e.contains("0x80000013") || e.contains("has been closed") || e.contains("object is closed")
+}
+
 pub fn is_closed_link_error(err: &str) -> bool {
     let e = err.to_ascii_lowercase();
-    e.contains("0x80000013")
-        || e.contains("has been closed")
-        || e.contains("object is closed")
-        || e.contains("gattcommunicationstatus(1)")
-        || e.contains("unreachable")
+    is_object_closed_error(err) || e.contains("gattcommunicationstatus(1)") || e.contains("unreachable")
 }
 
 /// WinRT cancels in-flight GATT operations when the link renegotiates or the
@@ -109,6 +114,15 @@ mod tests {
         assert!(!is_stale_object_error(
             "Error { code: HRESULT(0x80000013), message: \"The object has been closed.\" }"
         ));
+    }
+
+    #[test]
+    fn winrt_disposed_objects_are_closed_but_unreachability_is_not() {
+        let closed = r#"Error { code: HRESULT(0x80000013), message: "The object has been closed." }"#;
+        assert!(is_object_closed_error(closed));
+        assert!(is_object_closed_error("GATT session: the object is closed"));
+        assert!(!is_object_closed_error("Windows UWP threw error on write: GattCommunicationStatus(1)"));
+        assert!(!is_object_closed_error("link unreachable"));
     }
 
     #[test]

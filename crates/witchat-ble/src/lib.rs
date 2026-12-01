@@ -4,6 +4,7 @@
 //! role (GATT server + advertising) runs on Windows and on Linux through
 //! BlueZ, where the adapter supports it; see `peripheral`.
 
+mod attach;
 mod backoff;
 #[cfg(any(target_os = "linux", test))]
 mod bluez_server;

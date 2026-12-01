@@ -4,7 +4,8 @@ use crate::gatt_probe::{self, Probe};
 use crate::link_limit::LinkLimit;
 use crate::report::{LinkEntry, RadioReport, ScanEntry};
 use crate::scan_error::{
-    explain_scan_error, is_already_scanning, is_expected_attach_error, is_retryable_scan_error, radio_off_hint,
+    explain_scan_error, is_already_scanning, is_expected_attach_error, is_retryable_scan_error, is_stale_object_error,
+    radio_off_hint,
 };
 use crate::write_frame::{WriteFence, WriteFrame};
 use crate::writer::{self, WriterCtx};
@@ -22,7 +23,7 @@ use uuid::Uuid;
 use witchat_protocol::constants::{CHARACTERISTIC_UUID, SERVICE_UUID_MAINNET, SERVICE_UUID_TESTNET};
 use witchat_protocol::NotificationStreamAssembler;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BleEvent {
     Adapter(String),
     Radio {
@@ -718,10 +719,20 @@ impl BleCentral {
             let cleanup_id = id.clone();
             failed.lock().await.insert(id.clone());
             tokio::spawn(async move {
-                if matches!(tokio::time::timeout(SHUTDOWN_DISCONNECT, peripheral.disconnect()).await, Ok(Ok(()))) {
-                    failed.lock().await.remove(&cleanup_id);
-                } else {
-                    warn!(id = %cleanup_id, "attach disconnect did not complete successfully");
+                let result = tokio::time::timeout(SHUTDOWN_DISCONNECT, peripheral.disconnect()).await;
+                match result {
+                    Ok(Ok(())) => {
+                        failed.lock().await.remove(&cleanup_id);
+                    }
+                    Ok(Err(err)) if is_stale_object_error(&err.to_string()) => {
+                        // The OS already retired this device object: nothing
+                        // on the address can be held, so the release is proven.
+                        info!(id = %cleanup_id, "the OS already retired this device object; the link is released");
+                        failed.lock().await.remove(&cleanup_id);
+                    }
+                    result => {
+                        warn!(id = %cleanup_id, ?result, "attach disconnect did not complete successfully");
+                    }
                 }
                 inflight.lock().await.remove(&cleanup_id);
             });

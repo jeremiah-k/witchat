@@ -41,6 +41,17 @@ pub fn is_transient_write_error(err: &str) -> bool {
     e.contains("0x800704c7") || e.contains("canceled") || e.contains("cancelled")
 }
 
+/// BlueZ retired the object behind a cached proxy: a reconnect (a MAC
+/// rotation moves the phone to a new device object) or a dropped link removes
+/// the GATT subtree, and the call answers `Method "WriteValue" ... on
+/// interface "org.bluez.GattCharacteristic1" doesn't exist` or
+/// `org.freedesktop.DBus.Error.UnknownObject`. The proxy is dead; the phone
+/// may be fine on a new object.
+pub fn is_stale_object_error(err: &str) -> bool {
+    let e = err.to_ascii_lowercase();
+    e.contains("unknownobject") || (e.contains("org.bluez") && e.contains("doesn't exist"))
+}
+
 pub fn is_expected_attach_error(err: &str) -> bool {
     let e = err.to_ascii_lowercase();
     e.contains("missing bitchat characteristic") || e.contains("timed out") || e.contains("not connected")
@@ -77,6 +88,27 @@ mod tests {
             "Error { code: HRESULT(0x800704C7), message: \"The operation was canceled by the user.\" }"
         ));
         assert!(!is_transient_write_error("Error { code: HRESULT(0x80650003) }"));
+    }
+
+    #[test]
+    fn retired_bluez_objects_are_stale_in_both_reported_shapes() {
+        // btleplug's Display of the D-Bus write error keeps only the message.
+        let write = r#"Method "WriteValue" with signature "aya{sv}" on interface "org.bluez.GattCharacteristic1" doesn't exist"#;
+        assert!(is_stale_object_error(write));
+        // The writer logs the disconnect result with Debug, which carries the
+        // D-Bus error name.
+        let disconnect = "D-Bus error: Method \"Disconnect\" with signature \"\" on interface \"org.bluez.Device1\" doesn't exist\n(org.freedesktop.DBus.Error.UnknownObject)";
+        assert!(is_stale_object_error(disconnect));
+        assert!(is_stale_object_error("org.freedesktop.DBus.Error.UnknownObject"));
+    }
+
+    #[test]
+    fn ordinary_bluez_and_other_errors_are_not_stale_objects() {
+        assert!(!is_stale_object_error("org.bluez.Error.NotConnected: Not Connected"));
+        assert!(!is_stale_object_error("permission denied"));
+        assert!(!is_stale_object_error(
+            "Error { code: HRESULT(0x80000013), message: \"The object has been closed.\" }"
+        ));
     }
 
     #[test]

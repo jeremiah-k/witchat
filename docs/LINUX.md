@@ -38,6 +38,14 @@ Stop it with `systemctl --user disable --now witchat-relay`. The relay connects 
 
 For the [Linux lab](../CONTRIBUTING.md#linux-lab), exchange messages with a phone while the relay unit runs and the logind inhibitor is active.
 
+## Headless Bluetooth interface
+
+Use `witchat --headless-mesh` when another application owns the process. The
+[headless protocol](HEADLESS.md) describes the command stream, local send
+results, and shutdown handshake. A `sent_local` result whose `links` field
+contains an `in:bluez:` writer confirms that every frame reached the same local
+notification socket. Check the receiving app to establish delivery.
+
 ## Tor (opt-in)
 
 Same witchat setting as Windows ([WINDOWS.md](WINDOWS.md)): settings > **TOR**, then a local SOCKS5 address. witchat does not bundle Tor.

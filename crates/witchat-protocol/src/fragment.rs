@@ -101,10 +101,17 @@ pub fn split_packet(packet: &Packet, chunk_size: Option<usize>) -> Option<Vec<Pa
     )
 }
 
-#[derive(Default)]
 pub struct FragmentAssembler {
     assemblies: HashMap<[u8; 8], Assembly>,
+    max_fragments: usize,
     buffered_chunks: usize,
+}
+
+impl Default for FragmentAssembler {
+    fn default() -> Self {
+        // Desktop peers historically accept the full wire index range.
+        Self { assemblies: HashMap::new(), max_fragments: u16::MAX as usize, buffered_chunks: 0 }
+    }
 }
 
 struct Assembly {
@@ -116,11 +123,17 @@ struct Assembly {
     /// Addressed to everyone, so any neighbor may hold the missing pieces.
     broadcast: bool,
     resync_asked: Option<Instant>,
+    has_replay: bool,
 }
 
 impl FragmentAssembler {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Stricter assembly budget for the public-only headless profile.
+    pub fn public_only() -> Self {
+        Self { max_fragments: MAX_FRAGMENTS, ..Self::default() }
     }
 
     pub fn ingest(&mut self, fragment: Fragment) -> Option<Packet> {
@@ -130,7 +143,17 @@ impl FragmentAssembler {
     /// `broadcast`: the fragment packet had no recipient (or the broadcast
     /// address), so its stream can be recovered through gossip sync.
     pub fn ingest_from(&mut self, fragment: Fragment, broadcast: bool) -> Option<Packet> {
-        if fragment.data.is_empty() || fragment.total == 0 || fragment.index >= fragment.total {
+        self.ingest_observed(fragment, broadcast, false).map(|(packet, _)| packet)
+    }
+
+    /// A replayed piece makes the completed stream historical even if its
+    /// last piece was live. Only pieces used in the assembly count.
+    pub fn ingest_observed(&mut self, fragment: Fragment, broadcast: bool, replay: bool) -> Option<(Packet, bool)> {
+        if fragment.data.is_empty()
+            || fragment.total == 0
+            || fragment.total as usize > self.max_fragments
+            || fragment.index >= fragment.total
+        {
             return None;
         }
         let max_frame = payload_limits::max_frame_bytes(fragment.original_type);
@@ -174,9 +197,11 @@ impl FragmentAssembler {
             seen: Instant::now(),
             broadcast,
             resync_asked: None,
+            has_replay: false,
         });
         if !finishing {
             entry.bytes += fragment.data.len();
+            entry.has_replay |= replay;
             entry.chunks.insert(fragment.index, fragment.data);
             self.buffered_chunks += 1;
             entry.seen = Instant::now();
@@ -187,8 +212,9 @@ impl FragmentAssembler {
         for i in 0..entry.total {
             full.extend_from_slice(if i == fragment.index { &fragment.data } else { entry.chunks.get(&i)? });
         }
+        let has_replay = entry.has_replay || replay;
         self.remove_assembly(&fragment.id);
-        Packet::decode(&full)
+        Packet::decode(&full).map(|packet| (packet, has_replay))
     }
 
     fn remove_assembly(&mut self, id: &[u8; 8]) {
@@ -309,6 +335,19 @@ mod tests {
         assert!(assembler.ingest(next).is_none());
         assert_eq!(assembler.buffered_chunks, 32_769);
         assert!(!assembler.assemblies.contains_key(&[2; 8]));
+    }
+
+    #[test]
+    fn public_assembly_limit_does_not_change_desktop_ingress() {
+        let oversized = piece(1, 0, MAX_FRAGMENTS as u16 + 1);
+        let mut public = FragmentAssembler::public_only();
+        assert!(public.ingest(oversized.clone()).is_none());
+        assert!(public.assemblies.is_empty());
+        let mut desktop = FragmentAssembler::new();
+        assert!(desktop.ingest(oversized).is_none());
+        assert_eq!(desktop.assemblies.len(), 1);
+        assert!(public.ingest(piece(2, 0, MAX_FRAGMENTS as u16)).is_none());
+        assert_eq!(public.assemblies.len(), 1);
     }
 
     #[test]

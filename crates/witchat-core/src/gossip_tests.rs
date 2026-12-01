@@ -154,8 +154,21 @@ fn a_stalled_public_packet_is_completed_by_a_neighbor() {
     let mut holder = MeshRouter::new(Identity::generate("holder"));
     let mut asker = MeshRouter::new(Identity::generate("asker"));
     let alice = MeshRouter::new(Identity::generate("alice"));
-    let pieces = fragments_of(&message(&alice, &noise(301), now_millis()));
+    let mut pieces = fragments_of(&message(&alice, &noise(301), now_millis()));
     assert!(pieces.len() > 2);
+    // Select a fixture where the Golomb filter can distinguish the missing
+    // piece. Vary only the stream ID, leaving the signed message intact.
+    let stream = (0_u64..256)
+        .map(u64::to_be_bytes)
+        .find(|stream| {
+            for piece in &mut pieces {
+                piece.payload[..stream.len()].copy_from_slice(stream);
+            }
+            let held: Vec<_> = pieces[1..].iter().map(gcs::packet_id).collect();
+            let filter = gcs::build(&held, GCS_MAX_BYTES, GCS_FPR);
+            !Membership::new(filter.p, filter.m, &filter.data).might_contain(&gcs::packet_id(&pieces[0]))
+        })
+        .expect("a stream with a distinguishable missing fragment");
     for piece in &pieces {
         holder.ingest_packet(piece.clone());
     }
@@ -165,18 +178,63 @@ fn a_stalled_public_packet_is_completed_by_a_neighbor() {
 
     let later = Instant::now() + FRAGMENT_STALL;
     let stalled = asker.assembler.stalled_broadcast(FRAGMENT_STALL, FRAGMENT_RETRY, later);
-    assert_eq!(stalled.len(), 1);
-    let ask = asker.gossip.ask_fragments(now_millis(), Some(stalled));
+    assert_eq!(stalled, [stream]);
+    let ask = asker.fragment_request(now_millis(), Some(stalled));
     assert_eq!(ask.types, Some(1 << 5));
+    assert_eq!(ask.fragment_ids.as_deref(), Some(&[stream][..]));
     let ask = asker.sync_packet(&holder.local_peer_id(), ask).unwrap();
     let mut out = Ingest::default();
     holder.handle_request_sync(&asker.local_peer_id(), &ask, &mut out);
     let replies: Vec<Packet> = out.outbox.into_iter().filter(|p| p.type_id == MessageType::Fragment as u8).collect();
     assert_eq!(replies.len(), 1, "only the piece the asker lacks");
+    assert_eq!(replies[0].payload, pieces[0].payload);
     assert!(replies[0].is_rsr);
 
     let done = asker.ingest_packet(replies[0].clone());
     assert!(done.events.iter().any(|e| matches!(e, crate::events::MeshEvent::PublicMessage(_))));
+}
+
+#[test]
+fn a_repair_can_rebuild_an_expired_fragment_assembly() {
+    let mut receiver = MeshRouter::new(Identity::generate("receiver"));
+    let sender = MeshRouter::new(Identity::generate("sender"));
+    let packet = message(&sender, &noise(301), now_millis());
+    let pieces = fragments_of(&packet);
+    assert!(pieces.len() > 1);
+    let mut holder = MeshRouter::new(Identity::generate("holder"));
+    for piece in &pieces {
+        holder.ingest_packet(piece.clone());
+    }
+    receiver.ingest_packet(pieces[0].clone());
+    let live = receiver.fragment_request(now_millis(), None);
+    assert!(Membership::new(live.p, live.m, &live.data).might_contain(&gcs::packet_id(&pieces[0])));
+    receiver.assembler.gc(Duration::ZERO);
+    let expired = receiver.fragment_request(now_millis(), None);
+    assert!(expired.data.is_empty(), "a cached piece cannot stand in for an expired assembly");
+    let ask = receiver.sync_packet(&holder.local_peer_id(), expired).unwrap();
+    let mut out = Ingest::default();
+    holder.handle_request_sync(&receiver.local_peer_id(), &ask, &mut out);
+    let replies: Vec<_> = out.outbox.into_iter().filter(|p| p.type_id == MessageType::Fragment as u8).collect();
+    assert_eq!(replies.len(), pieces.len());
+    let mut received = 0;
+    for piece in replies {
+        received += receiver
+            .ingest_packet(piece)
+            .events
+            .iter()
+            .filter(|event| matches!(event, crate::events::MeshEvent::PublicMessage(_)))
+            .count();
+    }
+    assert_eq!(received, 1);
+    for piece in &pieces {
+        assert!(!receiver
+            .ingest_packet(piece.clone())
+            .events
+            .iter()
+            .any(|event| matches!(event, crate::events::MeshEvent::PublicMessage(_))));
+    }
+    let duplicate = Fragment::decode(&pieces[0].payload).unwrap();
+    assert!(!receiver.assembler.holds(&duplicate), "completed streams cannot reopen an assembly");
 }
 
 #[test]

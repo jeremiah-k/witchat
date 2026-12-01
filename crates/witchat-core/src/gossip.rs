@@ -11,7 +11,7 @@ use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 use witchat_protocol::gcs::{self, Membership};
 use witchat_protocol::request_sync::{sync_bit, PUBLIC_MESSAGES};
-use witchat_protocol::{MessageType, Packet, PeerId, PrekeyBundle, RequestSync};
+use witchat_protocol::{Fragment, MessageType, Packet, PeerId, PrekeyBundle, RequestSync};
 
 const MESSAGE_CAP: usize = 256;
 /// iOS `maxMessageAgeSeconds` / `publicMessageMaxAgeSeconds`.
@@ -173,9 +173,14 @@ impl Gossip {
     }
 
     /// The fragment round; `ids` narrows it to stalled streams.
-    pub(crate) fn ask_fragments(&mut self, now_ms: u64, ids: Option<Vec<[u8; 8]>>) -> RequestSync {
+    fn ask_fragments(
+        &mut self,
+        now_ms: u64,
+        ids: Option<Vec<[u8; 8]>>,
+        usable: impl Fn(&Packet) -> bool,
+    ) -> RequestSync {
         self.prune(now_ms);
-        let mut held: Vec<&Packet> = self.fragments.iter().map(|(_, p)| p).collect();
+        let mut held: Vec<&Packet> = self.fragments.iter().map(|(_, p)| p).filter(|p| usable(p)).collect();
         held.sort_by_key(|p| std::cmp::Reverse(p.timestamp));
         RequestSync { fragment_ids: ids, ..request(&held, fragment_types(), true) }
     }
@@ -309,7 +314,7 @@ impl MeshRouter {
             return None;
         }
         self.gossip.asked_fragments.insert(peer.hex.clone(), now);
-        let ask = self.gossip.ask_fragments(witchat_protocol::packet::now_millis(), None);
+        let ask = self.fragment_request(witchat_protocol::packet::now_millis(), None);
         self.sync_packet(peer, ask)
     }
 
@@ -325,14 +330,17 @@ impl MeshRouter {
         let neighbors: Vec<PeerId> =
             self.diag.neighbors(now).iter().filter_map(|id| PeerId::from_routing_bytes(id)).collect();
         tracing::debug!(streams = stalled.len(), neighbors = neighbors.len(), "sync: asking for stalled fragments");
-        let now_ms = witchat_protocol::packet::now_millis();
-        neighbors
-            .iter()
-            .filter_map(|peer| {
-                let ask = self.gossip.ask_fragments(now_ms, Some(stalled.clone()));
-                self.sync_packet(peer, ask)
+        let ask = self.fragment_request(witchat_protocol::packet::now_millis(), Some(stalled));
+        neighbors.iter().filter_map(|peer| self.sync_packet(peer, ask.clone())).collect()
+    }
+
+    fn fragment_request(&mut self, now_ms: u64, ids: Option<Vec<[u8; 8]>>) -> RequestSync {
+        self.assembler.gc(FRAGMENT_LIFETIME);
+        self.gossip.ask_fragments(now_ms, ids, |packet| {
+            Fragment::decode(&packet.payload).is_some_and(|fragment| {
+                self.assembler.holds(&fragment) || self.completed_streams.contains(&(packet.sender_id, fragment.id))
             })
-            .collect()
+        })
     }
 
     pub(crate) fn maybe_request_sync(&mut self, peer: &PeerId) -> Option<Packet> {

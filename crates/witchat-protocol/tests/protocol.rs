@@ -205,17 +205,17 @@ fn fragments_fit_the_link_and_get_fresh_ids() {
     packet.timestamp = 1;
     packet.ttl = 7;
     let full = packet.encode(false).unwrap().len();
-    let chunk = chunk_for_link(Some(244), full);
+    let chunk = chunk_for_link(Some(244), full, true);
     let parts = split_packet(&packet, Some(chunk)).unwrap();
     assert!(parts.iter().all(|p| p.encode(false).unwrap().len() <= 244));
 
     let again = split_packet(&packet, Some(chunk)).unwrap();
     assert_ne!(parts[0].payload[..8], again[0].payload[..8], "fragment ids are per packet");
 
-    assert_eq!(chunk_for_link(None, full), 469, "unknown MTU keeps the iOS default");
-    assert_eq!(chunk_for_link(Some(1_000), full), 469, "never above the default");
+    assert_eq!(chunk_for_link(None, full, true), 469, "unknown MTU keeps the iOS default");
+    assert_eq!(chunk_for_link(Some(1_000), full, true), 469, "never above the default");
     let huge: usize = 1_000_000;
-    assert!(huge.div_ceil(chunk_for_link(Some(244), huge)) <= MAX_FRAGMENTS);
+    assert!(huge.div_ceil(chunk_for_link(Some(244), huge, true)) <= MAX_FRAGMENTS);
 }
 
 #[test]

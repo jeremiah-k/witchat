@@ -1,6 +1,6 @@
 //! Fragment payload: 8-byte id + u16 index + u16 total + original type + chunk.
 
-use crate::constants::{DEFAULT_FRAGMENT_SIZE, SENDER_ID_SIZE};
+use crate::constants::{DEFAULT_FRAGMENT_SIZE, RECIPIENT_ID_SIZE, SENDER_ID_SIZE, V1_HEADER_SIZE};
 use crate::message_type::MessageType;
 use crate::packet::Packet;
 use crate::payload_limits;
@@ -41,9 +41,8 @@ impl Fragment {
     }
 }
 
-/// Fragment header bytes around each chunk: packet header, sender, recipient
-/// and the 13-byte fragment prefix (iOS `fragmentFrameOverhead` plus one).
-const FRAGMENT_FRAME_OVERHEAD: usize = 14 + 8 + 8 + 13;
+const FRAGMENT_METADATA_BYTES: usize = 13;
+const BROADCAST_FRAGMENT_OVERHEAD: usize = V1_HEADER_SIZE + SENDER_ID_SIZE + FRAGMENT_METADATA_BYTES;
 /// Android rejects fragment sets larger than this; iOS treats it as the
 /// private-media contract (`privateMediaV1MaxFragments`).
 pub const MAX_FRAGMENTS: usize = 256;
@@ -51,14 +50,21 @@ const MIN_CHUNK: usize = 64;
 /// Open fragment streams at once; past this the quietest is dropped, so a
 /// neighbor minting fresh ids cannot grow the table without bound.
 const MAX_ASSEMBLIES: usize = 128;
+// Preserve the full desktop wire range for one stream while bounding
+// aggregate map entries across all simultaneously open streams.
+const MAX_BUFFERED_CHUNKS: usize = u16::MAX as usize;
 
 /// Chunk size so each fragment fits one write of `link_limit` bytes, as iOS
 /// `fragmentChunkSize(forLinkLimit:)`, but never more than `MAX_FRAGMENTS`
-/// pieces (those then exceed the limit and travel as long writes).
-pub fn chunk_for_link(link_limit: Option<usize>, packet_len: usize) -> usize {
-    let fit = link_limit.map_or(DEFAULT_FRAGMENT_SIZE, |l| l.saturating_sub(FRAGMENT_FRAME_OVERHEAD));
+/// pieces. Where fitting all fragments is impossible, keep the fragment
+/// count bounded. Stream writers can use long writes; packet writers refuse
+/// a frame that exceeds their capacity.
+pub fn chunk_for_link(link_limit: Option<usize>, packet_len: usize, directed: bool) -> usize {
+    let overhead = BROADCAST_FRAGMENT_OVERHEAD + usize::from(directed) * RECIPIENT_ID_SIZE;
+    let fit = link_limit.map_or(DEFAULT_FRAGMENT_SIZE, |l| l.saturating_sub(overhead));
     let floor = packet_len.div_ceil(MAX_FRAGMENTS);
-    fit.min(DEFAULT_FRAGMENT_SIZE).max(floor).max(MIN_CHUNK)
+    let preferred = if fit == 0 { MIN_CHUNK } else { fit.min(DEFAULT_FRAGMENT_SIZE) };
+    preferred.max(floor)
 }
 
 pub fn split_packet(packet: &Packet, chunk_size: Option<usize>) -> Option<Vec<Packet>> {
@@ -66,6 +72,10 @@ pub fn split_packet(packet: &Packet, chunk_size: Option<usize>) -> Option<Vec<Pa
     let chunk = chunk_size.unwrap_or(DEFAULT_FRAGMENT_SIZE).max(1);
     if full.len() <= chunk {
         return Some(vec![packet.clone()]);
+    }
+    let chunk = chunk.min(payload_limits::max_payload_bytes(MessageType::Fragment as u8) - FRAGMENT_METADATA_BYTES);
+    if full.len().div_ceil(chunk) > MAX_FRAGMENTS {
+        return None;
     }
     let chunks: Vec<&[u8]> = full.chunks(chunk).collect();
     let total = chunks.len() as u16;
@@ -84,6 +94,7 @@ pub fn split_packet(packet: &Packet, chunk_size: Option<usize>) -> Option<Vec<Pa
                 out.recipient_id = packet.recipient_id;
                 out.timestamp = packet.timestamp;
                 out.ttl = packet.ttl;
+                out.is_rsr = packet.is_rsr;
                 out
             })
             .collect(),
@@ -93,12 +104,14 @@ pub fn split_packet(packet: &Packet, chunk_size: Option<usize>) -> Option<Vec<Pa
 #[derive(Default)]
 pub struct FragmentAssembler {
     assemblies: HashMap<[u8; 8], Assembly>,
+    buffered_chunks: usize,
 }
 
 struct Assembly {
     original_type: u8,
     total: u16,
     chunks: HashMap<u16, Vec<u8>>,
+    bytes: usize,
     seen: Instant,
     /// Addressed to everyone, so any neighbor may hold the missing pieces.
     broadcast: bool,
@@ -117,46 +130,92 @@ impl FragmentAssembler {
     /// `broadcast`: the fragment packet had no recipient (or the broadcast
     /// address), so its stream can be recovered through gossip sync.
     pub fn ingest_from(&mut self, fragment: Fragment, broadcast: bool) -> Option<Packet> {
-        if fragment.total == 0 || fragment.index >= fragment.total {
+        if fragment.data.is_empty() || fragment.total == 0 || fragment.index >= fragment.total {
             return None;
         }
         let max_frame = payload_limits::max_frame_bytes(fragment.original_type);
+        if fragment.data.len() > max_frame {
+            return None;
+        }
+        let current = self.assemblies.get(&fragment.id);
+        if current.is_some_and(|entry| {
+            entry.total != fragment.total
+                || entry.original_type != fragment.original_type
+                || entry.chunks.contains_key(&fragment.index)
+        }) {
+            return None;
+        }
+        if current.is_some_and(|entry| fragment.data.len() > max_frame.saturating_sub(entry.bytes)) {
+            self.remove_assembly(&fragment.id);
+            return None;
+        }
+        let finishing = current.map_or(0, |entry| entry.chunks.len()) + 1 == usize::from(fragment.total);
+        if self.buffered_chunks >= MAX_BUFFERED_CHUNKS && !finishing {
+            // Prefer progress on a retained stream over admitting a new one.
+            current?;
+            let other = self
+                .assemblies
+                .iter()
+                .filter(|(id, _)| **id != fragment.id)
+                .min_by_key(|(id, entry)| (entry.seen, **id))
+                .map(|(id, _)| *id)?;
+            self.remove_assembly(&other);
+        }
         if !self.assemblies.contains_key(&fragment.id) && self.assemblies.len() >= MAX_ASSEMBLIES {
-            if let Some(quietest) = self.assemblies.iter().min_by_key(|(_, a)| a.seen).map(|(id, _)| *id) {
-                self.assemblies.remove(&quietest);
+            if let Some(quietest) = self.assemblies.iter().min_by_key(|(id, a)| (a.seen, **id)).map(|(id, _)| *id) {
+                self.remove_assembly(&quietest);
             }
         }
         let entry = self.assemblies.entry(fragment.id).or_insert_with(|| Assembly {
             original_type: fragment.original_type,
             total: fragment.total,
             chunks: HashMap::new(),
+            bytes: 0,
             seen: Instant::now(),
             broadcast,
             resync_asked: None,
         });
-        if entry.total != fragment.total || entry.original_type != fragment.original_type {
+        if !finishing {
+            entry.bytes += fragment.data.len();
+            entry.chunks.insert(fragment.index, fragment.data);
+            self.buffered_chunks += 1;
+            entry.seen = Instant::now();
             return None;
         }
-        let assembled_so_far: usize = entry.chunks.values().map(|c| c.len()).sum();
-        if assembled_so_far + fragment.data.len() > max_frame {
-            self.assemblies.remove(&fragment.id);
-            return None;
-        }
-        entry.chunks.insert(fragment.index, fragment.data);
-        entry.seen = Instant::now();
-        if entry.chunks.len() as u16 != entry.total {
-            return None;
-        }
-        let mut full = Vec::new();
+        // Assemble the final piece directly, leaving the buffered budget unchanged.
+        let mut full = Vec::with_capacity(entry.bytes + fragment.data.len());
         for i in 0..entry.total {
-            full.extend_from_slice(entry.chunks.get(&i)?);
+            full.extend_from_slice(if i == fragment.index { &fragment.data } else { entry.chunks.get(&i)? });
         }
-        self.assemblies.remove(&fragment.id);
+        self.remove_assembly(&fragment.id);
         Packet::decode(&full)
     }
 
+    fn remove_assembly(&mut self, id: &[u8; 8]) {
+        if let Some(assembly) = self.assemblies.remove(id) {
+            self.buffered_chunks -= assembly.chunks.len();
+        }
+    }
+
+    /// Whether the live assembly can reuse this cached piece.
+    pub fn holds(&self, fragment: &Fragment) -> bool {
+        self.assemblies.get(&fragment.id).is_some_and(|entry| {
+            entry.total == fragment.total
+                && entry.original_type == fragment.original_type
+                && entry.chunks.get(&fragment.index) == Some(&fragment.data)
+        })
+    }
+
     pub fn gc(&mut self, max_age: Duration) {
-        self.assemblies.retain(|_, a| a.seen.elapsed() < max_age);
+        let mut expired = 0;
+        self.assemblies.retain(|_, assembly| {
+            let keep = assembly.seen.elapsed() < max_age;
+            if !keep {
+                expired += assembly.chunks.len();
+            }
+            keep
+        });
+        self.buffered_chunks -= expired;
     }
 
     /// iOS `stalledBroadcastFragmentIDs`: broadcast streams still missing
@@ -196,6 +255,72 @@ mod tests {
 
     fn piece(id: u8, index: u16, total: u16) -> Fragment {
         Fragment { id: [id; 8], index, total, original_type: MessageType::Message as u8, data: vec![index as u8; 8] }
+    }
+
+    #[test]
+    fn desktop_fragment_budget_ignores_empty_and_duplicate_pieces() {
+        let mut assembler = FragmentAssembler::new();
+        let total = u16::MAX;
+        let mut empty = piece(1, 0, total);
+        empty.data.clear();
+        assert!(assembler.ingest(empty).is_none());
+        assert!(assembler.assemblies.is_empty());
+
+        for index in 0..total - 1 {
+            let mut fragment = piece(1, index, total);
+            fragment.original_type = MessageType::FileTransfer as u8;
+            assert!(assembler.ingest(fragment).is_none());
+        }
+        let mut duplicate = piece(1, 0, total);
+        duplicate.original_type = MessageType::FileTransfer as u8;
+        assert!(assembler.ingest(duplicate).is_none());
+        assert_eq!(assembler.buffered_chunks, usize::from(total - 1));
+        assert_eq!(assembler.assemblies[&[1; 8]].bytes, usize::from(total - 1) * 8);
+
+        assert!(assembler.ingest(piece(2, 0, 2)).is_none());
+        assert!(assembler.ingest(piece(3, 0, 2)).is_none());
+        assert_eq!(assembler.buffered_chunks, MAX_BUFFERED_CHUNKS);
+        assert!(!assembler.assemblies.contains_key(&[3; 8]));
+        let mut last = piece(1, total - 1, total);
+        last.original_type = MessageType::FileTransfer as u8;
+        // The synthetic bytes cannot decode as a packet, but completion releases its slots.
+        assert!(assembler.ingest(last).is_none());
+        assert_eq!(assembler.buffered_chunks, 1);
+        assert!(!assembler.assemblies.contains_key(&[1; 8]));
+        assembler.gc(Duration::ZERO);
+        assert_eq!(assembler.buffered_chunks, 0);
+        assert!(assembler.assemblies.is_empty());
+    }
+
+    #[test]
+    fn retained_stream_progress_evicts_another_stream_at_capacity() {
+        let mut assembler = FragmentAssembler::new();
+        let total = 40_000;
+        for (id, count) in [(1, 32_768), (2, 32_767)] {
+            for index in 0..count {
+                let mut fragment = piece(id, index, total);
+                fragment.original_type = MessageType::FileTransfer as u8;
+                assert!(assembler.ingest(fragment).is_none());
+            }
+        }
+        assert_eq!(assembler.buffered_chunks, MAX_BUFFERED_CHUNKS);
+        let mut next = piece(1, 32_768, total);
+        next.original_type = MessageType::FileTransfer as u8;
+        assert!(assembler.ingest(next).is_none());
+        assert_eq!(assembler.buffered_chunks, 32_769);
+        assert!(!assembler.assemblies.contains_key(&[2; 8]));
+    }
+
+    #[test]
+    fn splitter_never_returns_a_set_above_the_compatible_limit() {
+        let mut packet = Packet::new(MessageType::Message as u8, [1; 8], Vec::new());
+        packet.version = 2;
+        packet.route = Some(vec![[2; 8]; 32]);
+        let size = packet.encode(false).unwrap().len();
+        assert!(size > MAX_FRAGMENTS);
+        assert!(split_packet(&packet, Some(1)).is_none());
+        let pieces = split_packet(&packet, Some(size.div_ceil(MAX_FRAGMENTS))).unwrap();
+        assert!(pieces.len() <= MAX_FRAGMENTS);
     }
 
     #[test]

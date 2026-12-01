@@ -15,8 +15,9 @@ pub mod peripheral;
 pub mod radio;
 pub mod report;
 mod scan_error;
+mod write_frame;
 mod writer;
 
-pub use central::{probe_adapter, BleCentral, BleEvent};
+pub use central::{probe_adapter, BleCentral, BleEvent, LinkHandoff, LinkKey, LinkTarget, ShutdownReport};
 pub use peripheral::PeripheralError;
 pub use report::{LinkEntry, RadioReport, ScanEntry};

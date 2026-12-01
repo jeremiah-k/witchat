@@ -7,14 +7,14 @@
 //! negotiates both shortly after connecting and may change them later.
 
 /// Below this the MTU exchange has not happened yet (the ATT default is 23).
+#[cfg(windows)]
 const NEGOTIATED_MIN: usize = 100;
 
 pub(crate) struct LinkLimit {
+    #[cfg(target_os = "linux")]
+    notification_capacity: Option<usize>,
     #[cfg(windows)]
     source: Option<platform::Source>,
-    /// BlueZ GATT server: the smallest payload any subscribed phone negotiated.
-    #[cfg(target_os = "linux")]
-    shared: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
 }
 
 impl LinkLimit {
@@ -40,14 +40,9 @@ impl LinkLimit {
         #[cfg(windows)]
         return Self { source: None };
         #[cfg(target_os = "linux")]
-        return Self { shared: None };
+        return Self { notification_capacity: None };
         #[cfg(not(any(windows, target_os = "linux")))]
         return Self {};
-    }
-
-    #[cfg(target_os = "linux")]
-    pub(crate) fn shared(payload: std::sync::Arc<std::sync::atomic::AtomicUsize>) -> Self {
-        Self { shared: Some(payload) }
     }
 
     /// A phone subscribed to our characteristic; size by its notifications.
@@ -58,16 +53,40 @@ impl LinkLimit {
         Self { source: Some(platform::Source::Client(client)) }
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn for_notification(capacity: usize) -> Self {
+        Self { notification_capacity: Some(capacity) }
+    }
+
+    pub(crate) fn packet_capacity(&self) -> Option<usize> {
+        #[cfg(target_os = "linux")]
+        return self.notification_capacity;
+        #[cfg(windows)]
+        return match self.source.as_ref() {
+            Some(platform::Source::Client(client)) => Some(client.MaxNotificationSize().map(usize::from).unwrap_or(20)),
+            _ => None,
+        };
+        #[cfg(not(any(windows, target_os = "linux")))]
+        None
+    }
+
+    /// Byte-stream writers can use long writes; packet-oriented
+    /// notification sockets must fit the entire frame in one operation.
+    pub(crate) fn accepts_frame(&self, size: usize) -> bool {
+        self.packet_capacity().is_none_or(|capacity| size <= capacity)
+    }
+
     /// Largest payload one unacknowledged write or notification can carry,
     /// once negotiated.
     pub(crate) fn max_write(&self) -> Option<usize> {
-        #[cfg(windows)]
-        let payload = self.source.as_ref().and_then(|s| s.max_payload());
         #[cfg(target_os = "linux")]
-        let payload = self.shared.as_ref().map(|n| n.load(std::sync::atomic::Ordering::Relaxed));
+        return self.notification_capacity;
+        #[cfg(windows)]
+        return self
+            .packet_capacity()
+            .or_else(|| self.source.as_ref().and_then(|s| s.max_payload()).filter(|n| *n >= NEGOTIATED_MIN));
         #[cfg(not(any(windows, target_os = "linux")))]
-        let payload: Option<usize> = None;
-        payload.filter(|n| *n >= NEGOTIATED_MIN)
+        return None;
     }
 }
 
@@ -97,7 +116,7 @@ mod platform {
         pub(super) fn max_payload(&self) -> Option<usize> {
             match self {
                 Self::Session { session, .. } => session.MaxPduSize().ok().map(|p| usize::from(p).saturating_sub(3)),
-                Self::Client(client) => client.MaxNotificationSize().ok().map(usize::from),
+                Self::Client(_) => None,
             }
         }
     }
@@ -106,6 +125,16 @@ mod platform {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn notification_limits_are_strict_even_below_the_stream_threshold() {
+        let notification = LinkLimit::for_notification(64);
+        assert_eq!(notification.max_write(), Some(64));
+        assert!(notification.accepts_frame(64));
+        assert!(!notification.accepts_frame(65));
+        assert!(LinkLimit::unknown().accepts_frame(65));
+    }
 
     #[test]
     fn parses_windows_peripheral_ids() {

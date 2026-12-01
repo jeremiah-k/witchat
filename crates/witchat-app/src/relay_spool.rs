@@ -42,7 +42,8 @@ impl RelaySpool {
         }
         self.keys.insert(key.clone());
         self.bytes += packet.payload.len();
-        self.held.push_back(Held { key, packet: packet.clone(), at: now });
+        let index = self.held.partition_point(|held| held.at <= now);
+        self.held.insert(index, Held { key, packet: packet.clone(), at: now });
         while self.held.len() > CAPACITY || self.bytes > BYTE_BUDGET {
             self.pop_oldest();
         }
@@ -50,9 +51,10 @@ impl RelaySpool {
     }
 
     /// Everything still inside the window, oldest first; the spool empties.
-    /// What still finds no link is held again by the sender.
-    pub fn drain(&mut self, now: Instant) -> Vec<Packet> {
-        let out = self.held.drain(..).filter(|h| now.duration_since(h.at) <= WINDOW).map(|h| h.packet).collect();
+    /// Preserve the admission time when a drained packet still needs holding.
+    pub fn drain(&mut self, now: Instant) -> Vec<(Packet, Instant)> {
+        let out =
+            self.held.drain(..).filter(|h| now.duration_since(h.at) <= WINDOW).map(|h| (h.packet, h.at)).collect();
         self.keys.clear();
         self.bytes = 0;
         out

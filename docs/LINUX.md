@@ -17,7 +17,9 @@ Add your user to the `bluetooth` group, then log out and back in:
 sudo usermod -aG bluetooth "$USER"
 ```
 
-witchat scans for and connects to phones, and also publishes the bitchat GATT service through BlueZ (`GattManager1` + `LEAdvertisingManager1`) so phones can connect to the PC. The status line reads `advertising bitchat service via BlueZ…` or `central-only: <reason>` (adapter off, no advertising support, or a D-Bus policy refusal). A phone that connects in logs `phone writing to our GATT server` and `phone subscribed to our GATT server`; BlueZ notifies all such phones together, so they share one `in:bluez` link. `--no-advertise` turns it off. This is built and compiles in CI but has not been run against a phone on a real Linux desktop yet. The independent [BitChat Desktop](https://github.com/youhanasheriff/bitchat-desktop) Linux preview is GTK4 discovery only; it does not message. Witchat on Linux is the iced messenger from this repo, not that scanner.
+Witchat scans for phones and publishes the Bitchat GATT service through BlueZ (`GattManager1` and `LEAdvertisingManager1`) so phones can connect to the PC. The status line reads `advertising bitchat service via BlueZ…` or `central-only: <reason>` if peripheral setup fails. The debug log records `accepted GATT write` for complete packets and partial writes. BlueZ notification sockets acquired through AcquireNotify log `phone subscribed to our GATT server` and appear as `in:bluez:<acquisition-address>` links, distinct from `in:<address>` write ingress. A socket can serve multiple subscribers; relay selection does not exclude the socket solely because its acquisition address matches ingress. Each notification carries one complete packet or fragment within that socket’s capacity. `--no-advertise` turns off the peripheral role.
+
+The independent [BitChat Desktop](https://github.com/youhanasheriff/bitchat-desktop) Linux preview provides GTK4 discovery. Witchat on Linux uses the iced messenger from this repository.
 
 The public download is this portable binary in a `.tar.gz`, with `witchat.sha256` beside it, shipped in the same release as the Windows zip. Unzip and run it; there is no distro package. Copying the folder to a USB stick does not replace the checksum.
 
@@ -34,7 +36,7 @@ Run it as a user service from the repo (one line each):
 
 Stop it with `systemctl --user disable --now witchat-relay`. The relay connects to Nostr relays directly unless its own `relay/social.json` has a `tor_proxy` (copy the field from your main `social.json`). Run the relay or the GUI on one machine, not both: they share the Bluetooth adapter, so whichever starts second exits and names the one already running (the unit retries every 10 s, so the relay resumes once the window app quits).
 
-The unit and the logind inhibitor are tested in CI but have not run on a real Linux desktop with a phone yet, any more than the GATT server above. If you have both, the [Linux lab](../CONTRIBUTING.md#linux-lab) steps say what to check.
+For the [Linux lab](../CONTRIBUTING.md#linux-lab), exchange messages with a phone while the relay unit runs and the logind inhibitor is active.
 
 ## Tor (opt-in)
 
@@ -57,3 +59,13 @@ Closing the window leaves witchat in the tray when a notification-area host is r
 Identity is `identity.json` under the platform data dir. When a session Secret Service (GNOME Keyring, KWallet, KeePassXC, …) is running, the file is an envelope around ciphertext and the wrap key lives in the keyring; the 24 h DM outbox is sealed the same way. Without a keyring the identity is mode `0600` plaintext and the outbox stays in memory. Windows uses DPAPI for both.
 
 CI builds the Linux binary in [`.github/workflows/ci.yml`](../.github/workflows/ci.yml). Downloads are GitHub Releases built by CI from the tagged commit.
+
+### Notification scope
+
+A notification writer represents a BlueZ socket. BlueZ 5.66 can share one
+socket across subscribers and may expose only the acquisition address. The
+negotiated capacity and successful local datagram write describe the socket.
+Check the receiving phone to establish delivery. Multi-phone delivery with
+mixed MTUs requires native qualification. The peripheral notification path
+requires an AcquireNotify socket. A phone that negotiates a capacity smaller than a complete packet or fragment needs an outbound central path. While the daemon can share sockets, the acquisition size applies to the local socket and does not establish the capacity of other recipients. The subscription log records acquisition,
+which can occur before the phone sends a write.

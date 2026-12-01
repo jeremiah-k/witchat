@@ -10,20 +10,28 @@ use witchat_protocol::{split_packet, Announcement, ChatMessage, Fragment, Messag
 const DEDUP_CAP: usize = 4096;
 const RELAYED_FOR_CAP: usize = 4096;
 
-/// BLE frames for `packet`, fragmented so each fits one write of
-/// `link_limit` bytes when the link's MTU is known.
+/// BLE frames for `packet`, sized to fit a known link limit when
+/// the resulting fragment count is within the wire limit.
 pub fn frames_for_link(packet: &Packet, link_limit: Option<usize>) -> Vec<Vec<u8>> {
-    let len = packet.encode(false).map_or(0, |b| b.len());
-    let chunk = witchat_protocol::fragment::chunk_for_link(link_limit, len);
+    let Some(encoded) = packet.encode(false) else { return Vec::new() };
+    // Repair pieces already belong to a wire stream. A nested Fragment is
+    // not a valid public repair and would also change the requested stream ID.
+    if packet.type_id == MessageType::Fragment as u8 {
+        return vec![encoded];
+    }
+    if link_limit.is_some_and(|limit| encoded.len() <= limit) {
+        return vec![encoded];
+    }
+    let chunk = witchat_protocol::fragment::chunk_for_link(link_limit, encoded.len());
     match split_packet(packet, Some(chunk)) {
-        Some(parts) => parts.into_iter().filter_map(|p| p.encode(false)).collect(),
-        None => packet.encode(false).into_iter().collect(),
+        Some(parts) => parts.into_iter().map(|p| p.encode(false)).collect::<Option<Vec<_>>>().unwrap_or_default(),
+        None => vec![encoded],
     }
 }
 
 pub struct MeshRouter {
     pub identity: Identity,
-    public_only: bool,
+    pub(crate) public_only: bool,
     pub peers: PeerTable,
     pub sessions: SessionTable,
     pub(crate) assembler: FragmentAssembler,
@@ -67,7 +75,7 @@ impl MeshRouter {
 
     /// Public mesh participant. Private control and content never reach its router.
     pub fn new_public(identity: Identity) -> Self {
-        Self { public_only: true, ..Self::new(identity) }
+        Self { public_only: true, assembler: FragmentAssembler::public_only(), ..Self::new(identity) }
     }
 
     pub fn local_peer_id(&self) -> PeerId {
@@ -152,7 +160,7 @@ impl MeshRouter {
             .then_some(sender)
     }
 
-    fn allows_public_packet(&self, packet: &Packet) -> bool {
+    pub(crate) fn allows_public_packet(&self, packet: &Packet) -> bool {
         let broadcast = crate::gossip::Gossip::broadcast(packet);
         let public_type = |ty| {
             matches!(MessageType::from_u8(ty), Some(MessageType::Message | MessageType::Announce | MessageType::Leave))
@@ -474,6 +482,33 @@ fn decode_public_content(payload: &[u8]) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn repair_fragment_is_never_nested_for_a_smaller_link() {
+        let message = Packet::new(MessageType::Message as u8, [1; 8], (0..200).map(|n| n as u8).collect());
+        let first = frames_for_link(&message, Some(100)).remove(0);
+        let fragment = Packet::decode(&first).unwrap();
+        assert!(first.len() > 64);
+        assert_eq!(frames_for_link(&fragment, Some(64)), vec![first]);
+    }
+
+    #[test]
+    fn negotiated_limit_keeps_complete_packets_and_fits_small_fragments() {
+        let short = Packet::new(MessageType::Message as u8, [1; 8], vec![b'x'; 26]);
+        let whole = short.encode(false).unwrap();
+        assert_eq!(frames_for_link(&short, Some(whole.len())), vec![whole]);
+
+        let long = Packet::new(MessageType::Message as u8, [1; 8], (0..200).map(|byte| byte as u8).collect());
+        let frames = frames_for_link(&long, Some(64));
+        assert!(frames.len() > 1);
+        assert!(frames.iter().all(|frame| frame.len() <= 64));
+        let mut assembler = FragmentAssembler::new();
+        let completed = frames.into_iter().find_map(|frame| {
+            let packet = Packet::decode(&frame).unwrap();
+            assembler.ingest(Fragment::decode(&packet.payload).unwrap())
+        });
+        assert_eq!(completed.unwrap().payload, long.payload);
+    }
+
     use super::*;
     use witchat_crypto::Identity;
     use witchat_protocol::RequestSync;

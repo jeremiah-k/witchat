@@ -264,6 +264,9 @@ fn clean(packet: &Packet) -> Packet {
 impl MeshRouter {
     /// Keep a public message or our own announce for gossip sync.
     pub fn remember_public(&mut self, packet: &Packet) {
+        if self.public_only && !self.allows_public_packet(packet) {
+            return;
+        }
         self.gossip.seen(packet, witchat_protocol::packet::now_millis());
     }
 
@@ -352,6 +355,10 @@ impl MeshRouter {
             self.drop_packet("sync request undecodable");
             return;
         };
+        if self.public_only && req.types.is_some_and(|types| types & !(PUBLIC_MESSAGES | fragment_types()) != 0) {
+            self.drop_packet("sync selector outside public mesh scope");
+            return;
+        }
         if !self.gossip.may_answer(&sender.hex, Instant::now()) {
             self.stats.sync.rate_limited += 1;
             tracing::debug!(peer = %sender.hex, "sync: request rate-limited");

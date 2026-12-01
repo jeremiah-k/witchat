@@ -396,8 +396,8 @@ impl Worker {
         self.apply_ingest_from(ingest, None);
     }
 
-    /// `ingress`: the link the ingested packet arrived on.
-    fn apply_ingest_from(&mut self, ingest: Ingest, ingress: Option<&str>) {
+    /// Relays retain the source link and generation from the ingress event.
+    fn apply_ingest_from(&mut self, ingest: Ingest, ingress: Option<crate::outbound::RelayIngress>) {
         for event in ingest.events {
             let Some(event) = self.through_outbox(event) else { continue };
             match event {
@@ -428,14 +428,13 @@ impl Worker {
         self.stay_awake.set(want);
     }
 
-    fn schedule_relay(&mut self, relay: witchat_protocol::Packet, ingress: &str) {
+    fn schedule_relay(&mut self, relay: witchat_protocol::Packet, ingress: crate::outbound::RelayIngress) {
         use rand::Rng;
         let range = witchat_core::relay_policy::relay_delay_ms(&relay, self.router.link_degree);
         let delay = Duration::from_millis(rand::thread_rng().gen_range(range));
         let key = MeshRouter::dedup_key(&relay);
         let out = self.out.clone();
-        let ingress = ingress.to_string();
-        self.relays.schedule(key, delay, async move { out.relay(&relay, &ingress) });
+        self.relays.schedule(key, delay, async move { out.relay_from(&relay, ingress) });
     }
 
     pub(crate) fn save_courier_state(&mut self) {
@@ -500,9 +499,11 @@ impl Worker {
                 tracing::debug!(%name, "radio saw a bitchat advertiser");
                 send(evt_tx, UiEvent::Linking { id, name });
             }
-            BleEvent::Connected { id, name } => {
+            BleEvent::Connected { id, name, generation } => {
                 tracing::info!(%name, "BLE link up");
-                self.out.links().up(&id, std::time::Instant::now());
+                self.out
+                    .links()
+                    .observe(&witchat_ble::LinkKey { id: id.clone(), generation }, std::time::Instant::now());
                 send(evt_tx, UiEvent::LinkLost(id));
                 // Phones list us as soon as they hear an announce; do not
                 // make a returning peer wait for the 15 s timer.
@@ -517,35 +518,36 @@ impl Worker {
             }
             BleEvent::Error(err) => send(evt_tx, UiEvent::Error(err)),
             BleEvent::NeedsReset(hint) => send(evt_tx, UiEvent::NeedsReset(hint)),
-            BleEvent::Frame { from, data } => {
+            BleEvent::Frame { from, generation, data } => {
                 self.diag.frame_in(&from, data.len());
                 if let Some(peer) = self.router.direct_announcer(&data) {
-                    self.bind_link(&from, &peer.hex);
+                    self.bind_link(&from, generation, &peer.hex);
                 }
                 self.router.link_degree = self.out.links().degree();
                 let ingest = self.router.ingest(&data);
-                self.apply_ingest_from(ingest, Some(&from));
+                let ingress = self.out.relay_ingress(&from, generation);
+                self.apply_ingest_from(ingest, Some(ingress));
             }
         }
     }
 
-    fn bind_link(&mut self, link: &str, peer: &str) {
+    fn bind_link(&mut self, link: &str, generation: Option<u64>, peer: &str) {
+        let Some(generation) = generation else { return };
         let (first, retire, bound) = {
             let mut links = self.out.links();
             let first = links.peer_of(link).is_none();
-            let retire = links.bind(link, peer);
+            let retire = links.bind_current(link, generation, peer);
             (first, retire, links.peer_of(link).is_some())
         };
         if first && bound {
             tracing::info!(link = %link, peer = %peer, "BLE link bound to peer");
         }
         let Some(central) = self.out.central().cloned() else { return };
-        for old in retire {
-            self.out.links().down(&old);
+        for (old, replacement) in retire {
             self.diag.retired_links += 1;
             let central = central.clone();
             tokio::spawn(async move {
-                central.retire_duplicate(&old).await;
+                central.retire_duplicate_if_current(&old, &replacement).await;
             });
         }
     }

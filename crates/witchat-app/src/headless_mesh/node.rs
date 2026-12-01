@@ -84,22 +84,26 @@ impl<S: HeadlessRadio> Node<S> {
 
     fn cancel_relay(&mut self, key: &str) {
         if self.pending_relays.remove(key).is_some() {
+            self.relay_order.retain(|queued| queued != key);
             self.stats.relay_cancelled += 1;
         }
     }
 
-    fn schedule_relay(&mut self, packet: Packet, ingress: &str) {
+    fn schedule_relay(&mut self, packet: Packet, link: &str, generation: Option<u64>) {
         let range = relay_policy::relay_delay_ms(&packet, self.router.link_degree);
         let delay = rand::thread_rng().gen_range(range);
         let key = MeshRouter::dedup_key(&packet);
+        if self.pending_relays.contains_key(&key) {
+            return;
+        }
         if self.pending_relays.len() >= MAX_PENDING_RELAYS {
-            let oldest = self.pending_relays.iter().min_by_key(|(_, (_, _, at))| *at).map(|(k, _)| k.clone());
-            if let Some(oldest) = oldest {
+            if let Some(oldest) = self.relay_order.front().cloned() {
                 self.cancel_relay(&oldest);
             }
         }
+        self.relay_order.push_back(key.clone());
         let due = tokio::time::Instant::now() + Duration::from_millis(delay);
-        self.pending_relays.insert(key, (packet, ingress.to_string(), due));
+        self.pending_relays.insert(key, (packet, self.out.relay_ingress(link, generation), due));
         self.stats.relay_scheduled += 1;
     }
 
@@ -109,60 +113,74 @@ impl<S: HeadlessRadio> Node<S> {
             if *due > now {
                 return true;
             }
-            self.out.relay(packet, ingress);
+            self.out.relay_from(packet, ingress.clone());
             false
         });
+        self.relay_order.retain(|key| self.pending_relays.contains_key(key));
     }
 
-    fn bind_link(&mut self, link: &str, peer: &str) {
-        let retire = {
-            let mut links = self.out.links();
-            if links.peer_of(link) == Some(peer) || !links.views().iter().any(|view| view.id == link) {
-                return;
-            }
-            links.bind(link, peer)
-        };
-        let central = self.out.central().cloned();
-        for old in retire {
-            self.out.links().down(&old);
-            if let Some(central) = &central {
+    fn bind_link(&mut self, link: &str, generation: Option<u64>, peer: &str) {
+        let Some(generation) = generation else { return };
+        let retire = self.out.links().bind_current(link, generation, peer);
+        if let Some(central) = self.out.central().cloned() {
+            for (old, replacement) in retire {
                 let central = central.clone();
-                let old = old.clone();
                 tokio::spawn(async move {
-                    central.retire(&old).await;
+                    central.retire(&old, &replacement).await;
                 });
             }
         }
+        // The radio's successful retirement emits a disconnect; never remove
+        // the old link optimistically before checking both generations.
         self.radio_state();
     }
 
-    fn sync_links(&self, known: &[String], reset_bindings: bool) {
-        let mut links = self.out.links();
-        if reset_bindings {
-            *links = Default::default();
-        }
-        let retired: Vec<_> = links
-            .views()
-            .iter()
-            .filter(|view| !known.iter().any(|id| id == view.id))
-            .map(|view| view.id.to_string())
-            .collect();
-        for id in retired {
-            links.down(&id);
-        }
-        for id in known {
-            if !links.views().iter().any(|view| view.id == id) {
-                links.up(id, Instant::now());
+    fn sync_links(&mut self, known: &[(LinkKey, Instant)]) {
+        let added = {
+            let mut links = self.out.links();
+            let retired: Vec<_> = links
+                .views()
+                .iter()
+                .filter(|view| !known.iter().any(|(key, _)| key.id == view.id))
+                .map(|view| view.id.to_string())
+                .collect();
+            for id in retired {
+                links.down(&id);
             }
+            let mut added = false;
+            for (key, since) in known {
+                added |= links.observe(key, *since);
+            }
+            added
+        };
+        if added {
+            self.send_announce();
+            self.out.flush_spool();
+        }
+    }
+
+    pub(super) async fn refresh_live_links(&mut self) {
+        if let Some(radio) = self.out.central() {
+            let snapshot = tokio::select! {
+                biased;
+                _ = self.evt_tx.stop.wait() => return,
+                snapshot = radio.snapshot() => snapshot,
+            };
+            self.sync_links(&snapshot.writable);
+            self.radio_state();
         }
     }
 
     pub(super) async fn recover_lagged_state(&mut self) {
         let snapshot = match self.out.central() {
-            Some(radio) => radio.snapshot().await,
+            Some(radio) => tokio::select! {
+                biased;
+                _ = self.evt_tx.stop.wait() => return,
+                snapshot = radio.snapshot() => snapshot,
+            },
             None => RadioSnapshot::default(),
         };
-        self.sync_links(&snapshot.writable, true);
+        self.sync_links(&snapshot.writable);
         let (ready, detail) = snapshot.scan_status.unwrap_or_else(|| (false, "BLE state unavailable".into()));
         self.ready = ready;
         self.reason = (!ready).then_some(detail);
@@ -188,20 +206,8 @@ impl<S: HeadlessRadio> Node<S> {
                 self.radio_state();
             }
             BleEvent::PeerFound { .. } => {}
-            BleEvent::Report(report) => {
-                let ids: Vec<_> = report.links.into_iter().map(|link| link.id).collect();
-                self.sync_links(&ids, false);
-            }
-            BleEvent::Connected { id, .. } => {
-                self.out.links().up(&id, Instant::now());
-                self.send_announce();
-                self.out.flush_spool();
-                self.radio_state();
-            }
-            BleEvent::Disconnected(id) => {
-                self.out.links().down(&id);
-                self.radio_state();
-            }
+            BleEvent::Report(_) => {} // handled by a fresh snapshot in run_node
+            BleEvent::Connected { .. } | BleEvent::Disconnected(_) => {} // reconciled by run_node
             BleEvent::Error(err) => {
                 self.reason = Some(err);
                 self.radio_state();
@@ -210,27 +216,29 @@ impl<S: HeadlessRadio> Node<S> {
                 self.reason = Some(hint);
                 self.radio_state();
             }
-            BleEvent::Frame { from, data } => self.on_frame(&from, &data),
+            BleEvent::Frame { from, generation, data } => self.on_frame(&from, generation, &data),
         }
     }
 
-    fn on_frame(&mut self, from: &str, data: &[u8]) {
+    fn on_frame(&mut self, from: &str, generation: Option<u64>, data: &[u8]) {
         self.stats.frames_in += 1;
         let Some(packet) = Packet::decode(data) else { return };
         if let Some(peer) = self.router.direct_announcer_packet(&packet) {
-            self.bind_link(from, &peer.hex);
+            self.bind_link(from, generation, &peer.hex);
         }
         self.router.link_degree = self.out.links().degree();
         let mut ingest = self.router.ingest_packet(packet);
         if let Some(key) = ingest.duplicate.take() {
             self.stats.dedup_drops += 1;
-            self.cancel_relay(&key);
+            if self.router.link_degree > relay_policy::CANCEL_ABOVE_DEGREE {
+                self.cancel_relay(&key);
+            }
         }
         for packet in ingest.outbox.drain(..) {
             self.out.send(&packet);
         }
         if let Some(relay) = ingest.relay.take() {
-            self.schedule_relay(relay, from);
+            self.schedule_relay(relay, from, generation);
         }
         for event in ingest.events {
             if let (MeshEvent::PublicMessage(line), Some(evidence)) = (event, ingest.public_message.take()) {
@@ -268,6 +276,9 @@ impl<S: HeadlessRadio> Node<S> {
     }
 
     pub(super) fn handle_line(&mut self, raw: &str) {
+        if self.evt_tx.stop.output_failed() {
+            return;
+        }
         if raw.len() > MAX_LINE_BYTES {
             self.error(None, "line too long");
             return;
@@ -276,14 +287,14 @@ impl<S: HeadlessRadio> Node<S> {
             self.error(None, "malformed json");
             return;
         };
+        let request_id = value.get("request_id").and_then(Value::as_str).map(str::to_string);
         match value.get("v").and_then(Value::as_u64) {
             Some(version) if version == PROTOCOL_VERSION as u64 => {}
             _ => {
-                self.error(None, "unsupported protocol version (expected 1)");
+                self.error(request_id.as_deref(), "unsupported protocol version (expected 1)");
                 return;
             }
         }
-        let request_id = value.get("request_id").and_then(Value::as_str).map(str::to_string);
         match value.get("type").and_then(Value::as_str).unwrap_or("") {
             "send_public" => self.send_public(request_id, &value),
             "radio_state" => self.radio_state(),
@@ -297,6 +308,11 @@ impl<S: HeadlessRadio> Node<S> {
             self.error(None, "send_public requires a string request_id");
             return;
         };
+        if self.pending_sends.contains_key(&request_id) {
+            self.stats.sends_refused += 1;
+            self.error(Some(&request_id), "request_id is already in flight");
+            return;
+        }
         let Some(text) = value.get("text").and_then(Value::as_str) else {
             self.error(Some(&request_id), "send_public requires a string text");
             return;
@@ -316,34 +332,41 @@ impl<S: HeadlessRadio> Node<S> {
             self.send_result(&request_id, "overflow", None, None, json!({"detail": "too many sends in flight"}));
             return;
         }
-        if self.pending_sends.contains_key(&request_id) {
-            self.stats.sends_refused += 1;
-            self.error(Some(&request_id), "request_id is already in flight");
-            return;
-        }
         let timestamp = witchat_protocol::packet::now_millis().max(self.last_public_timestamp.saturating_add(1));
         let Some(packet) = self.router.build_public_message_at(text, timestamp) else {
             self.error(Some(&request_id), "could not build the public message packet");
             return;
         };
         let key = message_key(&hexutil::encode(&packet.sender_id), packet.timestamp, text);
-        let rx = match self.out.send_tracked(&packet) {
-            Ok(rx) => rx,
-            Err(error) => {
-                self.stats.sends_refused += 1;
-                let (state, detail) = match error {
-                    QueueError::NoRadio => ("no_radio", "no radio attached"),
-                    QueueError::Full => ("overflow", "outbound queue is full"),
-                    QueueError::Closed => ("no_radio", "outbound worker has stopped"),
-                };
-                self.send_result(&request_id, state, None, None, json!({"detail": detail}));
-                return;
-            }
+        let admission = self.evt_tx.admit(|| {
+            let queued = self.out.send_tracked(&packet);
+            let line = match &queued {
+                Ok(_) => json!({"state": "queued", "key": key}),
+                Err(error) => {
+                    let (state, detail) = match error {
+                        QueueError::NoRadio => ("no_radio", "no radio attached"),
+                        QueueError::Full => ("overflow", "outbound queue is full"),
+                        QueueError::Closed => ("no_radio", "outbound worker has stopped"),
+                    };
+                    json!({"state": state, "key": null, "detail": detail})
+                }
+            };
+            let mut line = line;
+            line["v"] = json!(PROTOCOL_VERSION);
+            line["type"] = json!("send_result");
+            line["request_id"] = json!(request_id);
+            line["frames"] = Value::Null;
+            line["links"] = Value::Null;
+            (line.to_string(), queued)
+        });
+        let Some(admission) = admission else { return };
+        let Ok(rx) = admission else {
+            self.stats.sends_refused += 1;
+            return;
         };
         self.last_public_timestamp = timestamp;
         self.stats.sends_admitted += 1;
         self.pending_sends.insert(request_id.clone(), PendingSend { key: key.clone(), packet });
-        self.send_result(&request_id, "queued", Some(&key), None, json!({}));
         let results = self.results_tx.clone();
         tokio::spawn(async move {
             let outcome = rx.await.ok();
@@ -368,6 +391,11 @@ impl<S: HeadlessRadio> Node<S> {
             // A failed or uncertain send remains the parent's decision. Do
             // not publish it later in response to a sync request.
             self.router.remember_public(&packet);
+            for frame in &outcome.repair_frames {
+                if let Some(fragment) = Packet::decode(frame) {
+                    self.router.remember_public(&fragment);
+                }
+            }
             self.stats.sends_sent_local += 1;
             self.send_result(&request_id, "sent_local", Some(&key), Some(&outcome), json!({}));
         } else if outcome.partial() {
@@ -381,7 +409,15 @@ impl<S: HeadlessRadio> Node<S> {
             );
         } else {
             self.stats.sends_no_link += 1;
-            self.send_result(&request_id, "no_link", Some(&key), Some(&outcome), json!({}));
+            self.send_result(
+                &request_id,
+                "no_link",
+                Some(&key),
+                Some(&outcome),
+                json!({
+                    "detail": "no eligible writer accepted a frame (connection, capacity, or generation changed)"
+                }),
+            );
         }
     }
 
@@ -392,8 +428,13 @@ impl<S: HeadlessRadio> Node<S> {
     ) {
         self.stats.relay_cancelled += self.pending_relays.len();
         self.pending_relays.clear();
-        let deadline = tokio::time::Instant::now() + STOP_WAIT;
-        let _ = tokio::time::timeout(SEND_DRAIN, async {
+        self.relay_order.clear();
+        let started_at = self.evt_tx.stop.started_at().map_or_else(tokio::time::Instant::now, Into::into);
+        let deadline = started_at + STOP_WAIT;
+        // Retiring the scheduler must not consume the whole native cleanup budget.
+        let worker_deadline = deadline - Duration::from_millis(500);
+        let drain_deadline = (tokio::time::Instant::now() + SEND_DRAIN).min(worker_deadline);
+        let _ = tokio::time::timeout_at(drain_deadline, async {
             while !self.pending_sends.is_empty() {
                 let Some((request_id, outcome)) = results.recv().await else { break };
                 self.on_send_result(request_id, outcome);
@@ -405,20 +446,21 @@ impl<S: HeadlessRadio> Node<S> {
         for request_id in pending {
             self.on_send_result(request_id, None);
         }
-        self.out.stop();
-        let mut released = self.out.central().is_none();
-        let mut os_held = Vec::new();
+        let _ = tokio::time::timeout_at(worker_deadline, self.out.stop()).await;
+        let no_radio = self.out.central().is_none();
+        let mut report =
+            ShutdownReport { radio_released: no_radio, os_held_links: Vec::new(), os_held_links_known: false };
         if let Some(radio) = self.out.central().cloned() {
-            if let Ok(held) = tokio::time::timeout_at(deadline, radio.release()).await {
-                released = true;
-                os_held = held;
+            if let Ok(release) = tokio::time::timeout_at(deadline, radio.release()).await {
+                report = release;
             }
         }
         self.emit(json!({
             "type": "goodbye",
             "reason": reason.as_str(),
-            "radio_released": released,
-            "os_held_links": os_held,
+            "radio_released": report.radio_released,
+            "os_held_links": report.os_held_links,
+            "os_held_links_known": report.os_held_links_known,
         }));
     }
 }

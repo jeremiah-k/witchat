@@ -5,11 +5,11 @@ async fn announce_binding_updates_neighbor_count_immediately() {
     let mut h = harness(&[LINK_OUT, LINK_IN]).await;
     h.wait_for("radio_state").await;
     for link in [LINK_OUT, LINK_IN] {
-        h.radio.send_event(BleEvent::Connected { id: link.into(), name: "peer".into() });
+        h.radio.send_event(BleEvent::Connected { id: link.into(), name: "peer".into(), generation: 1 });
     }
     h.wait_for_matching("radio_state", |v| v["links"] == 2 && v["neighbors"] == 2).await;
     for link in [LINK_OUT, LINK_IN] {
-        h.radio.send_event(BleEvent::Frame { from: link.into(), data: h.node.announce_frame() });
+        h.radio.send_event(BleEvent::Frame { from: link.into(), generation: None, data: h.node.announce_frame() });
     }
     h.wait_for_matching("radio_state", |v| v["links"] == 2 && v["neighbors"] == 1).await;
     h.stop().await;
@@ -19,16 +19,22 @@ async fn announce_binding_updates_neighbor_count_immediately() {
 async fn lag_discards_stale_links_when_no_snapshot_is_available() {
     let mut h = harness(&[LINK_OUT]).await;
     h.wait_for("radio_state").await;
-    h.radio.send_event(BleEvent::Connected { id: LINK_OUT.into(), name: "peer".into() });
+    h.radio.send_event(BleEvent::Connected { id: LINK_OUT.into(), name: "peer".into(), generation: 1 });
     h.wait_for_matching("radio_state", |v| v["links"] == 1).await;
     h.radio.send_event(BleEvent::Disconnected(LINK_OUT.into()));
     for _ in 0..128 {
         h.radio.send_event(BleEvent::PeerFound { id: "peer".into(), name: "peer".into() });
     }
+    // A stale link-up notification is retained, although the live snapshot
+    // says no writable links exist. The following error is a FIFO checkpoint.
+    let _ = h.radio.events_tx.send(BleEvent::Connected { id: LINK_OUT.into(), name: "stale".into(), generation: 1 });
+    h.radio.send_event(BleEvent::Error("retained checkpoint".into()));
     let state = h.wait_for_matching("radio_state", |v| v["stats"]["channel_lagged"].as_u64().unwrap() > 0).await;
     assert_eq!(state["links"], 0);
     assert_eq!(state["ready"], false);
     assert_eq!(state["reason"], "BLE state unavailable");
+    let checkpoint = h.wait_for_matching("radio_state", |v| v["reason"] == "retained checkpoint").await;
+    assert_eq!(checkpoint["links"], 0);
     h.stop().await;
 }
 
@@ -93,6 +99,95 @@ fn process_stays_alive_past_the_former_shutdown_budget() {
 }
 
 #[tokio::test]
+async fn goodbye_keeps_census_uncertainty_separate_from_radio_release() {
+    for (released, known) in [(true, false), (false, true)] {
+        let mut h = harness(&[LINK_OUT]).await;
+        h.wait_for("radio_state").await;
+        h.radio.state.lock().unwrap().release_report = Some(ShutdownReport {
+            radio_released: released,
+            os_held_links: vec!["AA:BB:CC:DD:EE:FF".into()],
+            os_held_links_known: known,
+        });
+        h.line(r#"{"v":1,"type":"shutdown"}"#).await;
+        let goodbye = h.wait_for("goodbye").await;
+        assert_eq!(goodbye["radio_released"], released);
+        assert_eq!(goodbye["os_held_links_known"], known);
+        assert_eq!(goodbye["os_held_links"], json!(["AA:BB:CC:DD:EE:FF"]));
+        h.finish().await;
+    }
+}
+
+#[test]
+fn finite_input_is_processed_before_eof_goodbye() {
+    use std::io::{Cursor, Write};
+    #[derive(Clone, Default)]
+    struct Output(Arc<std::sync::Mutex<Vec<u8>>>);
+    impl Write for Output {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let output = Output::default();
+    process::run_with(
+        Cursor::new(b"{\"v\":0,\"type\":\"radio_state\"}\n"),
+        output.clone(),
+        |commands, events| async move {
+            run_node(
+                Identity::generate("headless-test"),
+                RadioStartup { ready: false, advertising: false, reason: None, advertising_error: None },
+                None::<Arc<FakeRadio>>,
+                None,
+                commands,
+                events,
+            )
+            .await;
+            Ok(())
+        },
+    )
+    .unwrap();
+    let data = output.0.lock().unwrap();
+    let events: Vec<Value> =
+        std::str::from_utf8(&data).unwrap().lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    let error = events.iter().position(|v| v["type"] == "error").expect("queued input error");
+    let goodbye = events.iter().position(|v| v["type"] == "goodbye").expect("EOF goodbye");
+    assert!(error < goodbye);
+}
+
+#[tokio::test]
+async fn eof_does_not_admit_buffered_public_sends_after_stdout_fails() {
+    let radio = Arc::new(FakeRadio::new(&[LINK_OUT]));
+    let (commands, input) = mpsc::channel(1);
+    commands
+        .try_send(CommandLine::Text(
+            r#"{"v":1,"type":"send_public","request_id":"unsendable","text":"buffered"}"#.into(),
+        ))
+        .unwrap();
+    drop(commands);
+    let (output, mut events) = ProtocolOutput::for_test();
+    output.stop.request(ShutdownReason::Eof);
+    output.stop.request(ShutdownReason::OutputFailed);
+    let reason = run_node(
+        Identity::generate("headless-test"),
+        RadioStartup { ready: true, advertising: false, reason: None, advertising_error: None },
+        Some(radio.clone()),
+        None,
+        input,
+        output,
+    )
+    .await;
+    assert_eq!(reason, ShutdownReason::Eof);
+    assert_eq!(radio.message_frames(), 0);
+    assert!(radio.state.lock().unwrap().released);
+    while let Some(line) = events.recv().await {
+        assert_ne!(serde_json::from_str::<Value>(&line).unwrap()["type"], "send_result");
+    }
+}
+
+#[tokio::test]
 async fn shutdown_command_releases_the_radio_within_bounds() {
     let mut h = harness(&[LINK_OUT]).await;
     h.wait_for("radio_state").await;
@@ -100,6 +195,7 @@ async fn shutdown_command_releases_the_radio_within_bounds() {
     let goodbye = h.wait_for("goodbye").await;
     assert_eq!(goodbye["reason"], "requested");
     assert_eq!(goodbye["radio_released"], true);
+    assert_eq!(goodbye["os_held_links_known"], true);
     assert!(h.radio.released());
     let report = h.finish().await;
     assert_eq!(report, ShutdownReason::Requested);
@@ -130,12 +226,19 @@ async fn interrupt_shuts_down_cleanly() {
     ));
     let _ = cmd_tx;
     // hello and the first radio_state arrive before the interrupt.
-    for _ in 0..2 {
-        let line = evt_rx.recv().await.unwrap();
-        let _: Value = serde_json::from_str(&line).unwrap();
-    }
+    tokio::time::timeout(Duration::from_secs(5), async {
+        for _ in 0..2 {
+            let line = evt_rx.recv().await.unwrap();
+            let _: Value = serde_json::from_str(&line).unwrap();
+        }
+    })
+    .await
+    .expect("startup events timed out");
     stop.request(ShutdownReason::Interrupt);
-    let report = task.await.unwrap();
+    let report = tokio::time::timeout(STOP_WAIT + Duration::from_secs(2), task)
+        .await
+        .expect("interrupt shutdown timed out")
+        .unwrap();
     assert_eq!(report, ShutdownReason::Interrupt);
     let mut drain = evt_rx;
     loop {

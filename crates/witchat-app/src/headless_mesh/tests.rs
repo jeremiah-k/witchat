@@ -27,6 +27,10 @@ struct FakeState {
     /// whose frames split across two links.
     alternate: Option<(Vec<String>, Vec<String>)>,
     released: bool,
+    release_report: Option<ShutdownReport>,
+    observed_links: Vec<(LinkKey, Instant)>,
+    scan_status: Option<(bool, String)>,
+    next_generation: u64,
 }
 
 impl FakeRadio {
@@ -66,7 +70,28 @@ impl FakeRadio {
         self.events_tx.subscribe()
     }
 
-    fn send_event(&self, event: BleEvent) {
+    fn send_event(&self, mut event: BleEvent) {
+        let mut state = self.state.lock().unwrap();
+        match &mut event {
+            BleEvent::Connected { id, .. } => {
+                state.next_generation += 1;
+                let generation = state.next_generation;
+                state.observed_links.retain(|(key, _)| key.id != *id);
+                state.observed_links.push((LinkKey { id: id.clone(), generation }, Instant::now()));
+            }
+            BleEvent::Disconnected(id) => state.observed_links.retain(|(key, _)| key.id != *id),
+            BleEvent::Radio { ready, detail } => {
+                state.scan_status = Some((*ready, detail.clone()));
+                if !*ready {
+                    state.observed_links.clear();
+                }
+            }
+            BleEvent::Frame { from, generation, .. } if generation.is_none() => {
+                *generation =
+                    state.observed_links.iter().find(|(key, _)| key.id == *from).map(|(key, _)| key.generation);
+            }
+            _ => {}
+        }
         let _ = self.events_tx.send(event);
     }
 
@@ -108,11 +133,16 @@ impl FakeRadio {
 }
 
 impl FrameSink for FakeRadio {
-    async fn broadcast(&self, frame: &[u8], skip: &[String]) -> usize {
+    async fn broadcast(&self, frame: &[u8], skip: &[String], _targets: Option<&[LinkKey]>) -> usize {
         self.write(frame, skip).await.len()
     }
 
-    async fn broadcast_tracked(&self, frame: &[u8], skip: &[String]) -> Vec<witchat_ble::LinkHandoff> {
+    async fn broadcast_tracked(
+        &self,
+        frame: &[u8],
+        skip: &[String],
+        _targets: Option<&[LinkKey]>,
+    ) -> Vec<witchat_ble::LinkHandoff> {
         self.write(frame, skip)
             .await
             .into_iter()
@@ -127,15 +157,21 @@ impl FrameSink for FakeRadio {
 
 impl HeadlessRadio for FakeRadio {
     async fn snapshot(&self) -> RadioSnapshot {
-        RadioSnapshot::default()
+        let state = self.state.lock().unwrap();
+        RadioSnapshot { writable: state.observed_links.clone(), scan_status: state.scan_status.clone() }
     }
 
-    async fn release(&self) -> Vec<String> {
-        self.state.lock().unwrap().released = true;
-        Vec::new()
+    async fn release(&self) -> ShutdownReport {
+        let mut state = self.state.lock().unwrap();
+        state.released = true;
+        state.release_report.take().unwrap_or(ShutdownReport {
+            radio_released: true,
+            os_held_links: Vec::new(),
+            os_held_links_known: true,
+        })
     }
 
-    async fn retire(&self, _id: &str) -> bool {
+    async fn retire(&self, _old: &LinkKey, _replacement: &LinkKey) -> bool {
         false
     }
 }
@@ -217,7 +253,7 @@ impl Harness {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         loop {
             assert!(tokio::time::Instant::now() < deadline, "timed out waiting for a {kind} event");
-            let line = tokio::time::timeout(Duration::from_secs(5), self.evt_rx.recv())
+            let line = tokio::time::timeout_at(deadline, self.evt_rx.recv())
                 .await
                 .expect("timed out")
                 .expect("event channel closed");
@@ -231,14 +267,14 @@ impl Harness {
 
     /// Announce the peer, then feed it a frame from its link.
     async fn connect_peer(&mut self) {
-        self.radio.send_event(BleEvent::Connected { id: LINK_IN.to_string(), name: "phone".into() });
+        self.radio.send_event(BleEvent::Connected { id: LINK_IN.to_string(), name: "phone".into(), generation: 1 });
         let announce = self.node.announce_frame();
-        self.radio.send_event(BleEvent::Frame { from: LINK_IN.to_string(), data: announce });
+        self.radio.send_event(BleEvent::Frame { from: LINK_IN.to_string(), generation: None, data: announce });
         self.wait_for_matching("radio_state", |v| v["neighbors"].as_u64().unwrap_or(0) >= 1).await;
     }
 
     async fn feed_message(&mut self, frame: Vec<u8>) {
-        self.radio.send_event(BleEvent::Frame { from: LINK_IN.to_string(), data: frame });
+        self.radio.send_event(BleEvent::Frame { from: LINK_IN.to_string(), generation: None, data: frame });
     }
 
     /// End stdin (EOF) and join the node task.
@@ -246,7 +282,10 @@ impl Harness {
         self.cmd_tx = mpsc::channel(1).0; // replacing the field drops the real sender
         drop(self.cmd_tx);
         let task = self.task.take().expect("task");
-        let report = task.await.expect("node task");
+        let report = tokio::time::timeout(STOP_WAIT + Duration::from_secs(2), task)
+            .await
+            .expect("EOF shutdown timed out")
+            .expect("node task");
         let _ = self.evt_rx.try_recv();
         report
     }
@@ -254,7 +293,10 @@ impl Harness {
     /// Join the node task without ending stdin (after a shutdown command).
     async fn finish(mut self) -> ShutdownReason {
         let task = self.task.take().expect("task");
-        task.await.expect("node task")
+        tokio::time::timeout(STOP_WAIT + Duration::from_secs(2), task)
+            .await
+            .expect("requested shutdown timed out")
+            .expect("node task")
     }
 }
 
@@ -326,8 +368,16 @@ async fn the_key_survives_hops_and_reconnects() {
     let mut h2 = harness(&[LINK_OUT]).await;
     h2.connect_peer().await;
     let relayed = h.node.message("mesh text", 1_700_000_000_000, DEFAULT_TTL - 1, false);
-    h2.feed_message(relayed).await;
+    let second_ingress = "in:CC";
+    h2.radio.send_event(BleEvent::Connected { id: second_ingress.into(), name: "other phone".into(), generation: 1 });
+    h2.radio.send_event(BleEvent::Frame {
+        from: second_ingress.into(),
+        generation: None,
+        data: h.node.announce_frame(),
+    });
+    h2.radio.send_event(BleEvent::Frame { from: second_ingress.into(), generation: None, data: relayed });
     let relayed_event = h2.wait_for("message").await;
+    assert_ne!(relayed_event["ingress"], direct["ingress"]);
     assert_eq!(relayed_event["key"].as_str().unwrap(), direct_key, "the key ignores TTL and link");
     h2.stop().await;
     h.stop().await;
@@ -371,10 +421,15 @@ async fn fragmented_messages_reassemble_to_one_stable_key() {
     }
     let event = h.wait_for("message").await;
     assert_eq!(text_of(&event), body);
-    // The key matches what an unfragmented copy of the same body gets.
-    let expected = message_key(event["peer_id"].as_str().unwrap(), event["timestamp_ms"].as_u64().unwrap(), &body);
-    assert_eq!(event["key"].as_str().unwrap(), expected);
-    let _ = full;
+    // Use a fresh receiver so deduplication cannot mask the direct path.
+    let mut direct = harness(&[LINK_OUT]).await;
+    direct.radio.send_event(BleEvent::Connected { id: LINK_IN.into(), name: "phone".into(), generation: 1 });
+    direct.radio.send_event(BleEvent::Frame { from: LINK_IN.into(), generation: None, data: h.node.announce_frame() });
+    direct.feed_message(full).await;
+    let direct_event = direct.wait_for("message").await;
+    assert_eq!(text_of(&direct_event), body);
+    assert_eq!(event["key"], direct_event["key"]);
+    direct.stop().await;
     h.stop().await;
 }
 

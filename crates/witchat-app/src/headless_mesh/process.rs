@@ -2,13 +2,13 @@ use super::{ShutdownReason, MAX_LINE_BYTES, STOP_WAIT};
 use anyhow::{Context, Result};
 use std::future::Future;
 use std::io::{self, BufRead, Write};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc as sync, Arc};
+use std::sync::{mpsc as sync, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch};
 
 const COMMAND_BACKLOG: usize = 32;
+const COMMAND_ADMISSION_WAIT: Duration = Duration::from_secs(2);
 const OUTPUT_BACKLOG: usize = 128;
 const SHUTDOWN_SLACK: Duration = Duration::from_secs(1);
 
@@ -31,35 +31,47 @@ enum Lifecycle {
 
 #[derive(Clone)]
 pub(super) struct Stop {
-    reason: watch::Sender<Option<ShutdownReason>>,
+    reason: watch::Sender<Option<(ShutdownReason, Instant)>>,
     notices: sync::Sender<Lifecycle>,
-    output_failed: Arc<AtomicBool>,
+    output_failed: Arc<Mutex<bool>>,
 }
 
 impl Stop {
     pub(super) fn request(&self, reason: ShutdownReason) {
+        self.request_at(reason, Instant::now());
+    }
+
+    fn request_at(&self, reason: ShutdownReason, began: Instant) {
         if reason == ShutdownReason::OutputFailed {
-            self.output_failed.store(true, Ordering::Relaxed);
+            *self.output_failed.lock().unwrap_or_else(|p| p.into_inner()) = true;
         }
         if self.reason.send_if_modified(|current| {
             if current.is_some() {
                 return false;
             }
-            *current = Some(reason);
+            *current = Some((reason, began));
             true
         }) {
-            let _ = self.notices.send(Lifecycle::Stopping(Instant::now()));
+            let _ = self.notices.send(Lifecycle::Stopping(began));
         }
     }
 
     pub(super) fn reason(&self) -> Option<ShutdownReason> {
-        *self.reason.borrow()
+        self.reason.borrow().map(|(reason, _)| reason)
+    }
+
+    pub(super) fn started_at(&self) -> Option<Instant> {
+        self.reason.borrow().map(|(_, began)| began)
+    }
+
+    pub(super) fn output_failed(&self) -> bool {
+        *self.output_failed.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     pub(super) async fn wait(&self) -> ShutdownReason {
         let mut changes = self.reason.subscribe();
         loop {
-            if let Some(reason) = *changes.borrow_and_update() {
+            if let Some((reason, _)) = *changes.borrow_and_update() {
                 return reason;
             }
             let _ = changes.changed().await;
@@ -78,6 +90,23 @@ impl ProtocolOutput {
         if self.lines.try_send(line).is_err() {
             self.stop.request(ShutdownReason::OutputFailed);
         }
+    }
+
+    /// Reserve a protocol record before accepting work, serialized with output failure.
+    pub(super) fn admit<T>(&self, accept: impl FnOnce() -> (String, T)) -> Option<T> {
+        let mut failed = self.stop.output_failed.lock().unwrap_or_else(|p| p.into_inner());
+        if *failed {
+            return None;
+        }
+        let Ok(slot) = self.lines.try_reserve() else {
+            *failed = true;
+            drop(failed);
+            self.stop.request(ShutdownReason::OutputFailed);
+            return None;
+        };
+        let (line, value) = accept();
+        slot.send(line);
+        Some(value)
     }
 
     #[cfg(test)]
@@ -160,8 +189,39 @@ pub(super) fn run_with<F: Future<Output = Result<()>>>(
     thread::Builder::new().name("headless-in".into()).spawn(move || loop {
         match read_command(&mut input) {
             Ok(Some(line)) if !cmd_tx.is_closed() => {
-                if cmd_tx.blocking_send(line).is_err() {
-                    return;
+                // Start the process-wide deadline even if native startup is
+                // stalled. Only a valid versioned shutdown command owns it.
+                if let CommandLine::Text(raw) = &line {
+                    if let Ok(value) = serde_json::from_str::<serde_json::Value>(raw) {
+                        if value.get("v").and_then(|v| v.as_u64()) == Some(super::PROTOCOL_VERSION as u64)
+                            && value.get("type").and_then(|v| v.as_str()) == Some("shutdown")
+                        {
+                            input_stop.request(ShutdownReason::Requested);
+                            return;
+                        }
+                    }
+                }
+                // Preserve FIFO backpressure, but do not let a stalled worker
+                // hide EOF or shutdown forever behind a full queue.
+                let began = Instant::now();
+                let deadline = began + COMMAND_ADMISSION_WAIT;
+                let mut pending = line;
+                loop {
+                    match cmd_tx.try_send(pending) {
+                        Ok(()) => break,
+                        Err(mpsc::error::TrySendError::Closed(_)) => return,
+                        Err(mpsc::error::TrySendError::Full(line)) => {
+                            if input_stop.reason().is_some() {
+                                return;
+                            }
+                            if Instant::now() >= deadline {
+                                input_stop.request_at(ShutdownReason::InputFailed, began);
+                                return;
+                            }
+                            pending = line;
+                            thread::sleep(Duration::from_millis(5));
+                        }
+                    }
                 }
             }
             Ok(Some(_)) => return,
@@ -216,14 +276,29 @@ pub(super) fn run_with<F: Future<Output = Result<()>>>(
     printer.join().map_err(|_| anyhow::anyhow!("headless output panicked"))?;
     worker_result.expect("worker reported completion")?;
     printer_result.expect("printer reported completion").context("headless output failed")?;
-    anyhow::ensure!(!stop.output_failed.load(Ordering::Relaxed), "headless output unavailable");
-    anyhow::ensure!(*stop.reason.borrow() != Some(ShutdownReason::InputFailed), "headless input failed");
+    anyhow::ensure!(!stop.output_failed(), "headless output unavailable");
+    anyhow::ensure!(stop.reason() != Some(ShutdownReason::InputFailed), "headless input failed");
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_or_full_stdout_refuses_admission_before_starting_work() {
+        let (output, mut lines) = ProtocolOutput::for_test();
+        assert_eq!(output.admit(|| ("queued".into(), 7)), Some(7));
+        assert_eq!(lines.try_recv().unwrap(), "queued");
+        for _ in 0..OUTPUT_BACKLOG {
+            output.send("event".into());
+        }
+        assert_eq!(output.admit(|| -> (String, ()) { panic!("unreportable admission") }), None);
+        assert!(output.stop.output_failed());
+        assert_eq!(output.stop.reason(), Some(ShutdownReason::OutputFailed));
+        assert_eq!(lines.try_recv().unwrap(), "event");
+        assert_eq!(output.admit(|| -> (String, ()) { panic!("admission after stdout failure") }), None);
+    }
 
     #[test]
     fn oversized_and_invalid_lines_leave_the_next_command_intact() {
@@ -234,6 +309,29 @@ mod tests {
         assert!(matches!(read_command(&mut input).unwrap(), Some(CommandLine::InvalidUtf8)));
         assert!(matches!(read_command(&mut input).unwrap(), Some(CommandLine::Text(line)) if line == "{}"));
         assert!(read_command(&mut input).unwrap().is_none());
+    }
+
+    #[test]
+    fn full_command_queue_cannot_hide_shutdown_or_eof() {
+        for suffix in ["", "{\"v\":1,\"type\":\"shutdown\"}\n"] {
+            let mut input = "{}\n".repeat(COMMAND_BACKLOG + 1);
+            input.push_str(suffix);
+            let (finished, result) = sync::channel();
+            let supervisor = thread::spawn(move || {
+                let outcome =
+                    run_with(io::Cursor::new(input.into_bytes()), io::sink(), |commands, output| async move {
+                        assert_eq!(output.stop.wait().await, ShutdownReason::InputFailed);
+                        assert_eq!(commands.len(), COMMAND_BACKLOG);
+                        Ok(())
+                    });
+                let _ = finished.send(outcome);
+            });
+            let outcome =
+                result.recv_timeout(COMMAND_ADMISSION_WAIT + STOP_WAIT + SHUTDOWN_SLACK + Duration::from_secs(2));
+            let error = outcome.expect("full command queue hid shutdown").unwrap_err();
+            assert_eq!(error.to_string(), "headless input failed");
+            supervisor.join().unwrap();
+        }
     }
 
     #[test]
@@ -262,17 +360,23 @@ mod tests {
 
         let (release, wait) = sync::channel();
         let (exited, done) = sync::channel();
-        let result = run_with(
-            io::Cursor::new(Vec::new()),
-            StalledOutput { release: wait, exited },
-            |_commands, output| async move {
-                output.send("hello".into());
-                assert_eq!(output.stop.wait().await, ShutdownReason::Eof);
-                Ok(())
-            },
-        );
+        let (finished, result) = sync::channel();
+        let supervisor = thread::spawn(move || {
+            let outcome = run_with(
+                io::Cursor::new(Vec::new()),
+                StalledOutput { release: wait, exited },
+                |_commands, output| async move {
+                    output.send("hello".into());
+                    assert_eq!(output.stop.wait().await, ShutdownReason::Eof);
+                    Ok(())
+                },
+            );
+            let _ = finished.send(outcome);
+        });
+        let outcome = result.recv_timeout(STOP_WAIT + SHUTDOWN_SLACK + Duration::from_secs(2));
         let _ = release.send(());
         done.recv_timeout(Duration::from_secs(2)).unwrap();
-        assert!(result.unwrap_err().is::<ShutdownDeadline>());
+        assert!(outcome.expect("supervisor blocked on stdout").unwrap_err().is::<ShutdownDeadline>());
+        supervisor.join().unwrap();
     }
 }

@@ -26,7 +26,7 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, mpsc};
-use witchat_ble::{BleCentral, BleEvent};
+use witchat_ble::{BleCentral, BleEvent, LinkKey, ShutdownReport};
 use witchat_core::MeshRouter;
 use witchat_crypto::Identity;
 use witchat_protocol::{hexutil, Packet};
@@ -68,31 +68,31 @@ const STOP_WAIT: Duration = Duration::from_secs(3);
 /// lifecycle calls it makes directly. The real radio is [`BleCentral`];
 /// tests drive a fake.
 trait HeadlessRadio: FrameSink {
-    /// Release the radio; returns the ids the OS still holds afterwards.
-    fn release(&self) -> impl Future<Output = Vec<String>> + Send;
+    /// Release the radio and report the independent OS connection census.
+    fn release(&self) -> impl Future<Output = ShutdownReport> + Send;
     /// Read authoritative link and scan state after losing events.
     fn snapshot(&self) -> impl Future<Output = RadioSnapshot> + Send;
     /// Drop an outbound link that duplicates a newer one to the same peer.
-    fn retire(&self, id: &str) -> impl Future<Output = bool> + Send;
+    fn retire(&self, old: &LinkKey, replacement: &LinkKey) -> impl Future<Output = bool> + Send;
 }
 
 #[derive(Default)]
 struct RadioSnapshot {
     scan_status: Option<(bool, String)>,
-    writable: Vec<String>,
+    writable: Vec<(LinkKey, Instant)>,
 }
 
 impl HeadlessRadio for BleCentral {
-    async fn release(&self) -> Vec<String> {
-        BleCentral::shutdown(self).await
+    async fn release(&self) -> ShutdownReport {
+        BleCentral::shutdown_headless(self).await
     }
 
     async fn snapshot(&self) -> RadioSnapshot {
-        RadioSnapshot { scan_status: self.scan_status(), writable: self.writable_links().await }
+        RadioSnapshot { scan_status: self.scan_status(), writable: self.writable_link_snapshot().await }
     }
 
-    async fn retire(&self, id: &str) -> bool {
-        BleCentral::retire_duplicate(self, id).await
+    async fn retire(&self, old: &LinkKey, replacement: &LinkKey) -> bool {
+        BleCentral::retire_duplicate_if_current(self, old, replacement).await
     }
 }
 
@@ -167,7 +167,8 @@ struct Node<S: HeadlessRadio> {
     advertising_error: Option<String>,
     stats: HeadlessStats,
     pending_sends: HashMap<String, PendingSend>,
-    pending_relays: HashMap<String, (Packet, String, tokio::time::Instant)>,
+    pending_relays: HashMap<String, (Packet, crate::outbound::RelayIngress, tokio::time::Instant)>,
+    relay_order: VecDeque<String>,
     seen_messages: HashSet<String>,
     message_order: VecDeque<String>,
     last_public_timestamp: u64,
@@ -204,6 +205,7 @@ async fn run_node<S: HeadlessRadio>(
         stats: HeadlessStats::default(),
         pending_sends: HashMap::new(),
         pending_relays: HashMap::new(),
+        relay_order: VecDeque::new(),
         seen_messages: HashSet::new(),
         message_order: VecDeque::new(),
         last_public_timestamp: 0,
@@ -229,6 +231,7 @@ async fn run_node<S: HeadlessRadio>(
     }));
     node.radio_state();
 
+    let mut reconciling = false;
     let report = loop {
         let relay_at = node.pending_relays.values().map(|(_, _, at)| *at).min();
         tokio::select! {
@@ -253,9 +256,23 @@ async fn run_node<S: HeadlessRadio>(
                     None => std::future::pending().await,
                 }
             } => match event {
-                Ok(event) => node.on_ble(event),
+                Ok(event) => {
+                    // Retained state notifications can predate the recovery
+                    // snapshot. Reconcile against live state, but keep frames.
+                    if matches!(&event, BleEvent::Report(_) | BleEvent::Connected { .. } | BleEvent::Disconnected(_)) {
+                        node.refresh_live_links().await;
+                    } else if reconciling && matches!(&event, BleEvent::Radio { .. }) {
+                        node.recover_lagged_state().await;
+                    } else {
+                        node.on_ble(event);
+                    }
+                    if events.as_ref().is_some_and(|rx| rx.is_empty()) {
+                        reconciling = false;
+                    }
+                },
                 Err(broadcast::error::RecvError::Lagged(n)) => {
                     node.stats.channel_lagged += n;
+                    reconciling = true;
                     node.recover_lagged_state().await;
                 }
                 Err(broadcast::error::RecvError::Closed) => {
@@ -276,7 +293,24 @@ async fn run_node<S: HeadlessRadio>(
                 Some((request_id, outcome)) => node.on_send_result(request_id, outcome),
                 None => break ShutdownReason::Interrupt,
             },
-            reason = node.evt_tx.stop.wait() => break reason,
+            reason = node.evt_tx.stop.wait() => {
+                if matches!(reason, ShutdownReason::Eof | ShutdownReason::Requested) {
+                    // The input thread may announce shutdown before startup
+                    // finishes. Drain the finite admitted backlog in FIFO order.
+                    cmd_rx.close();
+                    while let Ok(line) = cmd_rx.try_recv() {
+                        match line {
+                            CommandLine::Text(line) => node.handle_line(&line),
+                            CommandLine::TooLong => node.error(None, "line too long"),
+                            CommandLine::InvalidUtf8 => node.error(None, "invalid utf-8"),
+                        }
+                        if node.shutdown.is_some() {
+                            break;
+                        }
+                    }
+                }
+                break node.shutdown.take().unwrap_or(reason);
+            },
         }
         if let Some(reason) = node.shutdown.take() {
             break reason;
@@ -296,7 +330,6 @@ pub fn run(radio: RadioOptions, nickname: Option<String>) -> Result<()> {
             node_process(radio, nickname, commands, output)
         });
     if result.as_ref().is_err_and(|err| err.is::<process::ShutdownDeadline>()) {
-        eprintln!("witchat --headless-mesh: shutdown exceeded its bound; exiting");
         std::process::exit(3);
     }
     result
@@ -325,22 +358,20 @@ async fn node_process(
             Err(_) => tracing::warn!("headless: could not register Ctrl-C handler"),
         }
     });
-    let Ok(mut central) = BleCentral::connect_adapter().await else {
-        let _ = run_node(
-            identity,
-            RadioStartup {
-                ready: false,
-                advertising: false,
-                reason: Some("no Bluetooth adapter".into()),
-                advertising_error: None,
-            },
-            None::<Arc<BleCentral>>,
-            None,
-            cmd_rx,
-            evt_tx,
-        )
-        .await;
-        return Ok(());
+    let mut central = match BleCentral::connect_adapter().await {
+        Ok(central) => central,
+        Err(reason) => {
+            let _ = run_node(
+                identity,
+                RadioStartup { ready: false, advertising: false, reason: Some(reason), advertising_error: None },
+                None::<Arc<BleCentral>>,
+                None,
+                cmd_rx,
+                evt_tx,
+            )
+            .await;
+            return Ok(());
+        }
     };
     central.include_testnet(radio.testnet);
     central.set_low_power(radio.low_power);
@@ -355,9 +386,18 @@ async fn node_process(
     let (advertising, reason) = if !radio.advertise {
         (false, None)
     } else {
-        match scan.start_peripheral().await {
-            Ok(_) => (true, None),
-            Err(err) => (false, Some(format!("central-only: {err}"))),
+        let radio = scan.clone();
+        // Keep native registration owned until the radio shutdown gate can
+        // reclaim its handles. A slow registration cannot delay stopping scan.
+        let startup = tokio::spawn(async move { radio.start_peripheral().await });
+        tokio::select! {
+            biased;
+            result = startup => match result {
+                Ok(Ok(_)) => (true, None),
+                Ok(Err(err)) => (false, Some(format!("central-only: {err}"))),
+                Err(err) => (false, Some(format!("peripheral startup task failed: {err}"))),
+            },
+            _ = evt_tx.stop.wait() => (false, None),
         }
     };
     let _ = run_node(

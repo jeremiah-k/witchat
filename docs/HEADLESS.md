@@ -22,7 +22,7 @@ bad input.
 | Bound | Value | Behavior beyond it |
 | --- | --- | --- |
 | stdin line | 64 KiB | refused, `error`, then read the next line |
-| command backlog | 32 lines | input backpressure |
+| command backlog | 32 lines | up to 2 s admission wait, then input failure |
 | stdout backlog | 128 lines | stop with a failing exit status |
 | public text body | 32 KiB | `send_result` state `too_large` |
 | sends in flight | 16 | `send_result` state `overflow` |
@@ -35,7 +35,7 @@ Router-level dedup and fragment tables keep their existing caps.
 
 ## Events (stdout)
 
-- `hello` — first line. `protocol`, `app_version`, `node` (`peer_id`, `nickname`),
+- `hello` — first line on successful startup. `protocol`, `app_version`, `node` (`peer_id`, `nickname`),
   `identity` path, `advertise`.
 - `radio_state` — on adapter/role/link change, on demand, and every 30 s.
   `ready` (scan startup confirmed), `reason` (current status or failure detail),
@@ -50,16 +50,34 @@ Router-level dedup and fragment tables keep their existing caps.
   After dropped observations, the node refreshes scan and writable-link data
   and relearns peer bindings from signed announces.
 - `message` — one public text received.
-- `send_result` — one per send, see below.
+- `send_result` — an admitted send emits `queued` followed by a terminal result; an immediate refusal emits only its refusal, see below.
 - `goodbye` — last line: `reason` (`eof`, `requested`, `interrupt`, `input_failed`, `output_failed`),
-  `radio_released`, `os_held_links`. Pending sends get a terminal
-  `uncertain` result before `goodbye` if they cannot finish within the drain budget.
+  `radio_released`, `os_held_links`, `os_held_links_known`. `radio_released: true`
+  confirms that Witchat settled its native I/O and released its radio owners.
+  On Linux, dropping the BlueR registration handles requests GATT and
+  advertisement unregistration. The locked BlueR API does not return the
+  daemon's replies, so the flag cannot confirm either unregistration.
+  `os_held_links` lists positively observed connections after release;
+  `os_held_links_known: false` means the scoped census was incomplete (for
+  example, a failed native query or timeout). An empty list alone is not
+  evidence of no held connections. On Linux the census covers observed BlueZ
+  subscribers, including those whose notification sockets have closed. It
+  reports incomplete coverage after more than 64 distinct subscribers. Its
+  completeness is independent of local resource release. A missing `goodbye` means radio
+  release cannot be established. Pending sends get a terminal `uncertain` result
+  before `goodbye` if they cannot finish within the drain budget.
 - `error` — refused input: `reason`, `request_id` when one was supplied.
+  A fatal startup error can instead be the first and only line, followed by
+  a failing exit. In that case `request_id` is null.
 
 SIGINT (`Ctrl-C`) takes the `interrupt` path; SIGTERM is not caught and
 kills the process — a parent that owns the child should prefer stdin EOF or
 the `shutdown` command. The shutdown deadline starts on EOF, a shutdown
-command, interrupt, or pipe failure. After a shutdown command the parent
+command read from stdin, interrupt, or pipe failure. A shutdown command starts
+that deadline even if radio registration is still pending. A full command queue
+allows at most two seconds for admission. If admission expires, this wait
+counts toward the four-second process deadline. Once stdout fails, the node
+stops admitting public sends. After a shutdown command the parent
 can keep stdin open while waiting for the child to exit. Keep draining stdout
 through `goodbye`.
 
@@ -79,6 +97,8 @@ through `goodbye`.
   same-timestamp messages because the body digest differs. It is
   deliberately not a Rust process hash and not the raw packet payload,
   which compression, padding and legacy envelopes vary.
+  Newly compressed packets use raw DEFLATE. Re-encoding an unchanged packet
+  preserves the sender’s compressed bytes, including legacy zlib encoding.
 - **`provenance`** is `gossip` if the packet or any fragment used for
   reassembly carried the replay marker (`is_rsr`). Otherwise it is
   `live`. A mix of live and replayed fragments is treated as gossip.
@@ -117,11 +137,17 @@ original request active. A send that entered the lane carries its message
 
 The evidence for `sent_local` comes from native write or notify completion
 on the same writer generation for every frame. A reconnect at the same address
-has a new generation. On Linux the peripheral writer is BlueZ's shared
-notification session. It uses 20-byte notifications to accommodate
-subscribers whose negotiated MTU is unknown. It reports local D-Bus
-submission and cannot identify which phone received a notification. Public broadcast has no recipient
-acknowledgement.
+has a new generation. On Linux, each BlueZ notification socket reports its
+negotiated capacity. BlueZ can share a socket across subscribers and may
+expose only the initial subscriber's address. Each notification carries one
+complete encoded packet or protocol fragment within that socket's capacity.
+A successful write confirms handoff to that socket.
+Public broadcast has no recipient acknowledgement. A timed-out native
+receipt does not cancel an already queued frame. `partial` and `uncertain`
+are not retry-safe refusals: a frame can still be written after the result.
+Do not automatically resubmit either state. An incomplete notification
+stream is retained only while progressing (30 s idle bound); a failed Windows
+notification retires that stream until the subscriber is observed to leave.
 
 Wait for the terminal result for `r-7` before asking the node to stop.
 

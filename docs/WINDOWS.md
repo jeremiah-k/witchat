@@ -15,6 +15,12 @@ witchat always scans for and connects to phones that are advertising. If `Blueto
 
 The independent [BitChat Desktop](https://github.com/youhanasheriff/bitchat-desktop) Windows preview is a 30-second advertisement scanner. It does not connect, handshake, or chat. Witchat is the messenger; do not treat that preview as a second PC on the mesh.
 
+A WinRT notification carries one complete Bitchat packet or protocol fragment.
+Witchat plans around the subscriber's current capacity and rechecks it before
+the write. For phone qualification, use `--no-advertise` for the central
+path. With advertising enabled, a send result listing an `in:` writer
+shows that the peripheral path carried every frame of the message.
+
 ## cargo not recognized
 
 A PowerShell session opened before rustup was installed, or without `%USERPROFILE%\.cargo\bin` on PATH, throws `CommandNotFoundException`. The portable `dist\windows\witchat.exe` does not need cargo.
@@ -36,7 +42,7 @@ If `cargo.exe` is missing, install [rustup](https://rustup.rs) plus [MSVC Build 
 
 ## Unsigned download: SmartScreen and Defender
 
-`witchat.exe` is not code-signed yet. A Release download warns in the order in [README.md](../README.md#first-run-the-warnings): the browser may call the zip uncommon, SmartScreen says the publisher is unknown, and Defender may block a folder on the Desktop or in OneDrive. Check the hash before you allow it. `Get-FileHash witchat.exe` must print the hash in `witchat.exe.sha256` next to the exe. `SHA256SUMS.txt` on the Release page is the hash of the zip, not of the exe.
+`witchat.exe` is unsigned. See [first-run Windows warnings](../README.md#first-run-windows-warnings) for the browser, SmartScreen, and Defender prompts. Check the hash before running it. `Get-FileHash witchat.exe` must print the hash in `witchat.exe.sha256` next to the exe. `SHA256SUMS.txt` on the release page records the archive hash.
 
 - **SmartScreen** ("Windows protected your PC") on first start: click **More info**, check that the file is `witchat.exe`, then **Run anyway**. Windows remembers the choice for that file.
 - **Defender** "Access is denied" or "Risky action blocked": see below.

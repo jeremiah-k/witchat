@@ -14,12 +14,14 @@ use crate::constants::{RECIPIENT_ID_SIZE, SENDER_ID_SIZE};
 ///
 /// `bytes` is the compressed stream exactly as received when `compressed`,
 /// and empty otherwise (the uncompressed payload is already `Packet::payload`).
-/// Nothing mutates `Packet::payload` after decode, so the wire form stays
-/// tied to it; a freshly built packet has no wire form and keeps the policy.
+/// The decoded payload digest ties the retained wire form to its contents.
+/// Editing the public payload field invalidates that form; fresh encoding
+/// then follows the normal compression policy.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WirePayload {
     pub bytes: Vec<u8>,
     pub compressed: bool,
+    pub(crate) payload_digest: [u8; 32],
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

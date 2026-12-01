@@ -58,6 +58,83 @@ async fn public_sync_serves_only_locally_confirmed_sends() {
     })
     .await
     .unwrap();
+    // The sync handler queues its entire response before the next command.
+    // This short tracked message follows those urgent jobs, so its terminal
+    // result fences the complete replay, not merely the first replay frame.
+    h.line(r#"{"v":1,"type":"send_public","request_id":"barrier","text":"barrier"}"#).await;
+    h.wait_for_matching("send_result", |v| v["request_id"] == "barrier" && v["state"] != "queued").await;
+    let replays: Vec<_> = h
+        .radio
+        .state
+        .lock()
+        .unwrap()
+        .frames
+        .iter()
+        .filter_map(|(frame, _)| {
+            let packet = Packet::decode(frame)?;
+            (packet.type_id == MessageType::Message as u8 && packet.is_rsr).then_some(packet.payload)
+        })
+        .collect();
+    assert_eq!(replays, [b"confirmed".to_vec()]);
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn fragment_repair_reuses_the_transmitted_stream_id() {
+    let mut h = harness(&[LINK_OUT]).await;
+    h.wait_for("radio_state").await;
+    let command = json!({"v":1, "type":"send_public", "request_id":"repair", "text":incompressible(1200)});
+    h.line(&command.to_string()).await;
+    let done = h.wait_for_matching("send_result", |v| v["state"] != "queued").await;
+    assert_eq!(done["state"], "sent_local");
+    assert!(done["frames"].as_u64().unwrap() > 1);
+    let originals: Vec<_> = h
+        .radio
+        .state
+        .lock()
+        .unwrap()
+        .frames
+        .iter()
+        .filter_map(|(frame, _)| {
+            let packet = Packet::decode(frame)?;
+            (packet.type_id == MessageType::Fragment as u8 && !packet.is_rsr).then_some(packet.payload)
+        })
+        .collect();
+    let stream = originals[0][..8].try_into().unwrap();
+    let ask = witchat_protocol::RequestSync {
+        types: Some(1 << 5),
+        fragment_ids: Some(vec![stream]),
+        ..witchat_protocol::RequestSync::empty_ask()
+    };
+    let sync = Packet::new(MessageType::RequestSync as u8, h.node.router.identity.sender_id(), ask.encode());
+    h.feed_message(sync.encode(false).unwrap()).await;
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let mut replayed: Vec<_> = h
+                .radio
+                .state
+                .lock()
+                .unwrap()
+                .frames
+                .iter()
+                .filter_map(|(frame, _)| {
+                    let packet = Packet::decode(frame)?;
+                    (packet.type_id == MessageType::Fragment as u8 && packet.is_rsr).then_some(packet.payload)
+                })
+                .collect();
+            if replayed.len() == originals.len() {
+                let mut originals = originals.clone();
+                originals.sort();
+                replayed.sort();
+                assert_eq!(replayed, originals);
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
     h.stop().await;
 }
 
@@ -117,6 +194,9 @@ async fn sends_are_bounded_and_overflow_is_refused() {
         let queued = h.wait_for_matching("send_result", |v| v["state"] == "queued").await;
         assert_eq!(queued["request_id"], format!("g{n}"));
     }
+    h.line(r#"{"v":1,"type":"send_public","request_id":"g0","text":"duplicate at capacity"}"#).await;
+    let duplicate = h.wait_for("error").await;
+    assert_eq!(duplicate["request_id"], "g0");
     h.line(r#"{"v":1,"type":"send_public","request_id":"extra","text":"one too many"}"#).await;
     let refused = h.wait_for("send_result").await;
     assert_eq!(refused["state"], "overflow");
@@ -144,6 +224,9 @@ async fn duplicate_request_id_cannot_replace_an_outstanding_send() {
     h.line(r#"{"v":1,"type":"send_public","request_id":"same","text":"second"}"#).await;
     let error = h.wait_for("error").await;
     assert_eq!(error["request_id"], "same");
+    h.line(r#"{"v":1,"type":"send_public","request_id":"same","text":""}"#).await;
+    let error = h.wait_for("error").await;
+    assert_eq!(error["request_id"], "same");
     h.radio.release_broadcasts(2);
     let terminal = h.wait_for("send_result").await;
     assert_eq!(terminal["state"], "sent_local");
@@ -158,6 +241,14 @@ async fn shutdown_marks_a_pending_write_uncertain_before_goodbye() {
     h.wait_for("radio_state").await;
     h.line(r#"{"v":1,"type":"send_public","request_id":"pending","text":"maybe"}"#).await;
     let queued = h.wait_for("send_result").await;
+    h.radio.release_broadcasts(1); // allow the initial announce, not the public write
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while h.radio.message_frames() == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("tracked write never reached the radio");
     h.line(r#"{"v":1,"type":"shutdown"}"#).await;
     let terminal = h.wait_for("send_result").await;
     assert_eq!(terminal["state"], "uncertain");
@@ -197,6 +288,9 @@ async fn malformed_and_versionless_lines_get_errors() {
     h.line(r#"{"type":"send_public"}"#).await;
     let error = h.wait_for("error").await;
     assert!(error["reason"].as_str().unwrap().contains("version"));
+    h.line(r#"{"v":2,"type":"send_public","request_id":"future"}"#).await;
+    let error = h.wait_for("error").await;
+    assert_eq!(error["request_id"], "future");
     h.line(r#"{"v":1,"type":"dance"}"#).await;
     let error = h.wait_for("error").await;
     assert!(error["reason"].as_str().unwrap().contains("unknown type"));

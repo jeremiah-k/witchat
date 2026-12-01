@@ -5,6 +5,7 @@ use crate::constants::*;
 use crate::packet::{pad_id, Packet};
 use crate::padding;
 use crate::payload_limits;
+use sha2::{Digest, Sha256};
 
 struct Reader<'a> {
     buf: &'a [u8],
@@ -97,6 +98,7 @@ pub fn encode(packet: &Packet, do_padding: bool) -> Option<Vec<u8>> {
     }
 
     let mut payload = packet.payload.clone();
+    let max_representable = if version == 2 { u32::MAX as usize } else { u16::MAX as usize };
     let mut is_compressed = false;
     let mut original_payload_size = None;
     // Re-encode of a decoded packet: reuse the originator's wire bytes (see
@@ -104,20 +106,24 @@ pub fn encode(packet: &Packet, do_padding: bool) -> Option<Vec<u8>> {
     // different encoders, so re-compressing can change the preimage a
     // signature covers, and a relay re-encode on TTL decrement must not
     // substitute its own encoding.
-    if let Some(wire) = &packet.wire_payload {
+    let wire = packet.wire_payload.as_ref().filter(|wire| {
+        let digest: [u8; 32] = Sha256::digest(&packet.payload).into();
+        wire.payload_digest == digest
+    });
+    if let Some(wire) = wire {
         if wire.compressed {
+            if payload.len() > max_representable {
+                return None;
+            }
             payload = wire.bytes.clone();
             original_payload_size = Some(packet.payload.len());
             is_compressed = true;
         }
-    } else if compression::should_compress(&payload) {
-        let max_representable = if version == 2 { u32::MAX as usize } else { u16::MAX as usize };
-        if payload.len() <= max_representable {
-            if let Some(compressed) = compression::compress(&payload) {
-                original_payload_size = Some(payload.len());
-                payload = compressed;
-                is_compressed = true;
-            }
+    } else if payload.len() <= max_representable && compression::should_compress(&payload) {
+        if let Some(compressed) = compression::compress(&payload) {
+            original_payload_size = Some(payload.len());
+            payload = compressed;
+            is_compressed = true;
         }
     }
 
@@ -293,16 +299,26 @@ fn decode_core(raw: &[u8]) -> Option<Packet> {
         let compressed = r.read_exact(compressed_size)?;
         // Keep the originator's compressed bytes so re-encodes and signature
         // preimages reuse them (`WirePayload`).
-        wire_payload = Some(crate::packet::WirePayload { bytes: compressed.to_vec(), compressed: true });
-        compression::decompress(compressed, original_size)?
+        let payload = compression::decompress(compressed, original_size)?;
+        wire_payload = Some(crate::packet::WirePayload {
+            bytes: compressed.to_vec(),
+            compressed: true,
+            payload_digest: Sha256::digest(&payload).into(),
+        });
+        payload
     } else {
         if payload_length > max_payload {
             return None;
         }
         // Uncompressed on the wire: mark it so re-encodes keep it that way
         // even when the local policy would compress (`WirePayload`).
-        wire_payload = Some(crate::packet::WirePayload { bytes: Vec::new(), compressed: false });
-        r.read_exact(payload_length)?.to_vec()
+        let payload = r.read_exact(payload_length)?.to_vec();
+        wire_payload = Some(crate::packet::WirePayload {
+            bytes: Vec::new(),
+            compressed: false,
+            payload_digest: Sha256::digest(&payload).into(),
+        });
+        payload
     };
 
     let signature = if has_signature {
@@ -334,4 +350,38 @@ pub fn fixed_id(bytes: &[u8]) -> [u8; SENDER_ID_SIZE] {
     let mut id = [0u8; SENDER_ID_SIZE];
     id.copy_from_slice(&padded);
     id
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flate2::{write::ZlibEncoder, Compression};
+    use std::io::Write;
+
+    #[test]
+    fn legacy_zlib_survives_relay_and_payload_edits_use_raw_deflate() {
+        let payload = b"compress-me".repeat(150);
+        let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(&payload).unwrap();
+        let zlib = encoder.finish().unwrap();
+        let mut origin = Packet::new(0x03, [1; 8], payload);
+        origin.wire_payload = Some(crate::packet::WirePayload {
+            bytes: zlib.clone(),
+            compressed: true,
+            payload_digest: Sha256::digest(&origin.payload).into(),
+        });
+        let original = origin.encode(false).unwrap();
+        let preimage = origin.encode_for_signing().unwrap();
+        let mut decoded = Packet::decode(&original).unwrap();
+
+        assert!(decoded.decrement_ttl());
+        assert_eq!(decoded.encode_for_signing().unwrap(), preimage);
+        let relayed = Packet::decode(&decoded.encode(false).unwrap()).unwrap();
+        assert_eq!(relayed.wire_payload.unwrap().bytes, zlib);
+
+        decoded.payload[0] = b'X';
+        let amended = Packet::decode(&decoded.encode(false).unwrap()).unwrap();
+        assert_eq!(amended.payload, decoded.payload);
+        assert_eq!(amended.wire_payload.unwrap().bytes, compression::compress_raw(&decoded.payload).unwrap());
+    }
 }

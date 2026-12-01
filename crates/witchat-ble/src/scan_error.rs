@@ -52,9 +52,25 @@ pub fn is_transient_write_error(err: &str) -> bool {
 /// interface "org.bluez.GattCharacteristic1" doesn't exist` or
 /// `org.freedesktop.DBus.Error.UnknownObject`. The proxy is dead; the phone
 /// may be fine on a new object.
+///
+/// Also stale: the writer's own verdict when rediscovery cannot find the
+/// characteristic in the rebuilt GATT tree (`characteristic <uuid> missing
+/// after rediscovery`), btleplug answering a write on a service the OS
+/// already tore down (`Service with UUID <uuid> not found.`), and
+/// [`crate::writer`]'s terminal verdict once its recovery budget is spent.
+/// All are matched on message shape so any UUID classifies.
 pub fn is_stale_object_error(err: &str) -> bool {
     let e = err.to_ascii_lowercase();
-    e.contains("unknownobject") || (e.contains("org.bluez") && e.contains("doesn't exist"))
+    if e.contains("unknownobject") || (e.contains("org.bluez") && e.contains("doesn't exist")) {
+        return true;
+    }
+    if e.contains("characteristic") && e.contains("missing after rediscovery") {
+        return true;
+    }
+    if e.contains("service with uuid") && e.contains("not found") {
+        return true;
+    }
+    e.contains("the os retired the gatt objects behind this link")
 }
 
 pub fn is_expected_attach_error(err: &str) -> bool {
@@ -105,6 +121,17 @@ mod tests {
         let disconnect = "D-Bus error: Method \"Disconnect\" with signature \"\" on interface \"org.bluez.Device1\" doesn't exist\n(org.freedesktop.DBus.Error.UnknownObject)";
         assert!(is_stale_object_error(disconnect));
         assert!(is_stale_object_error("org.freedesktop.DBus.Error.UnknownObject"));
+    }
+
+    #[test]
+    fn rediscovery_and_torn_down_service_verdicts_are_stale_for_any_uuid() {
+        // resolve_and_retry could not find the characteristic in the rebuilt
+        // GATT tree; the UUID is whatever the link negotiated.
+        assert!(is_stale_object_error("characteristic a1b2c3d4-e5f6-4a5b-8c9d-0e1f2a3b4c5d missing after rediscovery"));
+        // btleplug answering a write on a service the OS already tore down.
+        assert!(is_stale_object_error("Service with UUID f47b5e2d-4a9e-4c5a-9b3f-8e1d2c3a4b5c not found."));
+        // resolve_and_retry's terminal verdict after the recovery budget.
+        assert!(is_stale_object_error("the OS retired the GATT objects behind this link"));
     }
 
     #[test]

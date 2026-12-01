@@ -465,6 +465,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn rediscovery_without_the_characteristic_drops_the_link() {
+        let mut h = Harness::new();
+        // A MAC rotation rebuilt the GATT tree without the bitchat
+        // characteristic: the recovery's own verdict must retire the link at
+        // once, not leave it to the silent-link sweep.
+        let gatt = FakeGatt::new(vec![Err(STALE_WRITE.into())], vec![Ok(Vec::new())]);
+        let tx = h.run("AA:BB", gatt.clone()).await;
+        let (frame, receipt) = WriteFrame::tracked(vec![1]);
+        tx.send(frame).await.unwrap();
+        assert!(!tokio::time::timeout(Duration::from_secs(2), receipt).await.unwrap().unwrap());
+        assert_eq!(wait_for_event(&mut h.events).await, BleEvent::Disconnected("AA:BB".into()));
+        assert!(!h.ctx.links.lock().await.contains_key("AA:BB"), "the dead link is retired");
+        assert_eq!(gatt.calls(), (1, 1, 0), "one rediscovery; no writes after it came up empty");
+    }
+
+    #[tokio::test]
+    async fn writes_on_a_service_the_os_tore_down_drop_the_link_after_one_recovery() {
+        let mut h = Harness::new();
+        // Rediscovery resolves a characteristic, but BlueZ answers every
+        // write on the retired service with "Service with UUID ... not
+        // found.": one recovery write, then the link retires for a fresh
+        // attach under the phone's new MAC.
+        let service_gone = format!("Service with UUID {} not found.", SERVICE_UUID_MAINNET);
+        let gatt = FakeGatt::new(vec![Err(service_gone.clone()), Err(service_gone)], vec![Ok(vec![characteristic()])]);
+        let tx = h.run("AA:BB", gatt.clone()).await;
+        let (frame, receipt) = WriteFrame::tracked(vec![1]);
+        tx.send(frame).await.unwrap();
+        assert!(!tokio::time::timeout(Duration::from_secs(2), receipt).await.unwrap().unwrap());
+        assert_eq!(wait_for_event(&mut h.events).await, BleEvent::Disconnected("AA:BB".into()));
+        assert!(!h.ctx.links.lock().await.contains_key("AA:BB"), "the dead link is retired");
+        assert_eq!(gatt.calls(), (2, 1, 0), "one recovery write between the failure and the drop");
+    }
+
+    #[tokio::test]
     async fn a_disconnect_the_os_cannot_perform_proves_release_only_when_the_object_is_retired() {
         // A link the silent-link sweep already removed: the writer wakes on
         // the next frame, finds itself retired, and disconnects natively.

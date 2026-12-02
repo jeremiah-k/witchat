@@ -132,7 +132,9 @@ impl MeshRouter {
             tracing::warn!(sender = %sender.hex, bytes = packet.payload.len(), "file: unsigned or unknown sender; dropped, not relayed");
             return;
         }
-        out.relay = self.maybe_relay(packet);
+        if !packet.is_rsr {
+            out.relay = self.maybe_relay(packet);
+        }
         let private = !crate::gossip::Gossip::broadcast(packet);
         if private && !self.is_for_us(packet) {
             return;

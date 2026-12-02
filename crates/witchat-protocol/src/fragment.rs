@@ -164,6 +164,17 @@ impl FragmentAssembler {
     /// A replayed piece makes the completed stream historical even if its
     /// last piece was live. Only pieces used in the assembly count.
     pub fn ingest_observed(&mut self, fragment: Fragment, broadcast: bool, replay: bool) -> Option<(Packet, bool)> {
+        self.ingest_with_repair(fragment, broadcast, replay).map(|(packet, history, _)| (packet, history))
+    }
+
+    /// Return the original file pieces only after the bounded assembly is
+    /// complete. The caller must validate the signed file before caching them.
+    pub fn ingest_with_repair(
+        &mut self,
+        fragment: Fragment,
+        broadcast: bool,
+        replay: bool,
+    ) -> Option<(Packet, bool, Vec<Fragment>)> {
         if fragment.data.is_empty()
             || fragment.total == 0
             || fragment.total as usize > self.max_fragments
@@ -233,8 +244,21 @@ impl FragmentAssembler {
             full.extend_from_slice(if i == fragment.index { &fragment.data } else { entry.chunks.get(&i)? });
         }
         let has_replay = entry.has_replay || replay;
+        let repair = if self.file_frame_limit.is_some() && fragment.original_type == MessageType::FileTransfer as u8 {
+            (0..entry.total)
+                .map(|index| Fragment {
+                    id: fragment.id,
+                    index,
+                    total: entry.total,
+                    original_type: entry.original_type,
+                    data: if index == fragment.index { fragment.data.clone() } else { entry.chunks[&index].clone() },
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         self.remove_assembly(&fragment.id);
-        Packet::decode(&full).map(|packet| (packet, has_replay))
+        Packet::decode(&full).map(|packet| (packet, has_replay, repair))
     }
 
     fn remove_assembly(&mut self, id: &[u8; 8]) {

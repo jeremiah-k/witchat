@@ -213,7 +213,19 @@ impl MeshRouter {
         );
         // Fragment retention belongs to the assembler. A repair piece may
         // have been observed before its assembly was evicted or expired.
-        if !matches!(MessageType::from_u8(packet.type_id), Some(MessageType::Fragment | MessageType::VoiceFrame))
+        // A public file is not a deduplication fact until its sender and
+        // contents have been verified. A later announce can make it admissible.
+        let file_key =
+            (self.public_only && packet.type_id == MessageType::FileTransfer as u8).then(|| Self::dedup_key(&packet));
+        if let Some(key) = &file_key {
+            if self.seen.contains(key) {
+                out.duplicate = Some(key.clone());
+                self.drop_packet("duplicate");
+                return out;
+            }
+        }
+        if file_key.is_none()
+            && !matches!(MessageType::from_u8(packet.type_id), Some(MessageType::Fragment | MessageType::VoiceFrame))
             && !self.mark_seen(&packet, &mut out.duplicate)
         {
             tracing::trace!(ty = type_name, "drop: duplicate");
@@ -236,11 +248,16 @@ impl MeshRouter {
                         chunk = frag.data.len(),
                         "fragment"
                     );
-                    self.remember_public(&packet);
+                    let file = frag.original_type == MessageType::FileTransfer as u8;
+                    let public_file = self.public_only && file;
+                    if !public_file {
+                        self.remember_public(&packet);
+                    }
                     let broadcast = crate::gossip::Gossip::broadcast(&packet);
                     let original_type = frag.original_type;
-                    if let Some((mut reassembled, history)) =
-                        self.assembler.ingest_observed(frag, broadcast, self.public_only && packet.is_rsr)
+                    let replay = packet.is_rsr && (self.public_only || file);
+                    if let Some((mut reassembled, history, repair)) =
+                        self.assembler.ingest_with_repair(frag, broadcast, replay)
                     {
                         if self.public_only
                             && (reassembled.type_id != original_type
@@ -251,13 +268,27 @@ impl MeshRouter {
                             return out;
                         }
                         reassembled.is_rsr |= history;
-                        if packet.sender_id == reassembled.sender_id {
+                        let sender_matches = packet.sender_id == reassembled.sender_id;
+                        // Keep the signed wire metadata for the original repair stream.
+                        let sender_id = reassembled.sender_id;
+                        let recipient_id = reassembled.recipient_id;
+                        let timestamp = reassembled.timestamp;
+                        let ttl = reassembled.ttl;
+                        let out = self.ingest_packet(reassembled);
+                        if sender_matches && (!public_file || out.public_file.is_some()) {
                             if self.completed_streams.len() == COMPLETED_STREAM_CAP {
                                 self.completed_streams.pop_front();
                             }
                             self.completed_streams.push_back(stream);
+                            for piece in repair {
+                                let mut fragment = Packet::new(MessageType::Fragment as u8, sender_id, piece.encode());
+                                fragment.recipient_id = recipient_id;
+                                fragment.timestamp = timestamp;
+                                fragment.ttl = ttl;
+                                self.remember_public(&fragment);
+                            }
                         }
-                        return self.ingest_packet(reassembled);
+                        return out;
                     }
                 }
                 None => {
@@ -288,6 +319,11 @@ impl MeshRouter {
         }
         let sender_hex = sender.hex.clone();
         self.dispatch(sender, packet, &mut out);
+        if out.public_file.is_some() {
+            if let Some(key) = file_key {
+                self.mark_key_seen(key, &mut out.duplicate);
+            }
+        }
         if out.relay.is_some() {
             self.stats.relayed += 1;
             *self.stats.relayed_by_type.entry(type_name).or_default() += 1;
@@ -456,7 +492,10 @@ impl MeshRouter {
 
     /// False for a duplicate, whose key is then left in `duplicate`.
     pub(crate) fn mark_seen(&mut self, packet: &Packet, duplicate: &mut Option<String>) -> bool {
-        let key = Self::dedup_key(packet);
+        self.mark_key_seen(Self::dedup_key(packet), duplicate)
+    }
+
+    fn mark_key_seen(&mut self, key: String, duplicate: &mut Option<String>) -> bool {
         if !self.seen.insert(key.clone()) {
             *duplicate = Some(key);
             return false;

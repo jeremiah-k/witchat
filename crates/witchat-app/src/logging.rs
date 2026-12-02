@@ -86,12 +86,12 @@ pub fn set_verbose(on: bool) {
 }
 
 pub fn init(verbose: bool) -> Result<PathBuf> {
-    init_with_console(verbose, Console::Stdout).map(|(dir, _)| dir)
+    init_with_console(verbose, Console::Stdout)
 }
 
 /// Headless processes keep the rotating file log but move the console layer
 /// to stderr, so stdout stays a pure protocol channel.
-pub fn init_headless(verbose: bool) -> Result<(PathBuf, Option<WorkerGuard>)> {
+pub fn init_headless(verbose: bool) -> Result<PathBuf> {
     init_with_console(verbose, Console::Stderr)
 }
 
@@ -100,7 +100,7 @@ enum Console {
     Stderr,
 }
 
-fn init_with_console(verbose: bool, console: Console) -> Result<(PathBuf, Option<WorkerGuard>)> {
+fn init_with_console(verbose: bool, console: Console) -> Result<PathBuf> {
     let dir = app_dirs::data_local_dir().context("no per-user data folder")?.join("logs");
     fs::create_dir_all(&dir)?;
 
@@ -127,13 +127,12 @@ fn init_with_console(verbose: bool, console: Console) -> Result<(PathBuf, Option
     let _ = RELOAD.set(handle);
 
     let registry = tracing_subscriber::registry().with(filter);
-    let stderr_guard = match console {
+    match console {
         Console::Stdout => {
             registry
                 .with(fmt::layer().with_target(true))
                 .with(fmt::layer().with_ansi(false).with_target(true).with_writer(file_writer))
                 .init();
-            None
         }
         Console::Stderr => {
             let (stderr, guard) = tracing_appender::non_blocking(std::io::stderr());
@@ -141,12 +140,14 @@ fn init_with_console(verbose: bool, console: Console) -> Result<(PathBuf, Option
                 .with(fmt::layer().with_ansi(false).with_target(true).with_writer(stderr))
                 .with(fmt::layer().with_ansi(false).with_target(true).with_writer(file_writer))
                 .init();
-            Some(guard)
+            // WorkerGuard::drop can print to stdout and wait on a blocked stderr.
+            // Headless diagnostics are lossy and process-owned, like the file sink.
+            std::mem::forget(guard);
         }
     };
 
     tracing::info!(path = %dir.display(), verbose, pinned = pinned(), "file logging started (daily rotate, 7 files)");
-    Ok((dir, stderr_guard))
+    Ok(dir)
 }
 
 /// `YYYY-MM-DD` in UTC, as `tracing_appender` names daily files.

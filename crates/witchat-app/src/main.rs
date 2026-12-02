@@ -140,11 +140,11 @@ fn main() -> Result<()> {
         return ble_links::run();
     }
     let settings = social::Social::default_path().and_then(|path| social::Social::load(&path).ok()).unwrap_or_default();
-    let (log_dir, _stderr_guard) = if args.headless_mesh {
+    let log_dir = if args.headless_mesh {
         // stdout carries the protocol; console logs go to stderr.
         logging::init_headless(settings.verbose_logs)?
     } else {
-        (logging::init(settings.verbose_logs)?, None)
+        logging::init(settings.verbose_logs)?
     };
     tracing::info!(
         build = %diag::report::build_line(),

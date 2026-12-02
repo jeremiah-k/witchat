@@ -271,11 +271,14 @@ pub(super) fn run_with<F: Future<Output = Result<()>>>(
         };
         match notice {
             Lifecycle::Stopping(started) => {
-                deadline.get_or_insert(started + STOP_WAIT + SHUTDOWN_SLACK);
+                deadline = Some(started + STOP_WAIT + SHUTDOWN_SLACK);
             }
             Lifecycle::Worker(result) => {
                 worker_result = Some(result);
-                deadline.get_or_insert_with(|| Instant::now() + SHUTDOWN_SLACK);
+                deadline.get_or_insert_with(|| {
+                    stop.started_at()
+                        .map_or_else(|| Instant::now() + SHUTDOWN_SLACK, |started| started + STOP_WAIT + SHUTDOWN_SLACK)
+                });
             }
             Lifecycle::Printer(result) => printer_result = Some(result),
         }

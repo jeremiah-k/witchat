@@ -291,3 +291,31 @@ fn the_fragment_filter_overrides_since_and_unknown_streams_get_nothing() {
     let other = RequestSync { types, fragment_ids: Some(vec![[0; 8]]), ..RequestSync::empty_ask() };
     assert!(holder.gossip.answer(&other, now_millis()).is_empty());
 }
+
+#[test]
+fn a_truncated_fragment_filter_does_not_hide_older_missing_pieces() {
+    let now = now_millis();
+    let mut receiver = Gossip::default();
+    let mut holder = Gossip::default();
+    let cap = gcs::estimate_max_elements(GCS_MAX_BYTES, gcs::derive_p(GCS_FPR));
+    assert!(cap < FRAGMENT_CAP);
+    for index in 0..=cap {
+        let mut piece = Packet::new(MessageType::Fragment as u8, [2; 8], (index as u64).to_be_bytes().to_vec());
+        piece.timestamp = now;
+        receiver.seen(&piece, now);
+    }
+    let ask = receiver.ask_fragments(now, None, |_| true);
+    assert!(ask.since.is_none());
+    // A probabilistic membership filter may false-positive, but the time
+    // cursor must never categorically suppress every older missing piece.
+    let have = Membership::new(ask.p, ask.m, &ask.data);
+    let old = (0..=255u8)
+        .find_map(|byte| {
+            let mut packet = Packet::new(MessageType::Fragment as u8, [1; 8], vec![byte; 14]);
+            packet.timestamp = now.saturating_sub(1000);
+            (!have.might_contain(&gcs::packet_id(&packet))).then_some(packet)
+        })
+        .expect("a missing piece not suppressed by the probabilistic filter");
+    holder.seen(&old, now);
+    assert!(holder.answer(&ask, now).iter().any(|p| p.payload == old.payload));
+}

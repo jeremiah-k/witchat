@@ -182,7 +182,10 @@ impl Gossip {
         self.prune(now_ms);
         let mut held: Vec<&Packet> = self.fragments.iter().map(|(_, p)| p).filter(|p| usable(p)).collect();
         held.sort_by_key(|p| std::cmp::Reverse(p.timestamp));
-        RequestSync { fragment_ids: ids, ..request(&held, fragment_types(), true) }
+        // An expired stream is no longer usable even if its fragments are
+        // older than the newest entries that fit the filter. A timestamp
+        // cursor would suppress recovery of that stream indefinitely.
+        RequestSync { fragment_ids: ids, ..request(&held, fragment_types(), false) }
     }
 
     fn may_answer(&mut self, peer: &str, now: Instant) -> bool {

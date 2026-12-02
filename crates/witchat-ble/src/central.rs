@@ -253,18 +253,31 @@ pub struct ShutdownReport {
 }
 
 #[derive(Default)]
-struct AddressHistory {
+pub(crate) struct AddressHistory {
     addresses: HashSet<String>,
-    overflow: bool,
+    incomplete: bool,
 }
 
 impl AddressHistory {
-    fn observe(&mut self, id: &str) {
+    pub(crate) fn observe(&mut self, id: &str) {
         if self.addresses.len() < MAX_CENSUS_PEERS {
             self.addresses.insert(id.to_owned());
         } else if !self.addresses.contains(id) {
-            self.overflow = true;
+            self.incomplete = true;
         }
+    }
+
+    pub(crate) fn forget(&mut self, id: &str) {
+        self.addresses.remove(id);
+    }
+
+    pub(crate) fn confirmed_empty(&self) -> bool {
+        self.addresses.is_empty() && !self.incomplete
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn mark_incomplete(&mut self) {
+        self.incomplete = true;
     }
 }
 
@@ -278,9 +291,9 @@ pub struct BleCentral {
     // A successful maintenance stop releases the scan before shutdown.
     scan_owned: Mutex<bool>,
     attach_gate: Mutex<()>,
-    observed_addresses: Mutex<AddressHistory>,
+    pub(crate) observed_addresses: Arc<Mutex<AddressHistory>>,
     stop_signal: watch::Sender<bool>,
-    shutdown_cleanup_failed: Arc<Mutex<HashSet<String>>>,
+    shutdown_cleanup_failed: Arc<Mutex<AddressHistory>>,
     // A cancelled native operation may outlive its Rust future.
     native_operation_unknown: Arc<AtomicBool>,
     backoff: Arc<Mutex<AttachBackoff>>,
@@ -333,7 +346,7 @@ impl BleCentral {
             writers: Default::default(),
             scan_owned: Mutex::new(false),
             attach_gate: Mutex::new(()),
-            observed_addresses: Mutex::new(AddressHistory::default()),
+            observed_addresses: Default::default(),
             stop_signal: watch::channel(false).0,
             shutdown_cleanup_failed: Default::default(),
             native_operation_unknown: Arc::new(AtomicBool::new(false)),
@@ -401,6 +414,9 @@ impl BleCentral {
         } else {
             ScanFilter { services: self.service_uuids() }
         };
+        // Record the potential native owner before the await. A dropped
+        // start future does not prove discovery was never started.
+        *scan_owned = true;
         let result = match self.adapter.start_scan(filter).await {
             Ok(()) => Ok(()),
             Err(err) => {
@@ -412,11 +428,8 @@ impl BleCentral {
                 }
             }
         };
-        if result.is_ok() {
-            *scan_owned = true;
-            if !self.stopping.load(Ordering::SeqCst) {
-                self.scan_alive.store(true, Ordering::SeqCst);
-            }
+        if result.is_ok() && !self.stopping.load(Ordering::SeqCst) {
+            self.scan_alive.store(true, Ordering::SeqCst);
         }
         result
     }
@@ -715,12 +728,12 @@ impl BleCentral {
             let inflight = self.inflight.clone();
             let failed = self.shutdown_cleanup_failed.clone();
             let cleanup_id = id.clone();
-            failed.lock().await.insert(id.clone());
+            failed.lock().await.observe(&id);
             tokio::spawn(async move {
                 let result = tokio::time::timeout(SHUTDOWN_DISCONNECT, peripheral.disconnect()).await;
                 match result {
                     Ok(Ok(())) => {
-                        failed.lock().await.remove(&cleanup_id);
+                        failed.lock().await.forget(&cleanup_id);
                     }
                     result => {
                         warn!(id = %cleanup_id, ?result, "attach disconnect did not complete successfully");
@@ -1072,10 +1085,10 @@ impl BleCentral {
         // before draining the published links. Advertising and scanning do
         // not have to wait for that phone's native disconnect.
         let _attach = self.attach_gate.lock().await;
-        let history_overflow = {
+        let history_incomplete = {
             let history = self.observed_addresses.lock().await;
             observed_ids.extend(history.addresses.iter().cloned());
-            history.overflow
+            history.incomplete
         };
         let links: Vec<(String, Link)> = self.links.lock().await.drain().collect();
         let ids: Vec<String> = links.iter().map(|(id, _)| id.clone()).collect();
@@ -1093,13 +1106,16 @@ impl BleCentral {
         } else {
             tokio::time::timeout(SHUTDOWN_DISCONNECT, wait).await.is_ok()
         };
-        let disconnected = writers_finished && self.shutdown_cleanup_failed.lock().await.is_empty();
+        let (disconnected, cleanup_incomplete) = {
+            let failed = self.shutdown_cleanup_failed.lock().await;
+            #[cfg(any(windows, target_os = "linux"))]
+            observed_ids.extend(failed.addresses.iter().cloned());
+            (writers_finished && failed.confirmed_empty(), failed.incomplete)
+        };
         if !disconnected {
             warn!("could not confirm every BLE disconnect completed");
         }
         let links = ids.len();
-        #[cfg(any(windows, target_os = "linux"))]
-        observed_ids.extend(self.shutdown_cleanup_failed.lock().await.iter().cloned());
         #[cfg(target_os = "linux")]
         observed_ids.extend(ids.into_iter().chain(subscribers));
         #[cfg(target_os = "linux")]
@@ -1125,7 +1141,7 @@ impl BleCentral {
         let (held, held_known) = (Vec::<String>::new(), ids.is_empty() && observed_ids.is_empty());
         let native_settled = !self.native_operation_unknown.load(Ordering::SeqCst);
         // A native operation can still change the census after a query returns.
-        let held_known = held_known && writers_finished && native_settled && !history_overflow;
+        let held_known = held_known && writers_finished && native_settled && !history_incomplete && !cleanup_incomplete;
         #[cfg(target_os = "linux")]
         let held_known = held_known && disconnected;
         let released = scan_stopped && peripheral_released && disconnected && native_settled;
@@ -1162,7 +1178,7 @@ impl BleCentral {
         drop(links);
         ids.extend(self.writers.lock().await.iter().cloned());
         ids.extend(self.inflight.lock().await.iter().cloned());
-        ids.extend(self.shutdown_cleanup_failed.lock().await.iter().cloned());
+        ids.extend(self.shutdown_cleanup_failed.lock().await.addresses.iter().cloned());
         ids.sort_unstable();
         ids.dedup();
         ids
@@ -1308,6 +1324,21 @@ fn advertisement_matches(props: Option<&btleplug::api::PeripheralProperties>, wa
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cleanup_overflow_cannot_be_reported_as_confirmed_release() {
+        let mut failures = AddressHistory::default();
+        for n in 0..MAX_CENSUS_PEERS {
+            failures.observe(&n.to_string());
+        }
+        failures.observe("overflow");
+        assert_eq!(failures.addresses.len(), MAX_CENSUS_PEERS);
+        for n in 0..MAX_CENSUS_PEERS {
+            failures.forget(&n.to_string());
+        }
+        assert!(failures.addresses.is_empty());
+        assert!(!failures.confirmed_empty());
+    }
 
     #[test]
     fn held_connection_observations_distinguish_empty_from_incomplete() {

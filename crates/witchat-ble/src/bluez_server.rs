@@ -42,7 +42,6 @@ mod server {
 
     struct PeerStream {
         generation: u64,
-        link_generation: Option<u64>,
         seen: Instant,
         stream: NotificationStreamAssembler,
         disconnect_watch: AbortHandle,
@@ -244,28 +243,19 @@ mod server {
             let Some(_permit) = self.ctx.write_fence.enter() else { return Err(ReqError::NotPermitted) };
             let address = request.device_address;
             let from = inbound_id(address);
-            let links = self.ctx.links.lock().await;
+            // Serialize write admission with link shutdown.
+            let _links = self.ctx.links.lock().await;
             if self.ctx.write_fence.is_closed() {
                 return Err(ReqError::NotPermitted);
             }
             self.census.lock().unwrap_or_else(|p| p.into_inner()).observe(address);
-            let generation = links.get(&notification_id(address)).map(Link::generation);
             let frames = {
                 let mut map = self.assemblers.lock().unwrap_or_else(|p| p.into_inner());
                 let now = Instant::now();
                 map.retain(|_, stream| now.duration_since(stream.seen) < Duration::from_secs(30));
-                // A subscription may start after the phone's first write on
-                // the same connection. Reset only across a known replacement.
-                if map
-                    .get(&address)
-                    .is_some_and(|stream| stream.link_generation.zip(generation).is_some_and(|(old, new)| old != new))
-                {
-                    map.remove(&address);
-                }
+                // Notification acquisition is independent of the write
+                // connection. The device watcher and idle bound own expiry.
                 if let Some(stream) = map.get_mut(&address) {
-                    if generation.is_some() {
-                        stream.link_generation = generation;
-                    }
                     stream.seen = now;
                     let frames = stream.stream.append(&value).frames;
                     if !stream.stream.is_pending() {
@@ -279,7 +269,7 @@ mod server {
                         true
                     } else if map.len() >= MAX_INCOMING_STREAMS {
                         false
-                    } else if let Some(mut stream) = self.watch_device(address, generation) {
+                    } else if let Some(mut stream) = self.watch_device(address) {
                         stream.stream = assembler;
                         stream.seen = now;
                         map.insert(address, stream);
@@ -303,7 +293,7 @@ mod server {
             Ok(())
         }
 
-        fn watch_device(self: &Arc<Self>, address: Address, link_generation: Option<u64>) -> Option<PeerStream> {
+        fn watch_device(self: &Arc<Self>, address: Address) -> Option<PeerStream> {
             let device = self.adapter.device(address).ok()?;
             let generation = self.next_generation.fetch_add(1, Ordering::Relaxed);
             let weak = Arc::downgrade(self);
@@ -368,7 +358,6 @@ mod server {
             });
             Some(PeerStream {
                 generation,
-                link_generation,
                 seen: Instant::now(),
                 stream: NotificationStreamAssembler::default(),
                 disconnect_watch: watch.abort_handle(),
@@ -485,6 +474,9 @@ mod server {
                 }
                 match send_notification(frame, capacity, async |data| writer.send(data).await).await {
                     Ok(()) => {}
+                    Err(err) if err.kind() == io::ErrorKind::TimedOut => {
+                        warn!(%id, "notification timed out; keeping the subscribed socket");
+                    }
                     Err(err) => {
                         warn!(%id, %err, "notification failed; closing inbound link");
                         break;

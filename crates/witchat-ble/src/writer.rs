@@ -7,7 +7,7 @@
 //! multi-round-trip long write - correct, but around 200 ms per frame.
 
 use crate::backoff::AttachBackoff;
-use crate::central::{BleEvent, Link};
+use crate::central::{AddressHistory, BleEvent, Link};
 use crate::link_limit::LinkLimit;
 use crate::native::{supports_duplex, BtleplugGatt, NativeGatt};
 use crate::scan_error::{explain_write_error, is_closed_link_error, is_stale_object_error, is_transient_write_error};
@@ -40,7 +40,7 @@ pub(crate) struct WriterCtx {
     pub events: broadcast::Sender<BleEvent>,
     pub write_fence: Arc<WriteFence>,
     pub writers: Arc<Mutex<HashSet<String>>>,
-    pub shutdown_cleanup_failed: Arc<Mutex<HashSet<String>>>,
+    pub shutdown_cleanup_failed: Arc<Mutex<AddressHistory>>,
     pub native_operation_unknown: Arc<AtomicBool>,
 }
 
@@ -217,10 +217,10 @@ pub(crate) async fn run_link<G: NativeGatt>(
         let mut failed = ctx.shutdown_cleanup_failed.lock().await;
         match result {
             Ok(Ok(())) => {
-                failed.remove(&id);
+                failed.forget(&id);
             }
             result => {
-                failed.insert(id.clone());
+                failed.observe(&id);
                 warn!(%id, ?result, "could not confirm writer disconnect");
             }
         }
@@ -441,7 +441,7 @@ mod tests {
                 events: events.clone(),
                 write_fence: Arc::new(WriteFence::default()),
                 writers: Arc::new(Mutex::new(HashSet::new())),
-                shutdown_cleanup_failed: Arc::new(Mutex::new(HashSet::new())),
+                shutdown_cleanup_failed: Default::default(),
                 native_operation_unknown: Default::default(),
             };
             Self { ctx, limit: Arc::new(LinkLimit::unknown()), events: events.subscribe() }
@@ -576,7 +576,7 @@ mod tests {
             tx.send(WriteFrame::untracked(vec![1])).await.unwrap();
             h.writer_exited().await;
             let failed = h.ctx.shutdown_cleanup_failed.lock().await;
-            assert_eq!(failed.contains(id), !released, "release evidence for a {disconnect:?} disconnect");
+            assert_eq!(failed.confirmed_empty(), released, "release evidence for a {disconnect:?} disconnect");
         }
     }
 }

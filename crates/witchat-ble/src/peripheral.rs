@@ -54,6 +54,7 @@ impl BleCentral {
                 pending_announces: Default::default(),
                 refresh_needed: Default::default(),
                 refresh_ready: Default::default(),
+                stopping: tokio::sync::watch::channel(false).0,
                 notifiers: Default::default(),
                 write_fence: self.write_fence.clone(),
             };
@@ -155,6 +156,7 @@ mod server {
         pub(super) pending_announces: StdMutex<Vec<PendingAnnounce>>,
         pub refresh_needed: AtomicBool,
         pub refresh_ready: AtomicBool,
+        pub stopping: tokio::sync::watch::Sender<bool>,
         pub notifiers: StdMutex<Vec<tokio::sync::oneshot::Receiver<()>>>,
         pub write_fence: Arc<crate::write_frame::WriteFence>,
     }
@@ -355,6 +357,7 @@ mod server {
         }
 
         pub(crate) async fn shutdown(mut self) -> bool {
+            self.ctx.stopping.send_replace(true);
             let _ = self.refresh_stop.send(());
             let stopped = self.stop_advertising();
             let refresh_joined = match self.refresh_done.take() {
@@ -389,6 +392,7 @@ mod server {
 
     impl Drop for Server {
         fn drop(&mut self) {
+            self.ctx.stopping.send_replace(true);
             let _ = self.refresh_stop.send(());
             let _ = self.characteristic.RemoveWriteRequested(self.tokens[0]);
             let _ = self.characteristic.RemoveReadRequested(self.tokens[1]);
@@ -410,7 +414,7 @@ mod server {
                 let result = (|| -> windows::core::Result<()> {
                     let request = args.GetRequestAsync()?.get()?;
                     let with_response = request.Option()? == GattWriteOption::WriteWithResponse;
-                    if permit.is_none() || ctx.write_fence.is_closed() {
+                    if permit.is_none() || *ctx.stopping.borrow() || ctx.write_fence.is_closed() {
                         if with_response {
                             request.RespondWithProtocolError(0x03)?; // Write Not Permitted
                         }
@@ -427,7 +431,7 @@ mod server {
                     let from = session_link_id(&session)?;
                     let (retained, known) = {
                         let links = ctx.links.blocking_lock();
-                        if ctx.write_fence.is_closed() {
+                        if *ctx.stopping.borrow() || ctx.write_fence.is_closed() {
                             drop(links);
                             if with_response {
                                 request.RespondWithProtocolError(0x03)?;
@@ -542,7 +546,7 @@ mod server {
     fn sync_subscribers(characteristic: &GattLocalCharacteristic, ctx: &Arc<Ctx>) -> windows::core::Result<()> {
         let Some(_permit) = ctx.write_fence.enter() else { return Ok(()) };
         let _refresh = ctx.subscriber_refresh.lock().unwrap_or_else(|p| p.into_inner());
-        if ctx.write_fence.is_closed() || !ctx.refresh_ready.load(Ordering::Acquire) {
+        if *ctx.stopping.borrow() || ctx.write_fence.is_closed() || !ctx.refresh_ready.load(Ordering::Acquire) {
             return Ok(());
         }
         let mut current = HashMap::new();
@@ -551,7 +555,7 @@ mod server {
             current.insert(session_link_id(&session)?, (session, client));
         }
         let mut links = ctx.links.blocking_lock();
-        if ctx.write_fence.is_closed() {
+        if *ctx.stopping.borrow() || ctx.write_fence.is_closed() {
             return Ok(());
         }
         let mut sessions = ctx.subscriber_sessions.lock().unwrap_or_else(|p| p.into_inner());
@@ -567,7 +571,8 @@ mod server {
         let departed = |id: &String, session: &GattSession| sessions.get(id) == Some(session) && !same_session(id);
         ctx.assemblers.lock().unwrap_or_else(|p| p.into_inner()).retain(|(id, session, _, _)| !departed(id, session));
         let mut pending = ctx.pending_announces.lock().unwrap_or_else(|p| p.into_inner());
-        pending.retain(|announce| !departed(&announce.id, &announce.session));
+        pending
+            .retain(|announce| announce.seen.elapsed() < STREAM_TIMEOUT && !departed(&announce.id, &announce.session));
         sessions.retain(|id, session| current.get(id).is_some_and(|(known, _)| known == session));
         for (id, (session, client)) in current {
             if links.contains_key(&id) {
@@ -617,7 +622,18 @@ mod server {
         let current = tx.downgrade();
         let ctx = ctx.clone();
         let spawned = std::thread::Builder::new().name(format!("witchat-notify-{id}")).spawn(move || {
-            while let Some(frame) = rx.blocking_recv() {
+            // The server can be dropped without an async shutdown. A local
+            // stop flag breaks the ctx -> link sender -> worker ownership cycle.
+            let mut stop = ctx.stopping.subscribe();
+            while !*stop.borrow() {
+                let frame = futures::executor::block_on(async {
+                    tokio::select! {
+                        biased;
+                        _ = stop.changed() => None,
+                        frame = rx.recv() => frame,
+                    }
+                });
+                let Some(frame) = frame else { break };
                 if frame.abandoned() {
                     continue;
                 }
@@ -665,6 +681,13 @@ mod server {
                         let _ = ctx.events.send(BleEvent::Disconnected(id.clone()));
                     }
                     break;
+                }
+            }
+            {
+                let mut links = ctx.links.blocking_lock();
+                if links.get(&id).is_some_and(|link| link.is_writer(&current)) {
+                    links.remove(&id);
+                    let _ = ctx.events.send(BleEvent::Disconnected(id.clone()));
                 }
             }
             drop(characteristic);
@@ -727,6 +750,7 @@ mod tests {
             pending_announces: Default::default(),
             refresh_needed: Default::default(),
             refresh_ready: Default::default(),
+            stopping: tokio::sync::watch::channel(false).0,
             notifiers: Default::default(),
             write_fence: Default::default(),
         };

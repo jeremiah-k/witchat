@@ -94,7 +94,9 @@ fn public_router_refuses_private_sync_before_spending_answer_quota() {
         RequestSync { types: Some(bundle_types()), ..RequestSync::empty_ask() }.encode(),
     );
     let mut out = Ingest::default();
-    holder.handle_request_sync(&asker.local_peer_id(), &ask, &mut out);
+    for _ in 0..ANSWERS_PER_WINDOW {
+        holder.handle_request_sync(&asker.local_peer_id(), &ask, &mut out);
+    }
     assert!(out.outbox.is_empty());
     assert_eq!(holder.sync_stats().answered, 0);
     ask.payload = RequestSync::empty_ask().encode();

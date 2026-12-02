@@ -152,7 +152,7 @@ async fn a_send_with_no_links_reports_no_link_honestly() {
 }
 
 #[tokio::test]
-async fn frames_split_across_links_report_partial() {
+async fn loss_of_the_remaining_writer_reports_partial() {
     let mut h = harness(&[]).await;
     h.radio.alternating(&[LINK_OUT], &[LINK_IN]);
     h.wait_for("radio_state").await;
@@ -169,14 +169,8 @@ async fn frames_split_across_links_report_partial() {
     assert_eq!(done["state"], "partial", "no one link carried every frame");
     assert!(done["frames"].as_u64().unwrap() >= 2);
     let per_frame = done["links_per_frame"].as_array().unwrap();
-    for links in per_frame {
-        assert_eq!(links.as_array().unwrap().len(), 1, "each frame carried by one link");
-    }
-    assert_ne!(
-        per_frame[0].as_array().unwrap()[0],
-        per_frame[1].as_array().unwrap()[0],
-        "consecutive frames landed on different links"
-    );
+    assert_eq!(per_frame[0].as_array().unwrap().len(), 1);
+    assert!(per_frame[1..].iter().all(|links| links.as_array().unwrap().is_empty()));
     h.stop().await;
 }
 

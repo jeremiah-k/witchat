@@ -143,12 +143,21 @@ impl FrameSink for FakeRadio {
         &self,
         frame: &[u8],
         skip: &[String],
-        _targets: Option<&[LinkKey]>,
+        targets: Option<&[LinkKey]>,
     ) -> Vec<witchat_ble::LinkHandoff> {
-        self.write(frame, skip)
-            .await
+        let accepted = self.write(frame, skip).await;
+        let state = self.state.lock().unwrap();
+        accepted
             .into_iter()
-            .map(|id| witchat_ble::LinkHandoff { link: witchat_ble::LinkKey { id, generation: 1 }, handed_off: true })
+            .filter_map(|id| {
+                let generation =
+                    state.observed_links.iter().find(|(key, _)| key.id == id).map_or(1, |(key, _)| key.generation);
+                let link = LinkKey { id, generation };
+                if targets.is_some_and(|keys| !keys.contains(&link)) {
+                    return None;
+                }
+                Some(witchat_ble::LinkHandoff { link, handed_off: true })
+            })
             .collect()
     }
 

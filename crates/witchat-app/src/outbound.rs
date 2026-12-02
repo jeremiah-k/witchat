@@ -151,6 +151,7 @@ struct Job {
     plan: Plan,
     routing: Option<Routing>,
     spool: Option<(Arc<Mutex<RelaySpool>>, Instant)>,
+    retry_deadline: Option<Instant>,
     /// Tell the user when no live link accepted the packet.
     report: bool,
     /// Chat line whose send progress the UI shows.
@@ -341,7 +342,7 @@ impl<S: FrameSink> Outbound<S> {
     /// leaves already-started native work uncertain, not settled.
     pub(crate) fn send_tracked(&self, packet: &Packet) -> Result<oneshot::Receiver<SendOutcome>, QueueError> {
         let (tx, rx) = oneshot::channel();
-        self.enqueue_full(packet, None, false, None, Some(tx), Instant::now())?;
+        self.enqueue_full(packet, None, false, None, Some(tx), None)?;
         Ok(rx)
     }
 
@@ -359,8 +360,8 @@ impl<S: FrameSink> Outbound<S> {
                 stats.spool_sent += held.len() as u64;
             }
         }
-        for (packet, since) in held {
-            self.enqueue_at(&packet, None, false, None, since);
+        for (packet, since, ingress) in held {
+            self.enqueue_at(&packet, ingress, false, None, Some(since));
         }
     }
 
@@ -371,7 +372,7 @@ impl<S: FrameSink> Outbound<S> {
     }
 
     fn enqueue(&self, packet: &Packet, ingress: Option<RelayIngress>, report: bool, progress: Option<String>) {
-        self.enqueue_at(packet, ingress, report, progress, Instant::now());
+        self.enqueue_at(packet, ingress, report, progress, None);
     }
 
     fn enqueue_at(
@@ -380,7 +381,7 @@ impl<S: FrameSink> Outbound<S> {
         ingress: Option<RelayIngress>,
         report: bool,
         progress: Option<String>,
-        since: Instant,
+        since: Option<Instant>,
     ) {
         if matches!(self.enqueue_full(packet, ingress, report, progress, None, since), Err(QueueError::Full)) {
             if let Ok(mut stats) = self.stats.lock() {
@@ -396,11 +397,11 @@ impl<S: FrameSink> Outbound<S> {
         report: bool,
         progress: Option<String>,
         result: Option<oneshot::Sender<SendOutcome>>,
-        since: Instant,
+        since: Option<Instant>,
     ) -> Result<(), QueueError> {
         let type_name = MessageType::from_u8(packet.type_id).map_or("unknown", |t| t.as_str());
         let routing = Routing { links: self.links.clone(), ingress };
-        let spool = result.is_none().then(|| (self.spool.clone(), since));
+        let spool = result.is_none().then(|| (self.spool.clone(), since.unwrap_or_else(Instant::now)));
         if let Ok(mut stats) = self.stats.lock() {
             *stats.queued.entry(type_name).or_default() += 1;
             if self.lanes.is_none() {
@@ -426,6 +427,7 @@ impl<S: FrameSink> Outbound<S> {
             plan: Plan::default(),
             routing: Some(routing),
             spool,
+            retry_deadline: since.map(|at| at + crate::relay_spool::WINDOW),
             report,
             progress,
             result,
@@ -442,7 +444,13 @@ fn hold(job: &Job, stats: &Mutex<SendStats>) -> bool {
         return false;
     }
     let Ok(mut spool) = spool.lock() else { return false };
-    if spool.hold(&job.packet, recipient, fanout::message_id(&job.packet), *since) {
+    if spool.hold(
+        &job.packet,
+        recipient,
+        fanout::message_id(&job.packet),
+        *since,
+        job.routing.as_ref().and_then(|routing| routing.ingress.clone()),
+    ) {
         if let Ok(mut stats) = stats.lock() {
             stats.spooled += 1;
         }
@@ -582,6 +590,9 @@ fn plan_frames(
 /// Send one fragment of a transfer. Returns true when it is finished.
 async fn step<S: FrameSink>(sink: &S, t: &mut Transfer, evt_tx: &Sender<UiEvent>, stats: &Mutex<SendStats>) -> bool {
     if t.frames.is_none() {
+        if t.job.retry_deadline.is_some_and(|at| Instant::now() > at) {
+            return true;
+        }
         let targets = sink.link_targets().await;
         let frames = if let Some(targets) = targets {
             let (frames, selected, spool) = plan_frames(&t.job.packet, targets, &t.job.plan, t.job.routing.as_ref());
@@ -603,6 +614,9 @@ async fn step<S: FrameSink>(sink: &S, t: &mut Transfer, evt_tx: &Sender<UiEvent>
             tracing::info!(frames = frames.len(), "file: transfer started");
         }
         t.frames = Some(frames);
+    }
+    if t.next == 0 && t.job.retry_deadline.is_some_and(|at| Instant::now() > at) {
+        return true;
     }
     let frames = t.frames.as_deref().unwrap_or_default();
     let total = frames.len();
@@ -934,6 +948,7 @@ mod tests {
             plan: Plan::default(),
             routing: None,
             spool: None,
+            retry_deadline: None,
             report: false,
             progress: None,
             result: Some(result),
@@ -974,6 +989,7 @@ mod tests {
             plan: Plan::default(),
             routing: None,
             spool: None,
+            retry_deadline: None,
             report: false,
             progress: None,
             result: None,
@@ -1032,6 +1048,7 @@ mod tests {
             plan: Plan::default(),
             routing: None,
             spool: None,
+            retry_deadline: None,
             report: false,
             progress: None,
             result: Some(result),
@@ -1067,6 +1084,7 @@ mod tests {
             plan: Plan::default(),
             routing: Some(routing),
             spool: Some((spool.clone(), since)),
+            retry_deadline: None,
             report: false,
             progress: None,
             result: None,
@@ -1092,6 +1110,7 @@ mod tests {
             plan: Plan::default(),
             routing: None,
             spool: None,
+            retry_deadline: None,
             report: true,
             progress: Some("file".into()),
             result: None,
@@ -1118,6 +1137,7 @@ mod tests {
                 plan: plan.clone(),
                 routing: None,
                 spool: None,
+                retry_deadline: None,
                 report: false,
                 progress: None,
                 result: None,
@@ -1144,6 +1164,7 @@ mod tests {
             plan: Plan::default(),
             routing: None,
             spool: None,
+            retry_deadline: None,
             report: false,
             progress: None,
             result: None,
@@ -1203,6 +1224,7 @@ mod tests {
                 plan: Plan::default(),
                 routing: None,
                 spool: None,
+                retry_deadline: None,
                 report: true,
                 progress: Some("f".into()),
                 result: None,
@@ -1217,6 +1239,7 @@ mod tests {
                 plan: Plan::default(),
                 routing: None,
                 spool: None,
+                retry_deadline: None,
                 report: false,
                 progress: None,
                 result: None,

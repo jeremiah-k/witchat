@@ -4,6 +4,7 @@
 //! within a minute. Bounded by count and payload bytes, oldest evicted
 //! first: a small compressed frame can expand a lot downstream.
 
+use crate::outbound::RelayIngress;
 use std::collections::{HashSet, VecDeque};
 use std::time::{Duration, Instant};
 use witchat_protocol::Packet;
@@ -18,6 +19,7 @@ struct Held {
     key: (String, String),
     packet: Packet,
     at: Instant,
+    ingress: Option<RelayIngress>,
 }
 
 #[derive(Default)]
@@ -35,7 +37,14 @@ impl RelaySpool {
 
     /// Hold `packet` for `recipient` unless it is already held or larger
     /// than the whole budget. Returns true when newly held.
-    pub fn hold(&mut self, packet: &Packet, recipient: String, message_id: String, now: Instant) -> bool {
+    pub fn hold(
+        &mut self,
+        packet: &Packet,
+        recipient: String,
+        message_id: String,
+        now: Instant,
+        ingress: Option<RelayIngress>,
+    ) -> bool {
         let key = (recipient, message_id);
         if self.keys.contains(&key) || packet.payload.len() > BYTE_BUDGET {
             return false;
@@ -43,7 +52,7 @@ impl RelaySpool {
         self.keys.insert(key.clone());
         self.bytes += packet.payload.len();
         let index = self.held.partition_point(|held| held.at <= now);
-        self.held.insert(index, Held { key, packet: packet.clone(), at: now });
+        self.held.insert(index, Held { key, packet: packet.clone(), at: now, ingress });
         while self.held.len() > CAPACITY || self.bytes > BYTE_BUDGET {
             self.pop_oldest();
         }
@@ -52,9 +61,13 @@ impl RelaySpool {
 
     /// Everything still inside the window, oldest first; the spool empties.
     /// Preserve the admission time when a drained packet still needs holding.
-    pub fn drain(&mut self, now: Instant) -> Vec<(Packet, Instant)> {
-        let out =
-            self.held.drain(..).filter(|h| now.duration_since(h.at) <= WINDOW).map(|h| (h.packet, h.at)).collect();
+    pub fn drain(&mut self, now: Instant) -> Vec<(Packet, Instant, Option<RelayIngress>)> {
+        let out = self
+            .held
+            .drain(..)
+            .filter(|h| now.duration_since(h.at) <= WINDOW)
+            .map(|h| (h.packet, h.at, h.ingress))
+            .collect();
         self.keys.clear();
         self.bytes = 0;
         out
@@ -86,26 +99,26 @@ mod tests {
     fn holds_once_and_drains_within_the_window() {
         let t0 = Instant::now();
         let mut spool = RelaySpool::default();
-        assert!(spool.hold(&packet(10), "p2".into(), "m1".into(), t0));
-        assert!(!spool.hold(&packet(10), "p2".into(), "m1".into(), t0), "same message, same recipient");
-        assert!(spool.hold(&packet(10), "p3".into(), "m1".into(), t0 + Duration::from_secs(30)));
+        assert!(spool.hold(&packet(10), "p2".into(), "m1".into(), t0, None));
+        assert!(!spool.hold(&packet(10), "p2".into(), "m1".into(), t0, None), "same message, same recipient");
+        assert!(spool.hold(&packet(10), "p3".into(), "m1".into(), t0 + Duration::from_secs(30), None));
         let out = spool.drain(t0 + Duration::from_secs(70));
         assert_eq!(out.len(), 1, "the first one aged out");
         assert_eq!(spool.len(), 0);
-        assert!(spool.hold(&packet(10), "p2".into(), "m1".into(), t0), "drained keys can be held again");
+        assert!(spool.hold(&packet(10), "p2".into(), "m1".into(), t0, None), "drained keys can be held again");
     }
 
     #[test]
     fn budget_and_capacity_evict_the_oldest() {
         let t0 = Instant::now();
         let mut spool = RelaySpool::default();
-        assert!(!spool.hold(&packet(BYTE_BUDGET + 1), "p".into(), "huge".into(), t0));
-        spool.hold(&packet(BYTE_BUDGET / 2), "p".into(), "a".into(), t0);
-        spool.hold(&packet(BYTE_BUDGET / 2), "p".into(), "b".into(), t0);
-        spool.hold(&packet(1), "p".into(), "c".into(), t0);
+        assert!(!spool.hold(&packet(BYTE_BUDGET + 1), "p".into(), "huge".into(), t0, None));
+        spool.hold(&packet(BYTE_BUDGET / 2), "p".into(), "a".into(), t0, None);
+        spool.hold(&packet(BYTE_BUDGET / 2), "p".into(), "b".into(), t0, None);
+        spool.hold(&packet(1), "p".into(), "c".into(), t0, None);
         assert_eq!(spool.len(), 2, "a evicted to fit c");
         for i in 0..CAPACITY + 5 {
-            spool.hold(&packet(1), "p".into(), format!("n{i}"), t0);
+            spool.hold(&packet(1), "p".into(), format!("n{i}"), t0, None);
         }
         assert_eq!(spool.len(), CAPACITY);
         spool.prune(t0 + WINDOW + Duration::from_secs(1));

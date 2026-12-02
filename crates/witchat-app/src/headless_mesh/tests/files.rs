@@ -45,10 +45,9 @@ async fn public_file_fragment_roundtrip_has_stable_verified_evidence() {
     assert_eq!(received["provenance"], "live");
     assert_eq!(received["verified"], true);
     assert_eq!(received["mime_type"], "application/octet-stream");
-    assert_eq!(
-        received["key"],
-        file_key(received["peer_id"].as_str().unwrap(), packet.timestamp, &Sha256::digest(&packet.payload))
-    );
+    let sender = hexutil::encode(&packet.sender_id);
+    assert_eq!(received["peer_id"], sender);
+    assert_eq!(received["key"], file_key(&sender, packet.timestamp, &Sha256::digest(&packet.payload)));
     assert_eq!(h.stop().await, ShutdownReason::Eof);
 }
 

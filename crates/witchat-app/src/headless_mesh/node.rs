@@ -395,9 +395,6 @@ impl<S: HeadlessRadio> Node<S> {
         if !self.new_send_id(&request_id) {
             return;
         }
-        if !self.has_send_slot(&request_id) {
-            return;
-        }
         let file = match decode_public_file(value) {
             Ok(file) => file,
             Err((state, detail)) => {
@@ -406,6 +403,9 @@ impl<S: HeadlessRadio> Node<S> {
                 return;
             }
         };
+        if !self.has_send_slot(&request_id) {
+            return;
+        }
         let Some(timestamp) = self.next_public_timestamp() else {
             self.error(Some(&request_id), "no fresh send timestamp available");
             return;

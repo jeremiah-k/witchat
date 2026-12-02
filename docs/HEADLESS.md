@@ -78,8 +78,11 @@ the `shutdown` command. The shutdown deadline starts on EOF, a shutdown
 command read from stdin, interrupt, or pipe failure. A shutdown command starts
 that deadline even if radio registration is still pending. A full command queue
 allows at most two seconds for admission. If admission expires, this wait
-counts toward the four-second process deadline. Once stdout fails, the node
-stops admitting public sends. Interrupt and input failure also fence new
+counts toward the four-second process deadline. Adapter discovery has a
+five-second startup allowance, independently of shutdown. Once a stdout
+failure is recorded, the node stops admitting public sends. Commands admitted
+before that failure is recorded may lack a readable receipt; the parent must
+regard their outcome as uncertain. Interrupt and input failure also fence new
 send admission; EOF and requested shutdown may drain already admitted
 commands. After a shutdown command the parent
 can keep stdin open while waiting for the child to exit. Keep draining stdout

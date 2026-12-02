@@ -12,6 +12,9 @@ impl<S: HeadlessRadio> Node<S> {
     }
 
     pub(super) fn send_announce(&mut self) {
+        if self.evt_tx.stop.reason().is_some_and(|reason| !reason.drains_commands()) {
+            return;
+        }
         if let Some(packet) = self.router.build_announce() {
             self.router.remember_public(&packet);
             self.out.send(&packet);

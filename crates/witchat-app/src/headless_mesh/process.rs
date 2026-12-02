@@ -76,6 +76,19 @@ impl Stop {
         *self.output_failed.lock().unwrap_or_else(|p| p.into_inner())
     }
 
+    /// Orderly EOF and shutdown may still drain the already admitted commands.
+    pub(super) async fn wait_fatal(&self) -> ShutdownReason {
+        let mut changes = self.reason.subscribe();
+        loop {
+            if let Some((reason, _)) = *changes.borrow_and_update() {
+                if !reason.drains_commands() {
+                    return reason;
+                }
+            }
+            let _ = changes.changed().await;
+        }
+    }
+
     pub(super) async fn wait(&self) -> ShutdownReason {
         let mut changes = self.reason.subscribe();
         loop {
@@ -136,7 +149,11 @@ fn read_command(input: &mut impl BufRead) -> io::Result<Option<CommandLine>> {
     let mut line = Vec::new();
     let mut too_long = false;
     loop {
-        let bytes = input.fill_buf()?;
+        let bytes = match input.fill_buf() {
+            Ok(bytes) => bytes,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        };
         if bytes.is_empty() {
             if line.is_empty() && !too_long {
                 return Ok(None);
@@ -214,18 +231,22 @@ pub(super) fn run_with<F: Future<Output = Result<()>>>(
                 let began = Instant::now();
                 let deadline = began + COMMAND_ADMISSION_WAIT;
                 let mut pending = line;
+                let mut retrying = false;
                 loop {
+                    if retrying {
+                        if input_stop.reason().is_some() {
+                            return;
+                        }
+                        if Instant::now() >= deadline {
+                            input_stop.request_at(ShutdownReason::InputFailed, began);
+                            return;
+                        }
+                    }
                     match cmd_tx.try_send(pending) {
                         Ok(()) => break,
                         Err(mpsc::error::TrySendError::Closed(_)) => return,
                         Err(mpsc::error::TrySendError::Full(line)) => {
-                            if input_stop.reason().is_some() {
-                                return;
-                            }
-                            if Instant::now() >= deadline {
-                                input_stop.request_at(ShutdownReason::InputFailed, began);
-                                return;
-                            }
+                            retrying = true;
                             pending = line;
                             thread::sleep(Duration::from_millis(5));
                         }
@@ -318,6 +339,31 @@ mod tests {
         let mut input = io::BufReader::with_capacity(17, bytes.as_slice());
         assert!(matches!(read_command(&mut input).unwrap(), Some(CommandLine::TooLong)));
         assert!(matches!(read_command(&mut input).unwrap(), Some(CommandLine::InvalidUtf8)));
+        assert!(matches!(read_command(&mut input).unwrap(), Some(CommandLine::Text(line)) if line == "{}"));
+        assert!(read_command(&mut input).unwrap().is_none());
+    }
+
+    #[test]
+    fn interrupted_read_preserves_the_command_prefix() {
+        struct InterruptedReader(u8);
+        impl io::Read for InterruptedReader {
+            fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+                self.0 += 1;
+                match self.0 {
+                    1 => {
+                        out[0] = b'{';
+                        Ok(1)
+                    }
+                    2 => Err(io::ErrorKind::Interrupted.into()),
+                    3 => {
+                        out[..2].copy_from_slice(b"}\n");
+                        Ok(2)
+                    }
+                    _ => Ok(0),
+                }
+            }
+        }
+        let mut input = io::BufReader::with_capacity(2, InterruptedReader(0));
         assert!(matches!(read_command(&mut input).unwrap(), Some(CommandLine::Text(line)) if line == "{}"));
         assert!(read_command(&mut input).unwrap().is_none());
     }

@@ -64,6 +64,8 @@ const RADIO_REPORT_EVERY: Duration = Duration::from_secs(30);
 const FRAGMENT_REPAIR_EVERY: Duration = Duration::from_secs(2);
 /// The whole shutdown, including the radio release, fits in this budget.
 const STOP_WAIT: Duration = Duration::from_secs(3);
+/// Adapter discovery does not own a scan or peripheral registration yet.
+const ADAPTER_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// What the headless loop needs from a radio beyond the frame sink: the
 /// lifecycle calls it makes directly. The real radio is [`BleCentral`];
@@ -367,6 +369,22 @@ async fn node_process(
     cmd_rx: mpsc::Receiver<CommandLine>,
     evt_tx: ProtocolOutput,
 ) -> Result<()> {
+    let stop = evt_tx.stop.clone();
+    // Creating these platform signal streams registers the handler before
+    // synchronous identity setup can block the worker.
+    #[cfg(unix)]
+    let mut interrupts = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
+    #[cfg(windows)]
+    let mut interrupts = tokio::signal::windows::ctrl_c()?;
+    #[cfg(any(unix, windows))]
+    {
+        let stop = stop.clone();
+        tokio::spawn(async move {
+            if interrupts.recv().await.is_some() {
+                stop.request(ShutdownReason::Interrupt);
+            }
+        });
+    }
     let identity = match identity_store::load_or_create(nickname) {
         Ok(identity) => identity,
         Err(_) => {
@@ -377,14 +395,14 @@ async fn node_process(
             anyhow::bail!("headless identity setup failed");
         }
     };
-    let stop = evt_tx.stop.clone();
-    tokio::spawn(async move {
-        match tokio::signal::ctrl_c().await {
-            Ok(()) => stop.request(ShutdownReason::Interrupt),
-            Err(_) => tracing::warn!("headless: could not register Ctrl-C handler"),
+    let discovered = tokio::select! {
+        biased;
+        reason = stop.wait_fatal() => Err(format!("adapter startup stopped: {reason:?}")),
+        result = tokio::time::timeout(ADAPTER_DISCOVERY_TIMEOUT, BleCentral::connect_adapter()) => {
+            result.unwrap_or_else(|_| Err("BLE adapter discovery timed out".into()))
         }
-    });
-    let mut central = match BleCentral::connect_adapter().await {
+    };
+    let mut central = match discovered {
         Ok(central) => central,
         Err(reason) => {
             let _ = run_node(
@@ -403,14 +421,17 @@ async fn node_process(
     central.set_low_power(radio.low_power);
     let scan = Arc::new(central);
     let events = scan.subscribe();
-    let scan_c = scan.clone();
-    tokio::spawn(async move { scan_c.maintain_scan().await });
-    let pump_c = scan.clone();
-    tokio::spawn(async move {
-        let _ = pump_c.pump().await;
-    });
+    let starting = !stop.reason().is_some_and(|reason| !reason.drains_commands());
+    if starting {
+        let scan_c = scan.clone();
+        tokio::spawn(async move { scan_c.maintain_scan().await });
+        let pump_c = scan.clone();
+        tokio::spawn(async move {
+            let _ = pump_c.pump().await;
+        });
+    }
     // The task retains the native registration gate if shutdown overtakes it.
-    let registration = radio.advertise.then(|| {
+    let registration = (starting && radio.advertise).then(|| {
         let radio = scan.clone();
         tokio::spawn(async move { radio.start_peripheral().await })
     });

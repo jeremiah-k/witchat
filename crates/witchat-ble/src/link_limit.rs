@@ -79,14 +79,15 @@ impl LinkLimit {
     /// Largest payload one unacknowledged write or notification can carry,
     /// once negotiated.
     pub(crate) fn max_write(&self) -> Option<usize> {
-        #[cfg(target_os = "linux")]
-        return self.notification_capacity;
+        self.packet_capacity().or_else(|| self.stream_limit())
+    }
+
+    /// Preferred stream write size, without another notification-size query.
+    pub(crate) fn stream_limit(&self) -> Option<usize> {
         #[cfg(windows)]
-        return self
-            .packet_capacity()
-            .or_else(|| self.source.as_ref().and_then(|s| s.max_payload()).filter(|n| *n >= NEGOTIATED_MIN));
-        #[cfg(not(any(windows, target_os = "linux")))]
-        return None;
+        return self.source.as_ref().and_then(|s| s.max_payload()).filter(|n| *n >= NEGOTIATED_MIN);
+        #[cfg(not(windows))]
+        None
     }
 }
 

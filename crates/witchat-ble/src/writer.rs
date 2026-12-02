@@ -9,12 +9,13 @@
 use crate::backoff::AttachBackoff;
 use crate::central::{BleEvent, Link};
 use crate::link_limit::LinkLimit;
-use crate::native::{BtleplugGatt, NativeGatt};
+use crate::native::{supports_duplex, BtleplugGatt, NativeGatt};
 use crate::scan_error::{explain_write_error, is_closed_link_error, is_stale_object_error, is_transient_write_error};
 use crate::write_frame::{WriteFence, WriteFrame};
 use btleplug::api::{CharPropFlags, Characteristic, WriteType};
 use btleplug::platform::Peripheral;
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, mpsc, Mutex};
@@ -30,6 +31,7 @@ const FAST_WRITE_GAP: Duration = Duration::from_millis(8);
 /// Retired-proxy recoveries one link may attempt before the link is given up
 /// for a fresh attach, which rebuilds every object from scratch.
 const PROXY_RECOVERIES: u32 = 3;
+const RECOVERY_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Clone)]
 pub(crate) struct WriterCtx {
@@ -39,6 +41,7 @@ pub(crate) struct WriterCtx {
     pub write_fence: Arc<WriteFence>,
     pub writers: Arc<Mutex<HashSet<String>>>,
     pub shutdown_cleanup_failed: Arc<Mutex<HashSet<String>>>,
+    pub native_operation_unknown: Arc<AtomicBool>,
 }
 
 pub(crate) fn spawn(
@@ -110,10 +113,25 @@ pub(crate) async fn run_link<G: NativeGatt>(
             result = write_frame(&gatt, &characteristic, kind, &frame, &ctx.write_fence).await;
         }
         if matches!(&result, Err(msg) if is_stale_object_error(msg)) {
-            match resolve_characteristic(&gatt, &characteristic, &mut recoveries).await {
-                Ok(fresh) => characteristic = fresh,
-                Err(err) => {
+            if frame.abandoned() || ctx.write_fence.is_closed() {
+                frame.complete(false);
+                drop_dead_link(&id, &current, &ctx).await;
+                break;
+            }
+            let recovery =
+                tokio::time::timeout(RECOVERY_TIMEOUT, resolve_characteristic(&gatt, &characteristic, &mut recoveries))
+                    .await;
+            match recovery {
+                Ok(Ok(fresh)) => characteristic = fresh,
+                Ok(Err(err)) => {
                     warn!(%id, error = %err, "could not recover retired GATT characteristic");
+                    frame.complete(false);
+                    drop_dead_link(&id, &current, &ctx).await;
+                    break;
+                }
+                Err(_) => {
+                    ctx.native_operation_unknown.store(true, Ordering::SeqCst);
+                    warn!(%id, "GATT rediscovery timed out");
                     frame.complete(false);
                     drop_dead_link(&id, &current, &ctx).await;
                     break;
@@ -125,7 +143,27 @@ pub(crate) async fn run_link<G: NativeGatt>(
             }
             if frame.abandoned() || ctx.write_fence.is_closed() {
                 frame.complete(false);
-                continue;
+                drop_dead_link(&id, &current, &ctx).await;
+                break;
+            }
+            // Rediscovery may replace the native characteristic and its
+            // subscription. A write-only recovery is not a live duplex link.
+            let subscribed = tokio::time::timeout(RECOVERY_TIMEOUT, gatt.subscribe(&characteristic)).await;
+            if subscribed.is_err() {
+                ctx.native_operation_unknown.store(true, Ordering::SeqCst);
+            }
+            if !matches!(&subscribed, Ok(Ok(()))) {
+                warn!(%id, ?subscribed, "could not restore notification subscription");
+                frame.complete(false);
+                drop_dead_link(&id, &current, &ctx).await;
+                break;
+            }
+            if !ctx.links.lock().await.get(&id).is_some_and(|link| link.is_writer(&current))
+                || frame.abandoned()
+                || ctx.write_fence.is_closed()
+            {
+                frame.complete(false);
+                break;
             }
             kind = pick_write_type(
                 frame.data.len(),
@@ -181,12 +219,6 @@ pub(crate) async fn run_link<G: NativeGatt>(
             Ok(Ok(())) => {
                 failed.remove(&id);
             }
-            Ok(Err(err)) if is_stale_object_error(&err) => {
-                // The device object is already gone from the OS: nothing on
-                // this address can be held, so the release is proven.
-                info!(%id, "the OS already retired this device object; the link is released");
-                failed.remove(&id);
-            }
             result => {
                 failed.insert(id.clone());
                 warn!(%id, ?result, "could not confirm writer disconnect");
@@ -229,7 +261,7 @@ async fn resolve_characteristic<G: NativeGatt>(
     let service = characteristic.service_uuid;
     chars
         .into_iter()
-        .find(|c| c.uuid == uuid && c.service_uuid == service)
+        .find(|c| c.uuid == uuid && c.service_uuid == service && supports_duplex(c))
         .ok_or_else(|| format!("characteristic {uuid} missing from service {service} after rediscovery"))
 }
 
@@ -329,6 +361,7 @@ mod tests {
         written_characteristics: Arc<std::sync::Mutex<Vec<Characteristic>>>,
         discovery_calls: Arc<AtomicU32>,
         disconnect_calls: Arc<AtomicU32>,
+        subscribe_calls: Arc<AtomicU32>,
     }
 
     fn script<T: Clone>(s: &std::sync::Mutex<VecDeque<Result<T, String>>>) -> Result<T, String> {
@@ -345,6 +378,7 @@ mod tests {
                 written_characteristics: Default::default(),
                 discovery_calls: Arc::new(AtomicU32::new(0)),
                 disconnect_calls: Arc::new(AtomicU32::new(0)),
+                subscribe_calls: Arc::new(AtomicU32::new(0)),
             }
         }
 
@@ -380,7 +414,8 @@ mod tests {
         }
 
         async fn subscribe(&self, _characteristic: &Characteristic) -> Result<(), String> {
-            unreachable!("the writer never subscribes")
+            self.subscribe_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(())
         }
 
         async fn disconnect(&self) -> Result<(), String> {
@@ -407,6 +442,7 @@ mod tests {
                 write_fence: Arc::new(WriteFence::default()),
                 writers: Arc::new(Mutex::new(HashSet::new())),
                 shutdown_cleanup_failed: Arc::new(Mutex::new(HashSet::new())),
+                native_operation_unknown: Default::default(),
             };
             Self { ctx, limit: Arc::new(LinkLimit::unknown()), events: events.subscribe() }
         }
@@ -465,6 +501,7 @@ mod tests {
         assert!(h.ctx.links.lock().await.contains_key("AA:BB"), "the recovered link stays published");
         assert_eq!(gatt.calls(), (3, 1, 0), "one recovery discovery between the failed and the fresh write");
         assert_eq!(*gatt.written_characteristics.lock().unwrap(), vec![characteristic(), fresh.clone(), fresh]);
+        assert_eq!(gatt.subscribe_calls.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
@@ -485,14 +522,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rediscovery_without_the_original_service_characteristic_drops_the_link() {
+    async fn rediscovery_without_a_duplex_characteristic_on_the_original_service_drops_the_link() {
         let mut h = Harness::new();
         // A MAC rotation rebuilt the GATT tree without the bitchat
         // characteristic: the recovery's own verdict must retire the link at
         // once, not leave it to the silent-link sweep.
         let mut other_service = characteristic();
         other_service.service_uuid = witchat_protocol::constants::SERVICE_UUID_TESTNET;
-        let gatt = FakeGatt::new(vec![Err(STALE_WRITE.into())], vec![Ok(vec![other_service])]);
+        let mut receive_only = characteristic();
+        receive_only.properties = CharPropFlags::NOTIFY;
+        let gatt = FakeGatt::new(vec![Err(STALE_WRITE.into())], vec![Ok(vec![other_service, receive_only])]);
         let tx = h.run("AA:BB", gatt.clone()).await;
         let (frame, receipt) = WriteFrame::tracked(vec![1]);
         tx.send(frame).await.unwrap();
@@ -523,10 +562,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_disconnect_the_os_cannot_perform_proves_release_only_when_the_object_is_retired() {
+    async fn only_a_confirmed_disconnect_clears_release_uncertainty() {
         // A link the silent-link sweep already removed: the writer wakes on
         // the next frame, finds itself retired, and disconnects natively.
-        for (disconnect, released) in [(Err(STALE_DISCONNECT.into()), true), (Err("link busy".into()), false)] {
+        for (disconnect, released) in
+            [(Ok(()), true), (Err(STALE_DISCONNECT.into()), false), (Err("link busy".into()), false)]
+        {
             let h = Harness::new();
             let gatt = FakeGatt::new(Vec::new(), Vec::new()).with_disconnects(vec![disconnect.clone()]);
             let id = "AA:BB";

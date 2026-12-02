@@ -5,8 +5,15 @@
 //! whose session went away. The link logic drives these calls through the
 //! trait so a simulated OS object lifecycle can exercise recovery paths.
 
-use btleplug::api::{Characteristic, Peripheral as _, WriteType};
+use btleplug::api::{CharPropFlags, Characteristic, Peripheral as _, WriteType};
 use btleplug::platform::Peripheral;
+
+/// A central mesh link needs both a write mode and a receive subscription.
+pub(crate) fn supports_duplex(characteristic: &Characteristic) -> bool {
+    let properties = characteristic.properties;
+    properties.intersects(CharPropFlags::WRITE | CharPropFlags::WRITE_WITHOUT_RESPONSE)
+        && properties.intersects(CharPropFlags::NOTIFY | CharPropFlags::INDICATE)
+}
 
 /// One link's native operations. Error strings carry the platform error
 /// text, since the classifiers in `scan_error` match on it.

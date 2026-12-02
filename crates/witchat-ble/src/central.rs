@@ -6,8 +6,7 @@ use crate::link_limit::LinkLimit;
 use crate::native::BtleplugGatt;
 use crate::report::{LinkEntry, RadioReport, ScanEntry};
 use crate::scan_error::{
-    explain_scan_error, is_already_scanning, is_expected_attach_error, is_retryable_scan_error, is_stale_object_error,
-    radio_off_hint,
+    explain_scan_error, is_already_scanning, is_expected_attach_error, is_retryable_scan_error, radio_off_hint,
 };
 use crate::write_frame::{WriteFence, WriteFrame};
 use crate::writer::{self, WriterCtx};
@@ -282,8 +281,8 @@ pub struct BleCentral {
     observed_addresses: Mutex<AddressHistory>,
     stop_signal: watch::Sender<bool>,
     shutdown_cleanup_failed: Arc<Mutex<HashSet<String>>>,
-    // A cancelled WinRT discovery may outlive its Rust future.
-    native_attach_unknown: AtomicBool,
+    // A cancelled native operation may outlive its Rust future.
+    native_operation_unknown: Arc<AtomicBool>,
     backoff: Arc<Mutex<AttachBackoff>>,
     denials: Mutex<DenialWatch>,
     /// Phones that connected but timed out, for [`denials::STALL_HINT`].
@@ -337,7 +336,7 @@ impl BleCentral {
             observed_addresses: Mutex::new(AddressHistory::default()),
             stop_signal: watch::channel(false).0,
             shutdown_cleanup_failed: Default::default(),
-            native_attach_unknown: AtomicBool::new(false),
+            native_operation_unknown: Arc::new(AtomicBool::new(false)),
             backoff: Arc::new(Mutex::new(AttachBackoff::default())),
             denials: Mutex::new(DenialWatch::default()),
             stalls: Mutex::new(DenialWatch::needing(STALLED_PHONES)),
@@ -723,12 +722,6 @@ impl BleCentral {
                     Ok(Ok(())) => {
                         failed.lock().await.remove(&cleanup_id);
                     }
-                    Ok(Err(err)) if is_stale_object_error(&err.to_string()) => {
-                        // The OS already retired this device object: nothing
-                        // on the address can be held, so the release is proven.
-                        info!(id = %cleanup_id, "the OS already retired this device object; the link is released");
-                        failed.lock().await.remove(&cleanup_id);
-                    }
                     result => {
                         warn!(id = %cleanup_id, ?result, "attach disconnect did not complete successfully");
                     }
@@ -750,7 +743,7 @@ impl BleCentral {
         // btleplug can drop a WinRT async operation without acknowledging
         // native cancellation. A later snapshot cannot settle that operation.
         #[cfg(windows)]
-        self.native_attach_unknown.store(true, Ordering::SeqCst);
+        self.native_operation_unknown.store(true, Ordering::SeqCst);
     }
 
     async fn attach_inner(&self, peripheral: Peripheral, id: String, name: String) -> Result<(), String> {
@@ -769,7 +762,7 @@ impl BleCentral {
         let notifications = until_stopping(&self.stop_signal, peripheral.notifications())
             .await
             .ok_or_else(|| format!("{name}: shutting down"))?
-            .ok();
+            .map_err(|err| format!("open notifications for {name}: {err}"))?;
         // On Windows this may own a blocking native session query. Do not
         // abandon it and then report successful release; the outer shutdown
         // deadline still bounds the headless process if the query stalls.
@@ -785,6 +778,7 @@ impl BleCentral {
             write_fence: self.write_fence.clone(),
             writers: self.writers.clone(),
             shutdown_cleanup_failed: self.shutdown_cleanup_failed.clone(),
+            native_operation_unknown: self.native_operation_unknown.clone(),
         };
         {
             let mut writers = self.writers.lock().await;
@@ -803,7 +797,8 @@ impl BleCentral {
         self.denials.lock().await.linked();
         self.stalls.lock().await.linked();
         self.jammed.lock().await.linked();
-        if let Some(mut notifications) = notifications {
+        {
+            let mut notifications = notifications;
             let events = self.events.clone();
             let links = self.links.clone();
             let stopping = self.stop_signal.clone();
@@ -840,10 +835,13 @@ impl BleCentral {
             .await
             .iter()
             .filter(|(_, link)| !link.tx.is_closed())
-            .map(|(id, link)| LinkTarget {
-                key: LinkKey { id: id.clone(), generation: link.generation },
-                write_limit: link.limit.max_write(),
-                packet_capacity: link.limit.packet_capacity(),
+            .map(|(id, link)| {
+                let packet_capacity = link.limit.packet_capacity();
+                LinkTarget {
+                    key: LinkKey { id: id.clone(), generation: link.generation },
+                    write_limit: packet_capacity.or_else(|| link.limit.stream_limit()),
+                    packet_capacity,
+                }
             })
             .collect();
         targets.sort_by(|a, b| a.key.cmp(&b.key));
@@ -1125,12 +1123,12 @@ impl BleCentral {
         };
         #[cfg(not(any(windows, target_os = "linux")))]
         let (held, held_known) = (Vec::<String>::new(), ids.is_empty() && observed_ids.is_empty());
-        let attach_settled = !self.native_attach_unknown.load(Ordering::SeqCst);
+        let native_settled = !self.native_operation_unknown.load(Ordering::SeqCst);
         // A native operation can still change the census after a query returns.
-        let held_known = held_known && writers_finished && attach_settled && !history_overflow;
+        let held_known = held_known && writers_finished && native_settled && !history_overflow;
         #[cfg(target_os = "linux")]
         let held_known = held_known && disconnected;
-        let released = scan_stopped && peripheral_released && disconnected && attach_settled;
+        let released = scan_stopped && peripheral_released && disconnected && native_settled;
         info!(
             advertised,
             links,

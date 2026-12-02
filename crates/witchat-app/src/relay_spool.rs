@@ -36,7 +36,7 @@ impl RelaySpool {
     }
 
     /// Hold `packet` for `recipient` unless it is already held or larger
-    /// than the whole budget. Returns true when newly held.
+    /// than the whole budget. Returns true when newly held and retained.
     pub fn hold(
         &mut self,
         packet: &Packet,
@@ -52,11 +52,15 @@ impl RelaySpool {
         self.keys.insert(key.clone());
         self.bytes += packet.payload.len();
         let index = self.held.partition_point(|held| held.at <= now);
-        self.held.insert(index, Held { key, packet: packet.clone(), at: now, ingress });
+        self.held.insert(index, Held { key: key.clone(), packet: packet.clone(), at: now, ingress });
         while self.held.len() > CAPACITY || self.bytes > BYTE_BUDGET {
             self.pop_oldest();
         }
-        true
+        self.keys.contains(&key)
+    }
+
+    pub fn contains(&self, recipient: &str, message_id: &str) -> bool {
+        self.keys.contains(&(recipient.to_owned(), message_id.to_owned()))
     }
 
     /// Everything still inside the window, oldest first; the spool empties.
@@ -106,6 +110,18 @@ mod tests {
         assert_eq!(out.len(), 1, "the first one aged out");
         assert_eq!(spool.len(), 0);
         assert!(spool.hold(&packet(10), "p2".into(), "m1".into(), t0, None), "drained keys can be held again");
+    }
+
+    #[test]
+    fn reholding_an_older_entry_does_not_evict_newer_work() {
+        let t0 = Instant::now();
+        let mut spool = RelaySpool::default();
+        assert!(spool.hold(&packet(BYTE_BUDGET), "p".into(), "new".into(), t0 + Duration::from_secs(1), None));
+        assert!(!spool.hold(&packet(1), "p".into(), "old".into(), t0, None));
+        let held = spool.drain(t0 + Duration::from_secs(2));
+        assert_eq!(held.len(), 1);
+        assert_eq!(held[0].0.payload.len(), BYTE_BUDGET);
+        assert_eq!(held[0].1, t0 + Duration::from_secs(1));
     }
 
     #[test]

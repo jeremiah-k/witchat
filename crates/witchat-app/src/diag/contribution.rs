@@ -78,7 +78,7 @@ impl Snapshot {
             (_, groups) => format!("you are the only link between {groups} groups of neighbors"),
         };
         let held = format!(
-            "{} directed packets sent when a link came back · {} courier letters handed over · carrying {} now",
+            "{} held directed packets queued when a link came back · {} courier letters handed over · carrying {} now",
             self.sent.spool_sent, m.courier_delivered, self.courier
         );
         let gossip = format!("answered {} sync requests · resent {} packets", m.sync.answered, m.sync.sent);

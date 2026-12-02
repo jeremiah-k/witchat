@@ -174,8 +174,17 @@ pub(crate) struct RelayIngress {
 }
 
 impl Routing {
-    fn plan(&self, packet: &Packet, targets: Option<&[LinkTarget]>, excluded: &[String]) -> Plan {
+    fn plan(&mut self, packet: &Packet, targets: Option<&[LinkTarget]>, excluded: &[String]) -> Plan {
         let links = self.links.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        // Resolve and retain the original ingress peer under the same binding
+        // snapshot used by the plan. A replacement generation cannot supply it.
+        if let Some(ingress) = self.ingress.as_mut() {
+            if ingress.peer.is_none()
+                && links.key(&ingress.link).is_some_and(|key| Some(key.generation) == ingress.generation)
+            {
+                ingress.peer = links.peer_of(&ingress.link).map(str::to_owned);
+            }
+        }
         let observed = links.views();
         let views = if let Some(targets) = targets {
             targets
@@ -193,7 +202,6 @@ impl Routing {
         };
         let (ingress_link, ingress_peer) = self.ingress.as_ref().map_or((None, None), |ingress| {
             let observed = links.key(&ingress.link);
-            let same_binding = observed.as_ref().is_some_and(|key| Some(key.generation) == ingress.generation);
             let same_writer = ingress.generation.is_none()
                 || targets.map_or_else(
                     || observed.as_ref().is_none_or(|key| Some(key.generation) == ingress.generation),
@@ -203,10 +211,7 @@ impl Routing {
                         })
                     },
                 );
-            (
-                same_writer.then_some(ingress.link.as_str()),
-                ingress.peer.as_deref().or_else(|| same_binding.then(|| links.peer_of(&ingress.link)).flatten()),
-            )
+            (same_writer.then_some(ingress.link.as_str()), ingress.peer.as_deref())
         });
         let mut plan = fanout::plan_from(packet, &views, ingress_link, ingress_peer, excluded);
         if let Some(id) = ingress_link {
@@ -236,7 +241,7 @@ pub struct SendStats {
     pub no_link: u64,
     /// Directed packets held for a link (see `relay_spool`).
     pub spooled: u64,
-    /// Held packets sent once a link came up.
+    /// Held packets with every frame admitted to at least one local queue.
     pub spool_sent: u64,
     pub queue_dropped: u64,
 }
@@ -355,13 +360,21 @@ impl<S: FrameSink> Outbound<S> {
     pub fn flush_spool(&self) {
         let held = self.spool.lock().map(|mut s| s.drain(Instant::now())).unwrap_or_default();
         if !held.is_empty() {
-            tracing::info!(packets = held.len(), "relay spool: sending held directed packets");
-            if let Ok(mut stats) = self.stats.lock() {
-                stats.spool_sent += held.len() as u64;
-            }
+            tracing::info!(packets = held.len(), "relay spool: retrying held directed packets");
         }
         for (packet, since, ingress) in held {
-            self.enqueue_at(&packet, ingress, false, None, Some(since));
+            // The held entry owns its original admission time and ingress.
+            // A saturated scheduler has not accepted ownership of it.
+            if matches!(
+                self.enqueue_full(&packet, ingress.clone(), false, None, None, Some(since)),
+                Err(QueueError::Full)
+            ) {
+                if let Some(recipient) = fanout::recipient(&packet) {
+                    if let Ok(mut spool) = self.spool.lock() {
+                        spool.hold(&packet, recipient, fanout::message_id(&packet), since, ingress);
+                    }
+                }
+            }
         }
     }
 
@@ -444,10 +457,11 @@ fn hold(job: &Job, stats: &Mutex<SendStats>) -> bool {
         return false;
     }
     let Ok(mut spool) = spool.lock() else { return false };
+    let message_id = fanout::message_id(&job.packet);
     if spool.hold(
         &job.packet,
-        recipient,
-        fanout::message_id(&job.packet),
+        recipient.clone(),
+        message_id.clone(),
         *since,
         job.routing.as_ref().and_then(|routing| routing.ingress.clone()),
     ) {
@@ -455,7 +469,7 @@ fn hold(job: &Job, stats: &Mutex<SendStats>) -> bool {
             stats.spooled += 1;
         }
     }
-    true
+    spool.contains(&recipient, &message_id)
 }
 
 /// A file part-way out. Frames are cut when it reaches the front.
@@ -465,6 +479,7 @@ struct Transfer {
     targets: Option<Vec<LinkKey>>,
     next: usize,
     delivered: usize,
+    accepted_frames: usize,
     reported_step: usize,
     started: Instant,
     handoffs: Handoffs,
@@ -478,6 +493,7 @@ impl Transfer {
             targets: None,
             next: 0,
             delivered: 0,
+            accepted_frames: 0,
             reported_step: 0,
             started: Instant::now(),
             handoffs: Handoffs::default(),
@@ -545,11 +561,13 @@ fn plan_frames(
     packet: &Packet,
     targets: Vec<LinkTarget>,
     default: &Plan,
-    routing: Option<&Routing>,
+    mut routing: Option<&mut Routing>,
 ) -> (Vec<Vec<u8>>, Vec<LinkKey>, bool) {
     let mut excluded = Vec::new();
     loop {
-        let plan = routing.map_or_else(|| default.clone(), |routing| routing.plan(packet, Some(&targets), &excluded));
+        let plan = routing
+            .as_deref_mut()
+            .map_or_else(|| default.clone(), |routing| routing.plan(packet, Some(&targets), &excluded));
         let selected: Vec<_> = targets
             .iter()
             .filter(|target| !plan.skip.contains(&target.key.id) && !excluded.contains(&target.key.id))
@@ -595,14 +613,14 @@ async fn step<S: FrameSink>(sink: &S, t: &mut Transfer, evt_tx: &Sender<UiEvent>
         }
         let targets = sink.link_targets().await;
         let frames = if let Some(targets) = targets {
-            let (frames, selected, spool) = plan_frames(&t.job.packet, targets, &t.job.plan, t.job.routing.as_ref());
+            let (frames, selected, spool) = plan_frames(&t.job.packet, targets, &t.job.plan, t.job.routing.as_mut());
             if spool && hold(&t.job, stats) {
                 return true;
             }
             t.targets = Some(selected);
             frames
         } else {
-            if let Some(routing) = &t.job.routing {
+            if let Some(routing) = t.job.routing.as_mut() {
                 t.job.plan = routing.plan(&t.job.packet, None, &[]);
             }
             if t.job.plan.spool && hold(&t.job, stats) {
@@ -630,6 +648,7 @@ async fn step<S: FrameSink>(sink: &S, t: &mut Transfer, evt_tx: &Sender<UiEvent>
             sink.broadcast(frame, &skip, t.targets.as_deref()).await
         };
         t.delivered = if t.job.progress.is_some() { count } else { t.delivered.max(count) };
+        t.accepted_frames += usize::from(count > 0);
         t.next += 1;
     }
     let done = t.next >= total;
@@ -646,13 +665,22 @@ async fn step<S: FrameSink>(sink: &S, t: &mut Transfer, evt_tx: &Sender<UiEvent>
             let secs = t.started.elapsed().as_secs_f32();
             tracing::info!(frames = total, links = t.delivered, secs, "file: transfer finished");
         }
-        if t.delivered == 0 && (!t.handoffs.uncertain || t.job.progress.is_some()) {
+        if t.accepted_frames == 0 && !t.handoffs.uncertain {
+            // A retry that never entered a writer still owns the original
+            // spool window. Never replay a partially admitted transfer.
+            if t.job.retry_deadline.is_some() && hold(&t.job, stats) {
+                return true;
+            }
             if let Ok(mut stats) = stats.lock() {
                 stats.no_link += 1;
             }
-            if t.job.report {
-                report_undelivered(evt_tx);
+        } else if t.job.retry_deadline.is_some() && t.accepted_frames == total && total > 0 {
+            if let Ok(mut stats) = stats.lock() {
+                stats.spool_sent += 1;
             }
+        }
+        if t.delivered == 0 && t.job.report {
+            report_undelivered(evt_tx);
         }
         // A published completion means the slot is available to its caller.
         drop(t.job.slot.take());
@@ -793,9 +821,9 @@ mod tests {
             bindings.bind(&target.key.id, "peer");
         }
         let expected = targets[1].key.clone();
-        let routing = Routing { links: Arc::new(Mutex::new(bindings)), ingress: None };
+        let mut routing = Routing { links: Arc::new(Mutex::new(bindings)), ingress: None };
         assert_eq!(routing.plan(&packet, Some(&targets), &[]).skip, ["in:large"]);
-        let (frames, selected, _) = plan_frames(&packet, targets, &Plan::default(), Some(&routing));
+        let (frames, selected, _) = plan_frames(&packet, targets, &Plan::default(), Some(&mut routing));
         assert_eq!(selected, [expected]);
         assert!(frames.len() > 1);
         assert!(frames.iter().all(|frame| frame.len() <= 244));
@@ -807,7 +835,7 @@ mod tests {
         let targets = |generation| {
             [LinkTarget { key: LinkKey { id: "in:peer".into(), generation }, write_limit: None, packet_capacity: None }]
         };
-        let routing = Routing {
+        let mut routing = Routing {
             links: Default::default(),
             ingress: Some(RelayIngress { link: "in:peer".into(), generation: Some(1), peer: None }),
         };
@@ -856,11 +884,11 @@ mod tests {
             write_limit: Some(244),
             packet_capacity: Some(244),
         }];
-        let routing = Routing {
+        let mut routing = Routing {
             links: Arc::new(Mutex::new(LinkBindings::default())),
             ingress: Some(RelayIngress { link: "in:AA".into(), generation: None, peer: None }),
         };
-        let (_, selected, _) = plan_frames(&packet, targets.to_vec(), &Plan::default(), Some(&routing));
+        let (_, selected, _) = plan_frames(&packet, targets.to_vec(), &Plan::default(), Some(&mut routing));
         assert_eq!(selected, [targets[0].key.clone()]);
     }
 
@@ -876,7 +904,7 @@ mod tests {
         let mut bindings = LinkBindings::default();
         bindings.observe(&targets[0].key, Instant::now());
         bindings.bind("known", "0202020202020202");
-        let routing = Routing { links: Arc::new(Mutex::new(bindings)), ingress: None };
+        let mut routing = Routing { links: Arc::new(Mutex::new(bindings)), ingress: None };
         assert_eq!(routing.plan(&packet, Some(&targets), &[]).skip, ["new"]);
     }
 
@@ -892,8 +920,8 @@ mod tests {
         let mut bindings = LinkBindings::default();
         bindings.observe(&targets[0].key, Instant::now());
         bindings.bind("known", "0202020202020202");
-        let routing = Routing { links: Arc::new(Mutex::new(bindings)), ingress: None };
-        let (_, selected, _) = plan_frames(&packet, targets.to_vec(), &Plan::default(), Some(&routing));
+        let mut routing = Routing { links: Arc::new(Mutex::new(bindings)), ingress: None };
+        let (_, selected, _) = plan_frames(&packet, targets.to_vec(), &Plan::default(), Some(&mut routing));
         assert!(selected.is_empty());
     }
 
@@ -1099,6 +1127,85 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_full_outbound_queue_preserves_held_relay_ownership() {
+        let (tx, _) = std::sync::mpsc::channel();
+        let out = Outbound::with_capacity(Some(Arc::new(ChangingSink::default())), tx, Some(1));
+        let slot = out.slots.as_ref().unwrap().clone().try_acquire_owned().unwrap();
+        let mut packet = packet(MessageType::NoiseEncrypted, 40);
+        packet.recipient_id = Some([2; 8]);
+        let since = Instant::now();
+        assert!(out.spool.lock().unwrap().hold(
+            &packet,
+            fanout::recipient(&packet).unwrap(),
+            fanout::message_id(&packet),
+            since,
+            None,
+        ));
+        out.flush_spool();
+        let held = out.spool.lock().unwrap().drain(Instant::now());
+        assert_eq!(held.len(), 1);
+        assert_eq!(held[0].1, since);
+        assert_eq!(out.stats.lock().unwrap().spool_sent, 0);
+        drop(slot);
+        out.stop().await;
+    }
+
+    #[tokio::test]
+    async fn a_spool_retry_without_any_admitted_frame_keeps_its_original_owner() {
+        let mut packet = packet(MessageType::NoiseEncrypted, 40);
+        packet.recipient_id = Some([2; 8]);
+        let spool = Arc::new(Mutex::new(RelaySpool::default()));
+        let since = Instant::now() - std::time::Duration::from_secs(1);
+        let mut transfer = Transfer::new(Job {
+            packet: packet.clone(),
+            plan: Plan::default(),
+            routing: None,
+            spool: Some((spool.clone(), since)),
+            retry_deadline: Some(since + crate::relay_spool::WINDOW),
+            report: false,
+            progress: None,
+            result: None,
+            slot: None,
+        });
+        // The only planned writer disappeared before the first admission.
+        transfer.frames = Some(vec![packet.encode(false).unwrap()]);
+        transfer.targets = Some(vec![LinkKey { id: "retired".into(), generation: 1 }]);
+        let sink = ChangingSink::default();
+        let (tx, _) = std::sync::mpsc::channel();
+        let stats = Mutex::default();
+        assert!(step(&sink, &mut transfer, &tx, &stats).await);
+        let held = spool.lock().unwrap().drain(Instant::now());
+        assert_eq!(held.len(), 1);
+        assert_eq!(held[0].1, since);
+        assert_eq!(stats.lock().unwrap().spool_sent, 0);
+    }
+
+    #[test]
+    fn a_held_relay_remembers_the_peer_resolved_at_planning() {
+        let mut packet = packet(MessageType::NoiseEncrypted, 40);
+        packet.recipient_id = Some([2; 8]);
+        let mut bindings = LinkBindings::default();
+        let first = LinkKey { id: "first".into(), generation: 1 };
+        bindings.observe(&first, Instant::now());
+        let mut routing = Routing {
+            links: Arc::new(Mutex::new(bindings)),
+            ingress: Some(RelayIngress { link: first.id.clone(), generation: Some(1), peer: None }),
+        };
+        routing.links.lock().unwrap().bind(&first.id, "source");
+        let target = |key| LinkTarget { key, write_limit: None, packet_capacity: None };
+        assert!(routing.plan(&packet, Some(&[target(first.clone())]), &[]).spool);
+        assert_eq!(routing.ingress.as_ref().unwrap().peer.as_deref(), Some("source"));
+        let replacement = LinkKey { id: "replacement".into(), generation: 2 };
+        {
+            let mut links = routing.links.lock().unwrap();
+            links.down(&first.id);
+            links.observe(&replacement, Instant::now());
+            links.bind(&replacement.id, "source");
+        }
+        assert!(routing.plan(&packet, Some(&[target(replacement)]), &[]).spool);
+    }
+
+    #[tokio::test]
     async fn file_progress_requires_one_writer_to_accept_every_frame() {
         let key = LinkKey { id: "peer".into(), generation: 1 };
         let sink = ChangingSink {
@@ -1124,6 +1231,7 @@ mod tests {
         let events: Vec<_> = events.try_iter().collect();
         assert!(events.iter().any(|event| matches!(event, UiEvent::Error(_))));
         assert!(!events.iter().any(|event| matches!(event, UiEvent::Progress { percent: 100, .. })));
+        assert_eq!(stats.lock().unwrap().no_link, 0, "a confirmed prefix is not a no-link result");
     }
 
     #[tokio::test]

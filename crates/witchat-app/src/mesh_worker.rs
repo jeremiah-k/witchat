@@ -500,20 +500,17 @@ impl Worker {
             }
             BleEvent::Connected { id, name, generation } => {
                 tracing::info!(%name, "BLE link up");
-                self.out
-                    .links()
-                    .observe(&witchat_ble::LinkKey { id: id.clone(), generation }, std::time::Instant::now());
-                send(evt_tx, UiEvent::LinkLost(id));
-                // Phones list us as soon as they hear an announce; do not
-                // make a returning peer wait for the 15 s timer.
-                if let Some(announce) = self.announce_packet() {
-                    self.out.send(&announce);
-                }
-                self.out.flush_spool();
+                // Use the native attachment clock for both observations
+                // and lag recovery, and ignore superseded generations.
+                self.reconcile_ble_links().await;
+                tracing::debug!(%id, generation, "reconciled link observation");
+                send(&self.evt_tx, UiEvent::LinkLost(id));
             }
             BleEvent::Disconnected(id) => {
-                self.out.links().down(&id);
-                send(evt_tx, UiEvent::LinkLost(id));
+                // An address-only departure can arrive after a replacement
+                // is already writable. The live snapshot decides ownership.
+                self.reconcile_ble_links().await;
+                send(&self.evt_tx, UiEvent::LinkLost(id));
             }
             BleEvent::Error(err) => send(evt_tx, UiEvent::Error(err)),
             BleEvent::NeedsReset(hint) => send(evt_tx, UiEvent::NeedsReset(hint)),

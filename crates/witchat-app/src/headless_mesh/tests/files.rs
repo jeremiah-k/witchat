@@ -1,0 +1,100 @@
+use super::*;
+use base64::{engine::general_purpose::STANDARD as B64, Engine};
+use witchat_protocol::{FilePacket, Fragment, FragmentAssembler};
+
+fn file(content: Vec<u8>) -> FilePacket {
+    FilePacket { name: Some("note.bin".into()), mime: Some("application/octet-stream".into()), content }
+}
+
+fn command(data: &[u8]) -> String {
+    json!({
+        "v": 1, "type": "send_public_file", "request_id": "file-request",
+        "filename": "note.bin", "mime_type": "application/octet-stream", "data_b64": B64.encode(data),
+    })
+    .to_string()
+}
+
+#[tokio::test]
+async fn public_files_require_opt_in() {
+    let mut h = harness(&[LINK_OUT]).await;
+    let hello = h.wait_for("hello").await;
+    assert!(hello["public_file_max_bytes"].is_null());
+    h.line(&command(b"sample")).await;
+    let error = h.wait_for("error").await;
+    assert_eq!(error["request_id"], "file-request");
+    assert_eq!(h.stop().await, ShutdownReason::Eof);
+}
+
+#[tokio::test]
+async fn public_file_fragment_roundtrip_has_stable_verified_evidence() {
+    let mut h = harness_with_files(&[LINK_OUT], true).await;
+    let hello = h.wait_for("hello").await;
+    assert_eq!(hello["public_file_max_bytes"], witchat_core::PUBLIC_FILE_MAX_BYTES);
+    h.connect_peer().await;
+    let bytes: Vec<u8> = (0_u32..1_500).map(|n| (n.wrapping_mul(2_654_435_761) >> 24) as u8).collect();
+    let mut packet = h.node.router.build_public_file_at(&file(bytes.clone()), 12345).unwrap();
+    packet.recipient_id = Some([0xff; 8]);
+    assert!(witchat_crypto::sign_packet(&mut packet, h.node.router.identity.signing_key()));
+    let fragments = witchat_protocol::split_packet(&packet, Some(180)).unwrap();
+    assert!(fragments.len() > 1);
+    for fragment in fragments {
+        h.feed_message(fragment.encode(false).unwrap()).await;
+    }
+    let received = h.wait_for("file").await;
+    assert_eq!(B64.decode(received["data_b64"].as_str().unwrap()).unwrap(), bytes);
+    assert_eq!(received["provenance"], "live");
+    assert_eq!(received["verified"], true);
+    assert_eq!(received["mime_type"], "application/octet-stream");
+    assert_eq!(
+        received["key"],
+        file_key(received["peer_id"].as_str().unwrap(), packet.timestamp, &Sha256::digest(&packet.payload))
+    );
+    assert_eq!(h.stop().await, ShutdownReason::Eof);
+}
+
+#[tokio::test]
+async fn file_send_reuses_tracked_prequeue_and_handoff_contract() {
+    let mut h = harness_with_files(&[LINK_OUT], true).await;
+    h.line(&command(&vec![0; witchat_core::PUBLIC_FILE_MAX_BYTES + 1])).await;
+    let refused = h.wait_for("send_result").await;
+    assert_eq!(refused["state"], "too_large");
+    assert!(refused["key"].is_null());
+
+    let bytes: Vec<u8> = (0_u32..1_500).map(|n| (n.wrapping_mul(2_654_435_761) >> 24) as u8).collect();
+    h.line(&command(&bytes)).await;
+    let queued = h.wait_for("send_result").await;
+    assert_eq!(queued["state"], "queued");
+    let result = h.wait_for("send_result").await;
+    assert_eq!(result["state"], "sent_local");
+    assert_eq!(result["key"], queued["key"]);
+    {
+        let radio = h.radio.state.lock().unwrap();
+        let mut assembler = FragmentAssembler::public_only();
+        let observed = radio.frames.iter().find_map(|(frame, _)| {
+            let packet = Packet::decode(frame).unwrap();
+            match MessageType::from_u8(packet.type_id) {
+                Some(MessageType::FileTransfer) => Some(packet),
+                Some(MessageType::Fragment) => assembler.ingest(Fragment::decode(&packet.payload).unwrap()),
+                _ => None,
+            }
+        });
+        assert_eq!(FilePacket::decode(&observed.unwrap().payload).unwrap(), file(bytes));
+    }
+    assert_eq!(h.stop().await, ShutdownReason::Eof);
+}
+
+#[tokio::test]
+async fn public_file_bound_fits_the_wire_fragment_limit() {
+    use rand::{RngCore, SeedableRng};
+
+    let mut h = harness_with_files(&[LINK_OUT], true).await;
+    let mut bytes = vec![0; witchat_core::PUBLIC_FILE_MAX_BYTES];
+    rand::rngs::StdRng::seed_from_u64(5).fill_bytes(&mut bytes);
+    h.line(&command(&bytes)).await;
+    assert_eq!(h.wait_for("send_result").await["state"], "queued");
+    let result = h.wait_for("send_result").await;
+    assert_eq!(result["state"], "sent_local");
+    let frames = result["frames"].as_u64().unwrap();
+    assert!(frames > 1 && frames <= witchat_protocol::fragment::MAX_FRAGMENTS as u64);
+    assert_eq!(h.stop().await, ShutdownReason::Eof);
+}

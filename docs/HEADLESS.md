@@ -21,10 +21,11 @@ bad input.
 
 | Bound | Value | Behavior beyond it |
 | --- | --- | --- |
-| stdin line | 64 KiB | refused, `error`, then read the next line |
+| stdin line | 256 KiB | refused, `error`, then read the next line |
 | command backlog | 32 lines | up to 2 s admission wait, then input failure |
 | stdout backlog | 128 lines | stop with a failing exit status |
 | public text body | 32 KiB | `send_result` state `too_large` |
+| public file bytes | 96 KiB | `send_result` state `too_large` |
 | sends in flight | 16 | `send_result` state `overflow` |
 | shared outbound queue | 128 jobs | `overflow` for sends, counted drop for mesh traffic |
 | pending relay copies | 256 | oldest dropped |
@@ -36,7 +37,8 @@ Router-level dedup and fragment tables keep their existing caps.
 ## Events (stdout)
 
 - `hello` — first line on successful startup. `protocol`, `app_version`, `node` (`peer_id`, `nickname`),
-  `identity` path, `advertise` (advertising confirmed at the time of the event).
+  `identity` path, `advertise` (advertising confirmed at the time of the event),
+  and `public_file_max_bytes` (positive when file mode is enabled, null otherwise).
 - `radio_state` — on adapter/role/link change, on demand, and every 30 s.
   `ready` (scan startup confirmed), `reason` (current status or failure detail),
   `advertising`, `advertising_error` (peripheral setup failure or null),
@@ -51,6 +53,7 @@ Router-level dedup and fragment tables keep their existing caps.
   After dropped observations, the node refreshes scan and writable-link data
   and relearns peer bindings from signed announces.
 - `message` — one public text received.
+- `file` — one verified public file received when file mode is enabled.
 - `send_result` — an admitted send emits `queued` followed by a terminal result; an immediate refusal emits only its refusal, see below.
 - `goodbye` — last line: `reason` (`eof`, `requested`, `interrupt`, `input_failed`, `output_failed`),
   `radio_released`, `os_held_links`, `os_held_links_known`. `radio_released: true`
@@ -122,6 +125,35 @@ BlueZ notification writers use `in:bluez:<acquisition-address>` identifiers.
 They may serve multiple phones; a successful local write to such a socket does
 not identify an exclusive recipient. Incoming writes retain the separate
 `in:<address>` ingress identity.
+
+### Public files
+
+Start Witchat with both `--headless-mesh` and `--headless-public-files` to
+enable the `send_public_file` command and the `file` event. Files are
+broadcast on the public BLE mesh. The native file packet carries a filename,
+MIME type, and bytes. Its bytes use standard padded base64 on stdin/stdout.
+
+```json
+{"v":1,"type":"send_public_file","request_id":"file-1","filename":"note.bin","mime_type":"application/octet-stream","data_b64":"aGVsbG8="}
+```
+
+The filename may be null. A supplied name is a basename of at most 255 UTF-8
+bytes. The MIME type and content must pass the mesh file format's validation.
+The byte ceiling leaves room for the signed envelope and metadata below the
+phone's 256-fragment limit. The writer derives frames from the selected
+writers' capacities and requires a single common link for completed handoff.
+File sends share the existing result states and use the bulk lane.
+
+A received `file` carries `key`, `peer_id`, `display_name`,
+`timestamp_ms`, `kind` (`image`, `audio`, or `file`), `filename`, `mime_type`,
+`data_b64`, `provenance`, `verified`, `ingress`, and `hops_left`. Verified
+broadcast files use `bitchat.file.v1:<sender_hex>:<timestamp_ms>:<digest>`,
+where the digest covers the decoded, signed TLV payload. This preserves
+identity across hops, fragments, and compression. Repaired files keep gossip
+provenance. One local handoff says the complete frame set crossed a local
+writer. A recipient observation is a separate test.
+
+### Public text
 
 Request on stdin:
 

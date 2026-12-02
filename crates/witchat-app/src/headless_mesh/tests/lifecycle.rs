@@ -68,6 +68,7 @@ fn process_stays_alive_past_the_former_shutdown_budget() {
             let radio = Arc::new(FakeRadio::new(&[LINK_OUT]));
             run_node(
                 Identity::generate("headless-test"),
+                false,
                 RadioStartup {
                     ready: true,
                     advertising: false,
@@ -148,6 +149,7 @@ fn finite_input_is_processed_before_eof_goodbye() {
         |commands, events| async move {
             run_node(
                 Identity::generate("headless-test"),
+                false,
                 RadioStartup {
                     ready: false,
                     advertising: false,
@@ -188,6 +190,7 @@ async fn eof_does_not_admit_buffered_public_sends_after_stdout_fails() {
     output.stop.request(ShutdownReason::OutputFailed);
     let reason = run_node(
         Identity::generate("headless-test"),
+        false,
         RadioStartup {
             ready: true,
             advertising: false,
@@ -224,6 +227,7 @@ async fn interrupt_during_release_changes_goodbye_without_extending_the_deadline
     let stop = output.stop.clone();
     let task = tokio::spawn(run_node(
         Identity::generate("headless-test"),
+        false,
         RadioStartup::default(),
         Some(radio),
         None,
@@ -256,6 +260,7 @@ async fn peripheral_registration_does_not_gate_hello() {
     });
     let task = tokio::spawn(run_node(
         Identity::generate("headless-test"),
+        false,
         RadioStartup { registration: Some(registration), ..RadioStartup::default() },
         Some(Arc::new(FakeRadio::new(&[]))),
         None,
@@ -312,6 +317,7 @@ async fn interrupt_shuts_down_cleanly() {
     let events = radio.events();
     let task: tokio::task::JoinHandle<ShutdownReason> = tokio::spawn(run_node(
         Identity::generate("headless-node"),
+        false,
         RadioStartup {
             ready: true,
             advertising: false,

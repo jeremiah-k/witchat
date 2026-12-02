@@ -33,6 +33,7 @@ pub fn frames_for_link(packet: &Packet, link_limit: Option<usize>) -> Vec<Vec<u8
 pub struct MeshRouter {
     pub identity: Identity,
     pub(crate) public_only: bool,
+    public_files: bool,
     pub peers: PeerTable,
     pub sessions: SessionTable,
     pub(crate) assembler: FragmentAssembler,
@@ -58,6 +59,7 @@ impl MeshRouter {
         Self {
             identity,
             public_only: false,
+            public_files: false,
             peers: PeerTable::default(),
             sessions: SessionTable::default(),
             assembler: FragmentAssembler::new(),
@@ -79,6 +81,15 @@ impl MeshRouter {
     /// Public mesh participant. Private control and content never reach its router.
     pub fn new_public(identity: Identity) -> Self {
         Self { public_only: true, assembler: FragmentAssembler::public_only(), ..Self::new(identity) }
+    }
+
+    /// Public mesh with bounded, signed file transfers.
+    pub fn new_public_with_files(identity: Identity) -> Self {
+        Self {
+            public_files: true,
+            assembler: FragmentAssembler::public_only_with_file_limit(crate::files::PUBLIC_FILE_MAX_FRAME_BYTES),
+            ..Self::new_public(identity)
+        }
     }
 
     pub fn local_peer_id(&self) -> PeerId {
@@ -163,6 +174,7 @@ impl MeshRouter {
         let broadcast = crate::gossip::Gossip::broadcast(packet);
         let public_type = |ty| {
             matches!(MessageType::from_u8(ty), Some(MessageType::Message | MessageType::Announce | MessageType::Leave))
+                || (self.public_files && ty == MessageType::FileTransfer as u8)
         };
         if packet.type_id == MessageType::RequestSync as u8 {
             return packet.recipient_id.is_none() || self.is_for_us(packet);
@@ -176,7 +188,10 @@ impl MeshRouter {
                 }
             });
         }
-        broadcast && public_type(packet.type_id)
+        broadcast
+            && public_type(packet.type_id)
+            && (packet.type_id != MessageType::FileTransfer as u8
+                || packet.payload.len() <= crate::files::PUBLIC_FILE_MAX_FRAME_BYTES)
     }
 
     pub fn ingest_packet(&mut self, packet: Packet) -> Ingest {
@@ -463,10 +478,17 @@ pub struct PublicMessageEvidence {
     pub verified: Option<bool>,
 }
 
+pub struct PublicFileEvidence {
+    pub payload_digest: [u8; 32],
+    pub gossip: bool,
+    pub ttl: u8,
+}
+
 #[derive(Default)]
 pub struct Ingest {
     pub events: Vec<MeshEvent>,
     pub public_message: Option<PublicMessageEvidence>,
+    pub public_file: Option<PublicFileEvidence>,
     pub relay: Option<Packet>,
     pub outbox: Vec<Packet>,
     /// A copy we already had arrived (its [`MeshRouter::dedup_key`]); a relay

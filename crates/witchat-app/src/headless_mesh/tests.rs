@@ -1,3 +1,4 @@
+mod files;
 mod lifecycle;
 mod send;
 
@@ -237,6 +238,10 @@ impl PeerNode {
 }
 
 async fn harness(default_links: &[&str]) -> Harness {
+    harness_with_files(default_links, false).await
+}
+
+async fn harness_with_files(default_links: &[&str], public_files: bool) -> Harness {
     let radio = Arc::new(FakeRadio::new(default_links));
     let node = PeerNode::new();
     let (cmd_tx, cmd_rx) = mpsc::channel(32);
@@ -244,6 +249,7 @@ async fn harness(default_links: &[&str]) -> Harness {
     let events = radio.events();
     let task: tokio::task::JoinHandle<ShutdownReason> = tokio::spawn(run_node(
         Identity::generate("headless-node"),
+        public_files,
         RadioStartup {
             ready: true,
             advertising: false,

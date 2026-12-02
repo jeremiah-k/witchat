@@ -3,9 +3,9 @@
 //!
 //! Bluetooth only: this mode never builds a Nostr transport, a Tor proxy or
 //! any other WAN link. It owns its own node identity (the `headless`
-//! profile folder, like `--relay`) and exposes exactly three fact families
-//! to the parent process: radio state, public text received, and public
-//! send results. Every stdout line is one JSON object; the operator console
+//! profile folder, like `--relay`) and exposes radio state, public messages
+//! received, and send results. Public files require explicit opt-in. Every
+//! stdout line is one JSON object; the operator console
 //! log goes to stderr and the rotating file log, never to the protocol
 //! channel.
 //!
@@ -43,7 +43,7 @@ pub const PROFILE: &str = "headless";
 pub const PROTOCOL_VERSION: u32 = 1;
 
 /// A stdin line longer than this is refused, never parsed.
-const MAX_LINE_BYTES: usize = 64 * 1024;
+const MAX_LINE_BYTES: usize = 256 * 1024;
 /// A public text body larger than this is refused before queueing.
 const MAX_TEXT_BYTES: usize = 32 * 1024;
 /// Public sends offered to the radio at once; further requests are refused
@@ -110,6 +110,10 @@ pub fn message_key(sender_hex: &str, timestamp_ms: u64, content: &str) -> String
     format!("bitchat.pub.v1:{sender_hex}:{timestamp_ms}:{}", hexutil::encode(&digest))
 }
 
+fn file_key(sender_hex: &str, timestamp_ms: u64, payload_digest: &[u8]) -> String {
+    format!("bitchat.file.v1:{sender_hex}:{timestamp_ms}:{}", hexutil::encode(payload_digest))
+}
+
 #[derive(Debug, Default, Clone)]
 struct HeadlessStats {
     frames_in: usize,
@@ -166,6 +170,7 @@ pub(crate) struct RadioStartup {
 /// await.
 struct Node<S: HeadlessRadio> {
     router: MeshRouter,
+    public_files: bool,
     out: Outbound<S>,
     evt_tx: ProtocolOutput,
     results_tx: mpsc::UnboundedSender<(String, Option<SendOutcome>)>,
@@ -192,6 +197,7 @@ struct PendingSend {
 /// [`BleCentral`]; tests pass a fake and drive `cmd_rx` directly.
 async fn run_node<S: HeadlessRadio>(
     identity: Identity,
+    public_files: bool,
     mut startup: RadioStartup,
     central: Option<Arc<S>>,
     mut events: Option<broadcast::Receiver<BleEvent>>,
@@ -202,7 +208,12 @@ async fn run_node<S: HeadlessRadio>(
     let (ui_tx, _) = std::sync::mpsc::channel();
     let out = Outbound::with_capacity(central.clone(), ui_tx, Some(MAX_OUTBOUND_JOBS));
     let mut node = Node {
-        router: MeshRouter::new_public(identity),
+        router: if public_files {
+            MeshRouter::new_public_with_files(identity)
+        } else {
+            MeshRouter::new_public(identity)
+        },
+        public_files,
         out,
         evt_tx,
         results_tx,
@@ -236,6 +247,7 @@ async fn run_node<S: HeadlessRadio>(
         },
         "identity": app_dirs::data_dir().map(|d| d.join("identity.json")),
         "advertise": node.advertising,
+        "public_file_max_bytes": public_files.then_some(witchat_core::PUBLIC_FILE_MAX_BYTES),
     }));
     node.radio_state();
 
@@ -352,10 +364,10 @@ async fn run_node<S: HeadlessRadio>(
 /// The real process entry: stdin/stdout channels, SIGINT, and the real
 /// radio. The parent owns this process; closing stdin or sending
 /// `{"v":1,"type":"shutdown"}` stops it within [`STOP_WAIT`] plus slack.
-pub fn run(radio: RadioOptions, nickname: Option<String>) -> Result<()> {
+pub fn run(radio: RadioOptions, nickname: Option<String>, public_files: bool) -> Result<()> {
     let result =
         process::run_with(std::io::BufReader::new(std::io::stdin()), std::io::stdout(), move |commands, output| {
-            node_process(radio, nickname, commands, output)
+            node_process(radio, nickname, public_files, commands, output)
         });
     if result.as_ref().is_err_and(|err| err.is::<process::ShutdownDeadline>()) {
         std::process::exit(3);
@@ -406,6 +418,7 @@ impl PublicClock {
 async fn node_process(
     radio: RadioOptions,
     nickname: Option<String>,
+    public_files: bool,
     cmd_rx: mpsc::Receiver<CommandLine>,
     evt_tx: ProtocolOutput,
 ) -> Result<()> {
@@ -441,6 +454,7 @@ async fn node_process(
         Err(reason) => {
             let _ = run_node(
                 identity,
+                public_files,
                 RadioStartup { reason: Some(reason), ..RadioStartup::default() },
                 None::<Arc<BleCentral>>,
                 None,
@@ -471,6 +485,7 @@ async fn node_process(
     });
     let _ = run_node(
         identity,
+        public_files,
         RadioStartup {
             ready: false,
             reason: Some("waiting for BLE scan".into()),

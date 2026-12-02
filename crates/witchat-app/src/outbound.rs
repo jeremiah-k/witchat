@@ -437,7 +437,11 @@ impl<S: FrameSink> Outbound<S> {
             .transpose()
             .map_err(|_| QueueError::Full)?;
         let large = packet.encode(false).is_some_and(|b| b.len() > BULK_BYTES);
-        let lane = if progress.is_some() || large { bulk } else { urgent };
+        let lane = if progress.is_some() || large || packet.type_id == MessageType::FileTransfer as u8 {
+            bulk
+        } else {
+            urgent
+        };
         lane.send(Job {
             packet: packet.clone(),
             plan: Plan::default(),

@@ -17,6 +17,25 @@ use witchat_protocol::{
 const MAX_LIVE_BURSTS: usize = 8;
 /// iOS `pttPublicFrameMaxAgeSeconds`: stale live audio is worthless.
 const PUBLIC_VOICE_MAX_AGE_MS: u64 = 30_000;
+/// Headless interop budget below 256 × 469 bytes including metadata and framing.
+pub const PUBLIC_FILE_MAX_BYTES: usize = 96 * 1024;
+const PUBLIC_FILE_NAME_BYTES: usize = 255;
+pub const PUBLIC_FILE_MIME_BYTES: usize = 127;
+// Budget for TLV headers, the size field, and the signed v2 envelope.
+pub(crate) const PUBLIC_FILE_MAX_FRAME_BYTES: usize =
+    PUBLIC_FILE_MAX_BYTES + PUBLIC_FILE_NAME_BYTES + PUBLIC_FILE_MIME_BYTES + 256;
+const _: () = assert!(
+    PUBLIC_FILE_MAX_FRAME_BYTES
+        <= witchat_protocol::fragment::MAX_FRAGMENTS * witchat_protocol::constants::DEFAULT_FRAGMENT_SIZE
+);
+
+pub fn safe_public_filename(name: &str) -> bool {
+    !name.trim().is_empty()
+        && name.len() <= PUBLIC_FILE_NAME_BYTES
+        && !matches!(name, "." | "..")
+        && !name.contains(['/', '\\'])
+        && !name.chars().any(char::is_control)
+}
 
 #[derive(Debug, Clone)]
 pub struct IncomingFile {
@@ -27,6 +46,7 @@ pub struct IncomingFile {
     pub kind: MediaKind,
     /// Canonical extension for the validated MIME type.
     pub ext: &'static str,
+    pub mime: String,
     pub content: Vec<u8>,
     pub is_private: bool,
     /// iOS stable private-media id, when the filename carries one; delivered
@@ -46,9 +66,14 @@ pub struct PrivateFileSend {
 impl MeshRouter {
     /// Signed public file for everyone in range (iOS `sendFileBroadcast`).
     pub fn build_public_file(&self, file: &FilePacket) -> Option<Packet> {
+        self.build_public_file_at(file, now_millis())
+    }
+
+    pub fn build_public_file_at(&self, file: &FilePacket, timestamp_ms: u64) -> Option<Packet> {
         let mut packet = Packet::new(MessageType::FileTransfer as u8, self.identity.sender_id(), file.encode()?);
         packet.ttl = DEFAULT_TTL;
         packet.version = 2;
+        packet.timestamp = timestamp_ms;
         sign_packet(&mut packet, self.identity.signing_key()).then_some(packet)
     }
 
@@ -99,18 +124,35 @@ impl MeshRouter {
     }
 
     pub(crate) fn handle_file(&mut self, sender: &PeerId, packet: &Packet, out: &mut Ingest) {
-        let signed = self.peers.get(sender).is_some_and(|p| verify_packet_with(packet, &p.signing_public_key));
+        let signed = self
+            .peers
+            .get(sender)
+            .is_some_and(|p| (!self.public_only || p.verified) && verify_packet_with(packet, &p.signing_public_key));
         if !signed {
             tracing::warn!(sender = %sender.hex, bytes = packet.payload.len(), "file: unsigned or unknown sender; dropped, not relayed");
             return;
         }
         out.relay = self.maybe_relay(packet);
-        let private = packet.recipient_id.is_some();
+        let private = !crate::gossip::Gossip::broadcast(packet);
         if private && !self.is_for_us(packet) {
             return;
         }
-        if let Some(file) = self.accept_file(sender, &packet.payload, private, None, packet.timestamp) {
+        if let Some(mut file) = self.accept_file(sender, &packet.payload, private, None, packet.timestamp) {
+            if self.public_only {
+                if file.content.len() > PUBLIC_FILE_MAX_BYTES || file.mime.len() > PUBLIC_FILE_MIME_BYTES {
+                    out.relay = None;
+                    return;
+                }
+                file.name = file.name.filter(|name| safe_public_filename(name));
+                out.public_file = Some(crate::router::PublicFileEvidence {
+                    payload_digest: Sha256::digest(&packet.payload).into(),
+                    gossip: packet.is_rsr,
+                    ttl: packet.ttl,
+                });
+            }
             out.events.push(MeshEvent::FileReceived(file));
+        } else if self.public_only {
+            out.relay = None;
         }
     }
 
@@ -194,7 +236,7 @@ impl MeshRouter {
             return None;
         };
         let Some((kind, ext)) = file.validate() else {
-            tracing::warn!(sender = %sender.hex, mime = ?file.mime, "file: MIME not allowed or bytes do not match it");
+            tracing::warn!(sender = %sender.hex, "file: MIME not allowed or bytes do not match it");
             return None;
         };
         tracing::info!(sender = %sender.hex, kind = kind.label(), bytes = file.content.len(), private = is_private, "file received");
@@ -204,6 +246,7 @@ impl MeshRouter {
             name: file.name,
             kind,
             ext,
+            mime: file.mime?,
             content: file.content,
             is_private,
             message_id,

@@ -110,12 +110,18 @@ pub struct FragmentAssembler {
     assemblies: HashMap<[u8; 8], Assembly>,
     max_fragments: usize,
     buffered_chunks: usize,
+    file_frame_limit: Option<usize>,
 }
 
 impl Default for FragmentAssembler {
     fn default() -> Self {
         // Desktop peers historically accept the full wire index range.
-        Self { assemblies: HashMap::new(), max_fragments: u16::MAX as usize, buffered_chunks: 0 }
+        Self {
+            assemblies: HashMap::new(),
+            max_fragments: u16::MAX as usize,
+            buffered_chunks: 0,
+            file_frame_limit: None,
+        }
     }
 }
 
@@ -141,6 +147,10 @@ impl FragmentAssembler {
         Self { max_fragments: MAX_FRAGMENTS, ..Self::default() }
     }
 
+    pub fn public_only_with_file_limit(file_frame_limit: usize) -> Self {
+        Self { file_frame_limit: Some(file_frame_limit), ..Self::public_only() }
+    }
+
     pub fn ingest(&mut self, fragment: Fragment) -> Option<Packet> {
         self.ingest_from(fragment, false)
     }
@@ -161,7 +171,12 @@ impl FragmentAssembler {
         {
             return None;
         }
-        let max_frame = payload_limits::max_frame_bytes(fragment.original_type);
+        let wire_max = payload_limits::max_frame_bytes(fragment.original_type);
+        let max_frame = if fragment.original_type == MessageType::FileTransfer as u8 {
+            self.file_frame_limit.map_or(wire_max, |limit| limit.min(wire_max))
+        } else {
+            wire_max
+        };
         if fragment.data.len() > max_frame {
             return None;
         }

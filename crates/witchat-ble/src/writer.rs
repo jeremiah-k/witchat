@@ -66,10 +66,7 @@ pub(crate) async fn run_link<G: NativeGatt>(
     mut rx: mpsc::Receiver<WriteFrame>,
 ) {
     let mut logged_limit = None;
-    let mut peer_closed = false;
     let mut recoveries = 0;
-    let reliable = reliable_write_type(&characteristic);
-    let fast_ok = characteristic.properties.contains(CharPropFlags::WRITE_WITHOUT_RESPONSE);
     while let Some(frame) = rx.recv().await {
         if frame.abandoned() {
             continue;
@@ -82,13 +79,16 @@ pub(crate) async fn run_link<G: NativeGatt>(
             frame.complete(false);
             break;
         }
+        let reliable = reliable_write_type(&characteristic);
+        let fast_ok = characteristic.properties.contains(CharPropFlags::WRITE_WITHOUT_RESPONSE);
         let max_write = limit.max_write();
         if max_write.is_some() && max_write != logged_limit {
             info!(%id, max_write, fast_ok, "BLE link write size");
             logged_limit = max_write;
         }
-        let kind = pick_write_type(frame.data.len(), fast_ok, max_write, reliable);
-        if frame.abandoned() {
+        let mut kind = pick_write_type(frame.data.len(), fast_ok, max_write, reliable);
+        if frame.abandoned() || ctx.write_fence.is_closed() {
+            frame.complete(false);
             continue;
         }
         let mut result = write_frame(&gatt, &characteristic, kind, &frame, &ctx.write_fence).await;
@@ -110,9 +110,30 @@ pub(crate) async fn run_link<G: NativeGatt>(
             result = write_frame(&gatt, &characteristic, kind, &frame, &ctx.write_fence).await;
         }
         if matches!(&result, Err(msg) if is_stale_object_error(msg)) {
-            result =
-                resolve_and_retry(&gatt, &mut characteristic, kind, &frame, &ctx.write_fence, &id, &mut recoveries)
-                    .await;
+            match resolve_characteristic(&gatt, &characteristic, &mut recoveries).await {
+                Ok(fresh) => characteristic = fresh,
+                Err(err) => {
+                    warn!(%id, error = %err, "could not recover retired GATT characteristic");
+                    frame.complete(false);
+                    drop_dead_link(&id, &current, &ctx).await;
+                    break;
+                }
+            }
+            if !ctx.links.lock().await.get(&id).is_some_and(|link| link.is_writer(&current)) {
+                frame.complete(false);
+                break;
+            }
+            if frame.abandoned() || ctx.write_fence.is_closed() {
+                frame.complete(false);
+                continue;
+            }
+            kind = pick_write_type(
+                frame.data.len(),
+                characteristic.properties.contains(CharPropFlags::WRITE_WITHOUT_RESPONSE),
+                limit.max_write(),
+                reliable_write_type(&characteristic),
+            );
+            result = write_frame(&gatt, &characteristic, kind, &frame, &ctx.write_fence).await;
         }
         let Err(msg) = result else {
             frame.complete(true);
@@ -129,14 +150,12 @@ pub(crate) async fn run_link<G: NativeGatt>(
             // a new device object (MAC rotation).
             info!(%id, "the OS retired the GATT objects behind this link; dropping it");
             drop_dead_link(&id, &current, &ctx).await;
-            peer_closed = true;
             break;
         }
         if is_closed_link_error(&msg) {
             // Expected when a phone walks away; the scan loop reattaches.
             info!(%id, "BLE link closed by the peer; dropping it");
             drop_dead_link(&id, &current, &ctx).await;
-            peer_closed = true;
             break;
         }
         warn!(%id, bytes = size, error = %msg, "GATT write failed");
@@ -146,9 +165,7 @@ pub(crate) async fn run_link<G: NativeGatt>(
             let _ = ctx.events.send(BleEvent::Error(explain_write_error(&id, &msg)));
         }
     }
-    let needs_disconnect = if peer_closed {
-        false
-    } else {
+    let needs_disconnect = {
         let mut links = ctx.links.lock().await;
         if links.get(&id).is_some_and(|link| link.is_writer(&current)) {
             links.remove(&id);
@@ -175,8 +192,6 @@ pub(crate) async fn run_link<G: NativeGatt>(
                 warn!(%id, ?result, "could not confirm writer disconnect");
             }
         }
-    } else if peer_closed {
-        ctx.shutdown_cleanup_failed.lock().await.remove(&id);
     }
     ctx.writers.lock().await.remove(&id);
     debug!(%id, "link writer stopped");
@@ -200,27 +215,22 @@ async fn drop_dead_link(id: &str, current: &mpsc::WeakSender<WriteFrame>, ctx: &
 /// characteristic on a fresh discovery and retry the frame there, a bounded
 /// number of times per link; an error comes back while the object stays
 /// retired, and the link is dropped for a fresh attach.
-async fn resolve_and_retry<G: NativeGatt>(
+async fn resolve_characteristic<G: NativeGatt>(
     gatt: &G,
-    characteristic: &mut Characteristic,
-    kind: WriteType,
-    frame: &WriteFrame,
-    fence: &WriteFence,
-    id: &str,
+    characteristic: &Characteristic,
     recoveries: &mut u32,
-) -> Result<(), String> {
+) -> Result<Characteristic, String> {
     if *recoveries >= PROXY_RECOVERIES {
         return Err("the OS retired the GATT objects behind this link".into());
     }
     *recoveries += 1;
     let chars = gatt.discover().await.map_err(|err| format!("rediscover after a retired GATT object: {err}"))?;
     let uuid = characteristic.uuid;
-    let Some(fresh) = chars.into_iter().find(|c| c.uuid == uuid) else {
-        return Err(format!("characteristic {uuid} missing after rediscovery"));
-    };
-    *characteristic = fresh;
-    info!(%id, recovery = *recoveries, "resolved a fresh GATT characteristic after the OS retired the cached proxy");
-    write_frame(gatt, characteristic, kind, frame, fence).await
+    let service = characteristic.service_uuid;
+    chars
+        .into_iter()
+        .find(|c| c.uuid == uuid && c.service_uuid == service)
+        .ok_or_else(|| format!("characteristic {uuid} missing from service {service} after rediscovery"))
 }
 
 /// Unacknowledged when the frame fits one ATT packet, else the reliable type.
@@ -252,6 +262,7 @@ async fn write_frame(
             };
             match gatt.write(characteristic, &frame.data, other).await {
                 Ok(()) => Ok(()),
+                Err(alternate) if is_stale_object_error(&alternate) => Err(alternate),
                 Err(_) => Err(err),
             }
         }
@@ -292,7 +303,6 @@ mod tests {
     const STALE_WRITE: &str =
         r#"Method "WriteValue" with signature "aya{sv}" on interface "org.bluez.GattCharacteristic1" doesn't exist"#;
     const STALE_DISCONNECT: &str = "D-Bus error: Method \"Disconnect\" with signature \"\" on interface \"org.bluez.Device1\" doesn't exist\n(org.freedesktop.DBus.Error.UnknownObject)";
-    const DEVICE_GONE: &str = "org.freedesktop.DBus.Error.UnknownObject";
 
     /// Outcomes queued for one native call, taken in order.
     type Script<T> = Arc<std::sync::Mutex<VecDeque<Result<T, String>>>>;
@@ -316,6 +326,7 @@ mod tests {
         discoveries: Script<Vec<Characteristic>>,
         disconnects: Script<()>,
         write_calls: Arc<AtomicU32>,
+        written_characteristics: Arc<std::sync::Mutex<Vec<Characteristic>>>,
         discovery_calls: Arc<AtomicU32>,
         disconnect_calls: Arc<AtomicU32>,
     }
@@ -329,8 +340,9 @@ mod tests {
             Self {
                 writes: Arc::new(std::sync::Mutex::new(writes.into())),
                 discoveries: Arc::new(std::sync::Mutex::new(discoveries.into())),
-                disconnects: Arc::new(std::sync::Mutex::new(VecDeque::new())),
+                disconnects: Arc::new(std::sync::Mutex::new(VecDeque::from([Ok(())]))),
                 write_calls: Arc::new(AtomicU32::new(0)),
+                written_characteristics: Default::default(),
                 discovery_calls: Arc::new(AtomicU32::new(0)),
                 disconnect_calls: Arc::new(AtomicU32::new(0)),
             }
@@ -361,7 +373,8 @@ mod tests {
             script(&self.discoveries)
         }
 
-        async fn write(&self, _characteristic: &Characteristic, _data: &[u8], _kind: WriteType) -> Result<(), String> {
+        async fn write(&self, characteristic: &Characteristic, _data: &[u8], _kind: WriteType) -> Result<(), String> {
+            self.written_characteristics.lock().unwrap().push(characteristic.clone());
             self.write_calls.fetch_add(1, Ordering::SeqCst);
             script(&self.writes)
         }
@@ -435,7 +448,12 @@ mod tests {
         let h = Harness::new();
         // First write hits a proxy the reconnect retired; discovery hands
         // back the rebuilt characteristic and the retry succeeds there.
-        let gatt = FakeGatt::new(vec![Err(STALE_WRITE.into()), Ok(()), Ok(())], vec![Ok(vec![characteristic()])]);
+        let mut fresh = characteristic();
+        fresh.properties = CharPropFlags::WRITE | CharPropFlags::NOTIFY;
+        let mut other_service = characteristic();
+        other_service.service_uuid = witchat_protocol::constants::SERVICE_UUID_TESTNET;
+        let gatt =
+            FakeGatt::new(vec![Err(STALE_WRITE.into()), Ok(()), Ok(())], vec![Ok(vec![other_service, fresh.clone()])]);
         let tx = h.run("AA:BB", gatt.clone()).await;
         let (frame, receipt) = WriteFrame::tracked(vec![1, 2, 3]);
         tx.send(frame).await.unwrap();
@@ -446,6 +464,7 @@ mod tests {
         assert!(tokio::time::timeout(Duration::from_secs(2), receipt).await.unwrap().unwrap());
         assert!(h.ctx.links.lock().await.contains_key("AA:BB"), "the recovered link stays published");
         assert_eq!(gatt.calls(), (3, 1, 0), "one recovery discovery between the failed and the fresh write");
+        assert_eq!(*gatt.written_characteristics.lock().unwrap(), vec![characteristic(), fresh.clone(), fresh]);
     }
 
     #[tokio::test]
@@ -454,30 +473,34 @@ mod tests {
         // One failed write and one failed recovery discovery: the device
         // object is gone, so the writer must retire the link, not keep
         // writing at the dead object path.
-        let gatt = FakeGatt::new(vec![Err(STALE_WRITE.into())], vec![Err(DEVICE_GONE.into())]);
+        let gatt = FakeGatt::new(vec![Err(STALE_WRITE.into())], vec![Err("permission denied".into())]);
         let tx = h.run("AA:BB", gatt.clone()).await;
         let (frame, receipt) = WriteFrame::tracked(vec![1]);
         tx.send(frame).await.unwrap();
         assert!(!tokio::time::timeout(Duration::from_secs(2), receipt).await.unwrap().unwrap());
         assert_eq!(wait_for_event(&mut h.events).await, BleEvent::Disconnected("AA:BB".into()));
         assert!(!h.ctx.links.lock().await.contains_key("AA:BB"), "the dead link is retired");
-        assert_eq!(gatt.calls(), (1, 1, 0), "no further writes after the recovery failed");
+        h.writer_exited().await;
+        assert_eq!(gatt.calls(), (1, 1, 1), "no further writes after the recovery failed");
     }
 
     #[tokio::test]
-    async fn rediscovery_without_the_characteristic_drops_the_link() {
+    async fn rediscovery_without_the_original_service_characteristic_drops_the_link() {
         let mut h = Harness::new();
         // A MAC rotation rebuilt the GATT tree without the bitchat
         // characteristic: the recovery's own verdict must retire the link at
         // once, not leave it to the silent-link sweep.
-        let gatt = FakeGatt::new(vec![Err(STALE_WRITE.into())], vec![Ok(Vec::new())]);
+        let mut other_service = characteristic();
+        other_service.service_uuid = witchat_protocol::constants::SERVICE_UUID_TESTNET;
+        let gatt = FakeGatt::new(vec![Err(STALE_WRITE.into())], vec![Ok(vec![other_service])]);
         let tx = h.run("AA:BB", gatt.clone()).await;
         let (frame, receipt) = WriteFrame::tracked(vec![1]);
         tx.send(frame).await.unwrap();
         assert!(!tokio::time::timeout(Duration::from_secs(2), receipt).await.unwrap().unwrap());
         assert_eq!(wait_for_event(&mut h.events).await, BleEvent::Disconnected("AA:BB".into()));
         assert!(!h.ctx.links.lock().await.contains_key("AA:BB"), "the dead link is retired");
-        assert_eq!(gatt.calls(), (1, 1, 0), "one rediscovery; no writes after it came up empty");
+        h.writer_exited().await;
+        assert_eq!(gatt.calls(), (1, 1, 1), "one rediscovery; no writes after it came up empty");
     }
 
     #[tokio::test]
@@ -495,7 +518,8 @@ mod tests {
         assert!(!tokio::time::timeout(Duration::from_secs(2), receipt).await.unwrap().unwrap());
         assert_eq!(wait_for_event(&mut h.events).await, BleEvent::Disconnected("AA:BB".into()));
         assert!(!h.ctx.links.lock().await.contains_key("AA:BB"), "the dead link is retired");
-        assert_eq!(gatt.calls(), (2, 1, 0), "one recovery write between the failure and the drop");
+        h.writer_exited().await;
+        assert_eq!(gatt.calls(), (2, 1, 1), "one recovery write between the failure and the drop");
     }
 
     #[tokio::test]

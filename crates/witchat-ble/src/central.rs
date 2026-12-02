@@ -279,7 +279,7 @@ pub struct BleCentral {
     // A successful maintenance stop releases the scan before shutdown.
     scan_owned: Mutex<bool>,
     attach_gate: Mutex<()>,
-    observed_outbound: Mutex<AddressHistory>,
+    observed_addresses: Mutex<AddressHistory>,
     stop_signal: watch::Sender<bool>,
     shutdown_cleanup_failed: Arc<Mutex<HashSet<String>>>,
     // A cancelled WinRT discovery may outlive its Rust future.
@@ -334,7 +334,7 @@ impl BleCentral {
             writers: Default::default(),
             scan_owned: Mutex::new(false),
             attach_gate: Mutex::new(()),
-            observed_outbound: Mutex::new(AddressHistory::default()),
+            observed_addresses: Mutex::new(AddressHistory::default()),
             stop_signal: watch::channel(false).0,
             shutdown_cleanup_failed: Default::default(),
             native_attach_unknown: AtomicBool::new(false),
@@ -568,9 +568,12 @@ impl BleCentral {
             if self.stopping.load(Ordering::SeqCst) {
                 return;
             }
+            let mut history = self.observed_addresses.lock().await;
+            for id in links.keys() {
+                history.observe(id);
+            }
             links.drain().map(|(id, _)| id).collect()
         };
-        self.inflight.lock().await.clear();
         for id in ids {
             let _ = self.events.send(BleEvent::Disconnected(id));
         }
@@ -698,7 +701,7 @@ impl BleCentral {
                 return Ok(());
             }
         }
-        self.observed_outbound.lock().await.observe(&id);
+        self.observed_addresses.lock().await.observe(&id);
         // A phone that connected in to our GATT server also shows connected,
         // so this only means something when the attach then times out.
         let held = until_stopping(&self.stop_signal, peripheral.is_connected()).await;
@@ -961,7 +964,18 @@ impl BleCentral {
     /// Windows knows, but leaving its link would block an outbound attach
     /// to the same address forever; it comes back if it writes again.
     async fn drop_silent_links(&self) {
-        let silent = take_silent(&mut *self.links.lock().await);
+        let silent = {
+            let mut links = self.links.lock().await;
+            if self.stopping.load(Ordering::SeqCst) {
+                return;
+            }
+            let mut history = self.observed_addresses.lock().await;
+            let silent = take_silent(&mut links);
+            for (id, _) in &silent {
+                history.observe(id);
+            }
+            silent
+        };
         let now = Instant::now();
         for (id, quiet) in silent {
             if id.starts_with("in:") {
@@ -1061,7 +1075,7 @@ impl BleCentral {
         // not have to wait for that phone's native disconnect.
         let _attach = self.attach_gate.lock().await;
         let history_overflow = {
-            let history = self.observed_outbound.lock().await;
+            let history = self.observed_addresses.lock().await;
             observed_ids.extend(history.addresses.iter().cloned());
             history.overflow
         };

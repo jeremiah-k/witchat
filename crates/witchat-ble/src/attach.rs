@@ -99,7 +99,11 @@ pub(crate) async fn prepare_attach(
                     }
                     recreates += 1;
                     info!(%name, recreation = recreates, "the GATT objects closed under the subscribe; rebuilding the device");
-                    let _ = tokio::time::timeout(crate::central::SHUTDOWN_DISCONNECT, link.disconnect()).await;
+                    let _ = attach_operation(
+                        native,
+                        tokio::time::timeout(crate::central::SHUTDOWN_DISCONNECT, link.disconnect()),
+                    )
+                    .await;
                     continue;
                 }
                 Ok(Err(err)) => warn!(%name, "subscribe failed: {err}"),
@@ -164,10 +168,17 @@ async fn probe_within(id: &str, service: Uuid, native: &AtomicBool) -> Probe {
     .unwrap_or_else(|_| Probe::Unreachable("service query: timed out".into()))
 }
 
-async fn attach_operation<T>(active: &AtomicBool, work: impl Future<Output = T>) -> T {
-    active.store(true, Ordering::SeqCst);
+async fn attach_operation<T>(
+    active: &AtomicBool,
+    work: impl Future<Output = Result<T, tokio::time::error::Elapsed>>,
+) -> Result<T, tokio::time::error::Elapsed> {
+    // A timed-out or dropped native future may still be running. A later
+    // successful operation cannot establish settlement of the earlier one.
+    let unsettled = active.swap(true, Ordering::SeqCst);
     let result = work.await;
-    active.store(false, Ordering::SeqCst);
+    if result.is_ok() && !unsettled {
+        active.store(false, Ordering::SeqCst);
+    }
     result
 }
 

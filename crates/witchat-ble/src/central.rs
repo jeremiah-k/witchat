@@ -248,6 +248,9 @@ pub struct LinkHandoff {
 /// An incomplete census does not itself imply that local release failed.
 #[derive(Debug)]
 pub struct ShutdownReport {
+    /// Local radio owners settled and released their resources. On Linux,
+    /// dropping BlueR handles requests unregistration from BlueZ. BlueR
+    /// does not expose the daemon's acknowledgement.
     pub radio_released: bool,
     pub os_held_links: Vec<String>,
     pub os_held_links_known: bool,
@@ -1083,19 +1086,24 @@ impl BleCentral {
         // Only the writer owns disconnect, even for a retired link. Do not
         // issue a second native disconnect from the desktop reset path.
         let wait = async {
-            while !self.writers.lock().await.is_empty() || !self.inflight.lock().await.is_empty() {
+            // A peripheral callback can still hold an admitted write after
+            // the server's notifier workers exit.
+            while !self.write_fence.is_settled()
+                || !self.writers.lock().await.is_empty()
+                || !self.inflight.lock().await.is_empty()
+            {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         };
-        let writers_finished = if wait_for_writers {
+        let io_settled = if wait_for_writers {
             wait.await;
             true
         } else {
             tokio::time::timeout(SHUTDOWN_DISCONNECT, wait).await.is_ok()
         };
-        let disconnected = writers_finished && self.shutdown_cleanup_failed.lock().await.is_empty();
+        let disconnected = io_settled && self.shutdown_cleanup_failed.lock().await.is_empty();
         if !disconnected {
-            warn!("could not confirm every BLE disconnect completed");
+            warn!("could not confirm BLE I/O and disconnects settled");
         }
         let links = ids.len();
         #[cfg(any(windows, target_os = "linux"))]
@@ -1125,7 +1133,7 @@ impl BleCentral {
         let (held, held_known) = (Vec::<String>::new(), ids.is_empty() && observed_ids.is_empty());
         let attach_settled = !self.native_attach_unknown.load(Ordering::SeqCst);
         // A native operation can still change the census after a query returns.
-        let held_known = held_known && writers_finished && attach_settled && !history_overflow;
+        let held_known = held_known && io_settled && attach_settled && !history_overflow;
         #[cfg(target_os = "linux")]
         let held_known = held_known && disconnected;
         let released = scan_stopped && peripheral_released && disconnected && attach_settled;

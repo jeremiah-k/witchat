@@ -57,11 +57,15 @@ impl WriteFence {
         self.state.lock().unwrap_or_else(|p| p.into_inner()).0 = true;
     }
 
+    pub fn is_settled(&self) -> bool {
+        self.state.lock().unwrap_or_else(|p| p.into_inner()).1 == 0
+    }
+
     /// Only one headless shutdown owner waits. The caller owns its deadline.
     pub async fn wait_settled(&self) {
         loop {
             let notified = self.settled.notified();
-            if self.state.lock().unwrap_or_else(|p| p.into_inner()).1 == 0 {
+            if self.is_settled() {
                 return;
             }
             notified.await;
@@ -101,8 +105,10 @@ mod tests {
         let permit = fence.enter().unwrap();
         fence.close();
         assert!(fence.enter().is_none());
+        assert!(!fence.is_settled());
         assert!(tokio::time::timeout(Duration::from_millis(10), fence.wait_settled()).await.is_err());
         drop(permit);
+        assert!(fence.is_settled());
         tokio::time::timeout(Duration::from_secs(1), fence.wait_settled()).await.unwrap();
     }
 }

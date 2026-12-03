@@ -653,9 +653,11 @@ async fn step<S: FrameSink>(sink: &S, t: &mut Transfer, evt_tx: &Sender<UiEvent>
     }
     let frames = t.frames.as_deref().unwrap_or_default();
     let total = frames.len();
-    if let Some(frame) = frames.get(t.next) {
+    let tracked = t.job.result.is_some() || t.job.progress.is_some();
+    let exhausted = |targets: &Option<Vec<LinkKey>>| tracked && targets.as_ref().is_some_and(Vec::is_empty);
+    if let Some(frame) = frames.get(t.next).filter(|_| !exhausted(&t.targets)) {
         let skip = if t.targets.is_some() { Vec::new() } else { t.job.skip(total) };
-        let count = if t.job.result.is_some() || t.job.progress.is_some() {
+        let count = if tracked {
             let receipts = sink.broadcast_tracked(frame, &skip, t.targets.as_deref()).await;
             retain_successful_writers(&mut t.targets, &receipts);
             t.handoffs.observe(receipts)
@@ -668,7 +670,7 @@ async fn step<S: FrameSink>(sink: &S, t: &mut Transfer, evt_tx: &Sender<UiEvent>
         t.next_file_frame_at =
             (file && count > 0 && t.next < total).then(|| tokio::time::Instant::now() + FILE_FRAGMENT_GAP);
     }
-    let done = t.next >= total;
+    let done = t.next >= total || exhausted(&t.targets);
     let step_now = (t.accepted_frames * PROGRESS_STEPS).checked_div(total).unwrap_or(0);
     if let Some(id) = &t.job.progress {
         if !done && step_now > t.reported_step {
@@ -697,8 +699,12 @@ async fn step<S: FrameSink>(sink: &S, t: &mut Transfer, evt_tx: &Sender<UiEvent>
         }
         // A published completion means the slot is available to its caller.
         drop(t.job.slot.take());
-        if t.job.progress.is_some() || t.job.result.is_some() {
+        if tracked {
             let mut outcome = std::mem::take(&mut t.handoffs).finish();
+            // Keep planned frame indexing while reporting no evidence for
+            // frames skipped after all eligible writers were lost.
+            outcome.frames = total;
+            outcome.links_per_frame.resize_with(total, Vec::new);
             if let Some(id) = &t.job.progress {
                 let status = if outcome.handed_off() {
                     FileSendStatus::HandedOff
@@ -1260,6 +1266,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_tracked_file_retains_planned_counts_after_writer_loss() {
+        let link = LinkKey { id: "phone".into(), generation: 1 };
+        let sink = ChangingSink {
+            targets: Mutex::new(vec![LinkTarget { key: link, write_limit: Some(244), packet_capacity: Some(244) }]),
+            ..Default::default()
+        };
+        let (result, outcome) = oneshot::channel();
+        let mut transfer = Transfer::new(Job {
+            packet: packet(MessageType::FileTransfer, 2_000),
+            plan: Plan::default(),
+            routing: None,
+            spool: None,
+            retry_deadline: None,
+            report: false,
+            progress: None,
+            result: Some(result),
+            slot: None,
+        });
+        let (tx, _) = std::sync::mpsc::channel();
+        let stats = Mutex::default();
+        assert!(!step(&sink, &mut transfer, &tx, &stats).await);
+        let planned = transfer.frames.as_ref().unwrap().len();
+        sink.targets.lock().unwrap().clear();
+        assert!(step(&sink, &mut transfer, &tx, &stats).await);
+        let outcome = outcome.await.unwrap();
+        assert!(outcome.partial());
+        assert_eq!(outcome.frames, planned);
+        assert_eq!(outcome.links_per_frame.len(), planned);
+        assert_eq!(outcome.links_per_frame[0], ["phone"]);
+        assert!(outcome.links_per_frame[1..].iter().all(Vec::is_empty));
+    }
+
+    #[tokio::test]
     async fn file_progress_requires_one_writer_to_accept_every_frame() {
         let key = LinkKey { id: "peer".into(), generation: 1 };
         let sink = ChangingSink {
@@ -1280,8 +1319,11 @@ mod tests {
         let (tx, events) = std::sync::mpsc::channel();
         let stats = Mutex::default();
         assert!(!step(&sink, &mut transfer, &tx, &stats).await);
+        let planned = transfer.frames.as_ref().unwrap().len();
+        assert!(planned > 2);
         sink.targets.lock().unwrap().clear();
-        while !step(&sink, &mut transfer, &tx, &stats).await {}
+        assert!(step(&sink, &mut transfer, &tx, &stats).await);
+        assert_eq!(sink.seen.lock().unwrap().len(), 2, "skip the remaining frames");
         let events: Vec<_> = events.try_iter().collect();
         assert!(matches!(events.last(), Some(UiEvent::FileSend { status: FileSendStatus::Unconfirmed, .. })));
         assert!(!events

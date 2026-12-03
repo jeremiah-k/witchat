@@ -33,6 +33,7 @@ struct FakeState {
     observed_links: Vec<(LinkKey, Instant)>,
     scan_status: Option<(bool, String)>,
     next_generation: u64,
+    packet_capacity: Option<usize>,
 }
 
 impl FakeRadio {
@@ -115,6 +116,7 @@ impl FakeRadio {
     async fn write(&self, frame: &[u8], skip: &[String], targets: Option<&[LinkKey]>) -> Vec<LinkKey> {
         let (accept, gate) = {
             let mut state = self.state.lock().unwrap();
+            assert!(state.packet_capacity.is_none_or(|capacity| frame.len() <= capacity));
             state.frames.push((frame.to_vec(), skip.to_vec()));
             let accept = if let Some((first, second)) = &state.alternate {
                 let flip = state.frames.len() % 2 == 1;
@@ -158,6 +160,22 @@ impl FrameSink for FakeRadio {
             .into_iter()
             .map(|link| witchat_ble::LinkHandoff { link, handed_off: true })
             .collect()
+    }
+
+    async fn link_targets(&self) -> Option<Vec<witchat_ble::LinkTarget>> {
+        let state = self.state.lock().unwrap();
+        let capacity = state.packet_capacity?;
+        Some(
+            state
+                .observed_links
+                .iter()
+                .map(|(key, _)| witchat_ble::LinkTarget {
+                    key: key.clone(),
+                    write_limit: Some(capacity),
+                    packet_capacity: Some(capacity),
+                })
+                .collect(),
+        )
     }
 
     async fn write_limit(&self) -> Option<usize> {

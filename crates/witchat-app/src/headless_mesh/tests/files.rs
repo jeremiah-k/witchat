@@ -126,3 +126,31 @@ async fn shutdown_reports_a_paced_file_that_cannot_finish_draining_as_uncertain(
     assert_eq!(h.wait_for("goodbye").await["reason"], "requested");
     assert_eq!(h.finish().await, ShutdownReason::Requested);
 }
+
+#[tokio::test(start_paused = true)]
+async fn packet_capacity_refuses_large_files_without_refusing_smaller_files() {
+    let mut h = harness_with_files(&[LINK_OUT], true).await;
+    h.radio.state.lock().unwrap().packet_capacity = Some(185);
+    h.radio.send_event(BleEvent::Connected { id: LINK_OUT.into(), name: "phone".into(), generation: 1 });
+    h.wait_for_matching("radio_state", |state| state["links"] == 1).await;
+
+    let bytes = maximum_size_file_bytes();
+    h.line(&command(&bytes)).await;
+    assert_eq!(h.wait_for("send_result").await["state"], "queued");
+    assert_eq!(h.wait_for("send_result").await["state"], "no_link");
+    assert!(!h.radio.state.lock().unwrap().frames.iter().any(|(frame, _)| {
+        Packet::decode(frame).is_some_and(|packet| {
+            packet.type_id == MessageType::FileTransfer as u8
+                || (packet.type_id == MessageType::Fragment as u8
+                    && Fragment::decode(&packet.payload)
+                        .is_some_and(|fragment| fragment.original_type == MessageType::FileTransfer as u8))
+        })
+    }));
+
+    h.line(&command(&bytes[..1024])).await;
+    assert_eq!(h.wait_for("send_result").await["state"], "queued");
+    let result = h.wait_for("send_result").await;
+    assert_eq!(result["state"], "sent_local");
+    assert!(result["frames"].as_u64().unwrap() > 1);
+    h.stop().await;
+}

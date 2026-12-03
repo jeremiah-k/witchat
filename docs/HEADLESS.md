@@ -139,9 +139,12 @@ MIME type, and bytes. Its bytes use standard padded base64 on stdin/stdout.
 
 The filename may be null. A supplied name is a basename of at most 255 UTF-8
 bytes. The MIME type and content must pass the mesh file format's validation.
-The byte ceiling leaves room for the signed envelope and metadata below the
-phone's 256-fragment limit. The writer derives frames from the selected
-writers' capacities and requires a single common link for completed handoff.
+The 96 KiB payload ceiling leaves room for the signed envelope and metadata.
+The encoded file must also fit within the phone's 256-fragment limit.
+Packet-only links with smaller capacities, such as 185 bytes per packet, have
+a lower usable file size. Witchat excludes links that cannot carry the full
+transfer. Completed local handoff requires one link to accept every frame.
+A send with no eligible writer returns `no_link`.
 File sends share the existing result states and use the bulk lane. The
 scheduler leaves at least 20 ms after each locally handed-off file fragment
 before starting the next fragment of the transfer. Control traffic can use
@@ -188,11 +191,14 @@ has a new generation. On Linux, each BlueZ notification socket reports its
 negotiated capacity. BlueZ can share a socket across subscribers and may
 expose only the initial subscriber's address. Each notification carries one
 complete encoded packet or protocol fragment within that socket's capacity.
-A successful write confirms handoff to that socket.
+A successful write confirms handoff to that socket. A second subscriber can
+have a smaller ATT MTU and receive a truncated notification. Verify delivery
+at each subscriber behind a shared socket.
 Public broadcast has no acknowledgment of message reassembly. An expired
 native write deadline retires the central writer with delivery uncertainty.
 The operating system may still finish a write after its host future is
-dropped. Do not automatically resubmit `partial` or `uncertain` sends. An incomplete notification
+dropped. Do not automatically resubmit `partial` or `uncertain` sends.
+An incomplete notification
 stream is retained only while progressing (30 s idle bound). A byte stream
 without an explicit packet boundary cannot reliably distinguish an abandoned
 prefix from the payload of a slowly arriving frame. A failed Windows

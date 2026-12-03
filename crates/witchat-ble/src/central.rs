@@ -320,9 +320,16 @@ pub struct BleCentral {
     pub(crate) server: std::sync::Mutex<Option<crate::peripheral::Server>>,
     #[cfg(windows)]
     peripheral_shutdown: Mutex<Option<watch::Receiver<Option<bool>>>>,
+    #[cfg(target_os = "linux")]
+    peripheral_shutdown: Mutex<Option<watch::Receiver<Option<BlueZShutdownOutcome>>>>,
     #[cfg(any(windows, target_os = "linux"))]
     pub(crate) peripheral_gate: Mutex<()>,
 }
+
+/// Confirmed BlueZ peripheral stop outcome: release, the subscribers the
+/// server saw, and whether that census is complete.
+#[cfg(target_os = "linux")]
+type BlueZShutdownOutcome = (bool, Vec<String>, bool);
 
 /// Name and power state of the first adapter, without scanning.
 pub async fn probe_adapter() -> Result<String, String> {
@@ -370,6 +377,8 @@ impl BleCentral {
             #[cfg(any(windows, target_os = "linux"))]
             server: std::sync::Mutex::new(None),
             #[cfg(windows)]
+            peripheral_shutdown: Mutex::new(None),
+            #[cfg(target_os = "linux")]
             peripheral_shutdown: Mutex::new(None),
             #[cfg(any(windows, target_os = "linux"))]
             peripheral_gate: Mutex::new(()),
@@ -1093,9 +1102,20 @@ impl BleCentral {
         #[cfg(target_os = "linux")]
         let notification_adapter = server.as_ref().map(|server| server.adapter());
         #[cfg(target_os = "linux")]
-        let (peripheral_released, subscribers, subscribers_known) = match server {
-            Some(server) => server.shutdown().await,
-            None => (true, Vec::new(), true),
+        let (peripheral_released, subscribers, subscribers_known) = {
+            let mut cleanup = self.peripheral_shutdown.lock().await;
+            if let Some(server) = server {
+                let (finished, result) = watch::channel(None);
+                *cleanup = Some(result);
+                tokio::spawn(async move { finished.send_replace(Some(server.shutdown().await)) });
+            }
+            match cleanup.as_mut() {
+                // A stop that has not settled stays unconfirmed. A later
+                // report reuses this record instead of claiming release
+                // without a stop that finished.
+                Some(result) => settle_shutdown(result, wait_for_writers).await.unwrap_or((false, Vec::new(), false)),
+                None => (true, Vec::new(), true),
+            }
         };
         #[cfg(windows)]
         let peripheral_released = {
@@ -1106,15 +1126,7 @@ impl BleCentral {
                 tokio::spawn(async move { finished.send_replace(Some(server.shutdown().await)) });
             }
             match cleanup.as_mut() {
-                Some(result) => {
-                    let wait = async { result.wait_for(Option::is_some).await.is_ok() };
-                    let settled = if wait_for_writers {
-                        wait.await
-                    } else {
-                        tokio::time::timeout(SHUTDOWN_DISCONNECT, wait).await.unwrap_or(false)
-                    };
-                    settled && result.borrow().unwrap_or(false)
-                }
+                Some(result) => settle_shutdown(result, wait_for_writers).await.unwrap_or(false),
                 None => true,
             }
         };
@@ -1341,6 +1353,44 @@ pub(crate) fn summarize_held(observations: impl IntoIterator<Item = (String, Opt
     held.sort_unstable();
     held.dedup();
     (held, known)
+}
+
+/// Waits for a spawned peripheral stop to record its outcome and returns it.
+/// `None` means the stop has not settled: a later report reuses this record
+/// instead of claiming release without a stop that finished.
+async fn settle_shutdown<T: Clone>(result: &mut watch::Receiver<Option<T>>, wait_for_writers: bool) -> Option<T> {
+    let wait = async { result.wait_for(Option::is_some).await.is_ok() };
+    let settled = if wait_for_writers {
+        wait.await
+    } else {
+        tokio::time::timeout(SHUTDOWN_DISCONNECT, wait).await.unwrap_or(false)
+    };
+    if settled {
+        result.borrow_and_update().clone()
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod shutdown_settle_tests {
+    use super::settle_shutdown;
+
+    #[tokio::test]
+    async fn an_unsettled_peripheral_stop_stays_unconfirmed_and_a_later_report_reuses_it() {
+        let (tx, mut rx) = tokio::sync::watch::channel(None::<bool>);
+        assert_eq!(settle_shutdown(&mut rx, false).await, None);
+        assert_eq!(settle_shutdown(&mut rx, false).await, None);
+        tx.send_replace(Some(true));
+        assert_eq!(settle_shutdown(&mut rx, false).await, Some(true));
+    }
+
+    #[tokio::test]
+    async fn a_failed_peripheral_stop_reports_failure_not_release() {
+        let (tx, mut rx) = tokio::sync::watch::channel(None::<bool>);
+        tx.send_replace(Some(false));
+        assert_eq!(settle_shutdown(&mut rx, false).await, Some(false));
+    }
 }
 
 // A retained watch value also stops preparation that starts after shutdown

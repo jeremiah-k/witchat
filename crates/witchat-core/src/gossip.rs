@@ -359,7 +359,9 @@ impl MeshRouter {
     }
 
     pub(crate) fn handle_request_sync(&mut self, sender: &PeerId, packet: &Packet, out: &mut Ingest) {
-        if packet.recipient_id.is_some() && !self.is_for_us(packet) {
+        // The all-ones recipient is a broadcast request; answer it like an
+        // unaddressed one. A request addressed to another peer is not ours.
+        if !Gossip::broadcast(packet) && packet.recipient_id.is_some() && !self.is_for_us(packet) {
             return;
         }
         let Some(req) = RequestSync::decode(&packet.payload) else {

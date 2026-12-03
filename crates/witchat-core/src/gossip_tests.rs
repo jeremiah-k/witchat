@@ -121,6 +121,33 @@ fn public_router_accepts_fragmented_directed_public_sync() {
 }
 
 #[test]
+fn public_router_accepts_a_sync_request_addressed_to_broadcast() {
+    let mut holder = MeshRouter::new_public(Identity::generate("holder"));
+    let asker = MeshRouter::new(Identity::generate("asker"));
+    let data = (0..400).map(|i| (i % 251) as u8).collect();
+    let req = RequestSync { types: Some(PUBLIC_MESSAGES), data, ..RequestSync::empty_ask() };
+    let ask =
+        Packet::new(MessageType::RequestSync as u8, asker.identity.sender_id(), req.encode()).with_recipient([0xff; 8]);
+    let frames = crate::router::frames_for_link(&ask, Some(100));
+    assert!(frames.len() > 1);
+    for frame in frames {
+        holder.ingest(&frame);
+    }
+    assert_eq!(holder.sync_stats().answered, 1);
+}
+
+#[test]
+fn public_router_still_rejects_a_sync_request_addressed_to_another_peer() {
+    let mut holder = MeshRouter::new_public(Identity::generate("holder"));
+    let asker = MeshRouter::new(Identity::generate("asker"));
+    let req = RequestSync { types: Some(PUBLIC_MESSAGES), ..RequestSync::empty_ask() };
+    let ask =
+        Packet::new(MessageType::RequestSync as u8, asker.identity.sender_id(), req.encode()).with_recipient([7u8; 8]);
+    holder.ingest(&ask.encode(false).unwrap());
+    assert_eq!(holder.sync_stats().answered, 0);
+}
+
+#[test]
 fn rate_limits_answers_per_peer() {
     let mut holder = MeshRouter::new(Identity::generate("holder"));
     let mut asker = MeshRouter::new(Identity::generate("asker"));

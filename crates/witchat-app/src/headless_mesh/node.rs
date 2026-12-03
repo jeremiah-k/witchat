@@ -411,12 +411,17 @@ impl<S: HeadlessRadio> Node<S> {
             self.send_result(&request_id, "sent_local", Some(&key), Some(&outcome), json!({}));
         } else if outcome.partial() {
             self.stats.sends_partial += 1;
+            let detail = if outcome.uncertain {
+                "no link confirmed all frames; handoff uncertain"
+            } else {
+                "no link confirmed all frames; every unconfirmed frame was refused"
+            };
             self.send_result(
                 &request_id,
                 "partial",
                 Some(&key),
                 Some(&outcome),
-                json!({"detail": "no link confirmed all frames; handoff uncertain", "links_per_frame": outcome.links_per_frame}),
+                json!({"detail": detail, "uncertain": outcome.uncertain, "links_per_frame": outcome.links_per_frame}),
             );
         } else {
             self.stats.sends_no_link += 1;

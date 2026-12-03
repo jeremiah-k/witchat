@@ -139,7 +139,7 @@ original request active. A send that entered the lane carries its message
 | --- | --- |
 | `queued` | admitted to the outbound lane; nothing proved yet |
 | `sent_local` | every frame completed a local write or notify on at least one common link generation; `links` gives the link IDs |
-| `partial` | some frames completed or may have been written, with no common link generation confirmed for all of them; `links_per_frame` shows confirmed local handoffs |
+| `partial` | some frames completed or may have been written, with no common link generation confirmed for all of them; `links_per_frame` shows confirmed local handoffs, and `uncertain` distinguishes frames whose write was left in flight from frames every writer refused |
 | `uncertain` | shutdown or writer failure prevented a terminal BLE result |
 | `no_link` | no link writer took any frame |
 | `no_radio` | no radio attached at all |

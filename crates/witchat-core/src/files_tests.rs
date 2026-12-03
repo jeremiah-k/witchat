@@ -194,27 +194,30 @@ fn public_push_to_talk_needs_a_fresh_signature_and_relays() {
     let a = MeshRouter::new(Identity::generate("alice"));
     let mut b = MeshRouter::new(Identity::generate("bob"));
     b.ingest_packet(a.build_announce().unwrap());
-    let frame = |seq, kind, signed: bool, age_ms: u64| {
+    let frame = |seq, kind, age_ms: u64| {
         let body = VoiceBurst { burst_id: [9; 8], seq, kind }.encode();
         let mut p = Packet::new(MessageType::VoiceFrame as u8, a.identity.sender_id(), body);
         p.ttl = DEFAULT_TTL;
         p.timestamp -= age_ms;
-        if signed {
-            assert!(witchat_crypto::sign_packet(&mut p, a.identity.signing_key()));
-        }
+        assert!(witchat_crypto::sign_packet(&mut p, a.identity.signing_key()));
         p
     };
     let start = BurstKind::Start { codec: witchat_protocol::voice_burst::CODEC_AAC_LC_16K_MONO };
 
-    let forged = b.ingest_packet(frame(0, start.clone(), false, 0));
+    let live = frame(0, start.clone(), 0);
+    let mut forged = live.clone();
+    forged.signature = None;
+    let forged = b.ingest_packet(forged);
     assert!(forged.events.is_empty() && forged.relay.is_none(), "unsigned: dropped, not relayed");
-    let stale = b.ingest_packet(frame(0, start.clone(), true, 60_000));
+    let stale = b.ingest_packet(frame(0, start.clone(), 60_000));
     assert!(stale.events.is_empty() && stale.relay.is_none(), "stale: dropped");
 
-    let live = b.ingest_packet(frame(0, start, true, 0));
-    assert!(live.relay.is_some(), "valid frames flood like fragments");
-    assert!(matches!(&live.events[..], [MeshEvent::VoiceLive { live: true, public: true, .. }]));
-    let end = b.ingest_packet(frame(1, BurstKind::End { total_data_packets: 0, duration_ms: 0 }, true, 0));
+    let accepted = b.ingest_packet(live.clone());
+    assert!(accepted.relay.is_some(), "valid frames flood like fragments");
+    assert!(matches!(&accepted.events[..], [MeshEvent::VoiceLive { live: true, public: true, .. }]));
+    let repeat = b.ingest_packet(live);
+    assert!(repeat.duplicate.is_some() && repeat.relay.is_none() && repeat.events.is_empty());
+    let end = b.ingest_packet(frame(1, BurstKind::End { total_data_packets: 0, duration_ms: 0 }, 0));
     assert!(matches!(&end.events[..], [MeshEvent::VoiceLive { live: false, public: true, .. }]));
 }
 

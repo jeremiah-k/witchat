@@ -198,7 +198,9 @@ impl MeshRouter {
         );
         // Fragment retention belongs to the assembler. A repair piece may
         // have been observed before its assembly was evicted or expired.
-        if packet.type_id != MessageType::Fragment as u8 && !self.mark_seen(&packet, &mut out.duplicate) {
+        if !matches!(MessageType::from_u8(packet.type_id), Some(MessageType::Fragment | MessageType::VoiceFrame))
+            && !self.mark_seen(&packet, &mut out.duplicate)
+        {
             tracing::trace!(ty = type_name, "drop: duplicate");
             self.drop_packet("duplicate");
             return out;
@@ -438,7 +440,7 @@ impl MeshRouter {
     }
 
     /// False for a duplicate, whose key is then left in `duplicate`.
-    fn mark_seen(&mut self, packet: &Packet, duplicate: &mut Option<String>) -> bool {
+    pub(crate) fn mark_seen(&mut self, packet: &Packet, duplicate: &mut Option<String>) -> bool {
         let key = Self::dedup_key(packet);
         if !self.seen.insert(key.clone()) {
             *duplicate = Some(key);

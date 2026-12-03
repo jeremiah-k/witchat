@@ -414,7 +414,10 @@ impl<S: FrameSink> Outbound<S> {
     ) -> Result<(), QueueError> {
         let type_name = MessageType::from_u8(packet.type_id).map_or("unknown", |t| t.as_str());
         let routing = Routing { links: self.links.clone(), ingress };
-        let spool = result.is_none().then(|| (self.spool.clone(), since.unwrap_or_else(Instant::now)));
+        // Tracked requests own their result. Desktop encrypted media has a
+        // separate receipt-driven retry owner and must retain its file line.
+        let spool = (result.is_none() && progress.is_none() && fanout::can_hold_directed(packet))
+            .then(|| (self.spool.clone(), since.unwrap_or_else(Instant::now)));
         if let Ok(mut stats) = self.stats.lock() {
             *stats.queued.entry(type_name).or_default() += 1;
             if self.lanes.is_none() {
@@ -666,9 +669,9 @@ async fn step<S: FrameSink>(sink: &S, t: &mut Transfer, evt_tx: &Sender<UiEvent>
             tracing::info!(frames = total, links = t.delivered, secs, "file: transfer finished");
         }
         if t.accepted_frames == 0 && !t.handoffs.uncertain {
-            // A retry that never entered a writer still owns the original
-            // spool window. Never replay a partially admitted transfer.
-            if t.job.retry_deadline.is_some() && hold(&t.job, stats) {
+            // Work refused by every writer can retain its original spool
+            // window. Never replay a partially admitted transfer.
+            if hold(&t.job, stats) {
                 return true;
             }
             if let Ok(mut stats) = stats.lock() {
@@ -1151,33 +1154,35 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_spool_retry_without_any_admitted_frame_keeps_its_original_owner() {
-        let mut packet = packet(MessageType::NoiseEncrypted, 40);
-        packet.recipient_id = Some([2; 8]);
-        let spool = Arc::new(Mutex::new(RelaySpool::default()));
-        let since = Instant::now() - std::time::Duration::from_secs(1);
-        let mut transfer = Transfer::new(Job {
-            packet: packet.clone(),
-            plan: Plan::default(),
-            routing: None,
-            spool: Some((spool.clone(), since)),
-            retry_deadline: Some(since + crate::relay_spool::WINDOW),
-            report: false,
-            progress: None,
-            result: None,
-            slot: None,
-        });
-        // The only planned writer disappeared before the first admission.
-        transfer.frames = Some(vec![packet.encode(false).unwrap()]);
-        transfer.targets = Some(vec![LinkKey { id: "retired".into(), generation: 1 }]);
-        let sink = ChangingSink::default();
-        let (tx, _) = std::sync::mpsc::channel();
-        let stats = Mutex::default();
-        assert!(step(&sink, &mut transfer, &tx, &stats).await);
-        let held = spool.lock().unwrap().drain(Instant::now());
-        assert_eq!(held.len(), 1);
-        assert_eq!(held[0].1, since);
-        assert_eq!(stats.lock().unwrap().spool_sent, 0);
+    async fn a_directed_send_with_no_admitted_frames_keeps_its_spool_owner() {
+        for retry_deadline in [None, Some(Instant::now() + crate::relay_spool::WINDOW)] {
+            let mut packet = packet(MessageType::NoiseEncrypted, 40);
+            packet.recipient_id = Some([2; 8]);
+            let spool = Arc::new(Mutex::new(RelaySpool::default()));
+            let since = Instant::now() - std::time::Duration::from_secs(1);
+            let mut transfer = Transfer::new(Job {
+                packet: packet.clone(),
+                plan: Plan::default(),
+                routing: None,
+                spool: Some((spool.clone(), since)),
+                retry_deadline,
+                report: false,
+                progress: None,
+                result: None,
+                slot: None,
+            });
+            // The only planned writer disappeared before the first admission.
+            transfer.frames = Some(vec![packet.encode(false).unwrap()]);
+            transfer.targets = Some(vec![LinkKey { id: "retired".into(), generation: 1 }]);
+            let sink = ChangingSink::default();
+            let (tx, _) = std::sync::mpsc::channel();
+            let stats = Mutex::default();
+            assert!(step(&sink, &mut transfer, &tx, &stats).await);
+            let held = spool.lock().unwrap().drain(Instant::now());
+            assert_eq!(held.len(), 1);
+            assert_eq!(held[0].1, since);
+            assert_eq!(stats.lock().unwrap().spool_sent, 0);
+        }
     }
 
     #[test]

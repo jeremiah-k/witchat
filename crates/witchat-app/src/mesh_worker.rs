@@ -548,22 +548,34 @@ impl Worker {
         let Some(generation) = generation else { return };
         let Some(central) = self.out.central().cloned() else { return };
         let current = self.out.links().key(link).is_some_and(|key| key.generation == generation);
-        if !current {
+        let added = if current {
+            false
+        } else {
             let known = central.writable_link_snapshot().await;
             let Some((key, since)) = known.iter().find(|(key, _)| key.id == link && key.generation == generation)
             else {
                 return;
             };
-            self.out.links().observe(key, *since);
-        }
-        let (first, retire, bound) = {
-            let mut links = self.out.links();
-            let first = links.peer_of(link).is_none();
-            let retire = links.bind_current(link, generation, peer);
-            (first, retire, links.peer_of(link).is_some())
+            self.out.links().observe(key, *since)
         };
-        if first && bound {
+        let (changed, retire) = {
+            let mut links = self.out.links();
+            let previous = links.peer_of(link).map(str::to_owned);
+            let retire = links.bind_current(link, generation, peer);
+            (previous.as_deref() != links.peer_of(link), retire)
+        };
+        if added {
+            if let Some(announce) = self.announce_packet() {
+                self.out.send(&announce);
+            }
+        }
+        if changed {
             tracing::info!(link = %link, peer = %peer, "BLE link bound to peer");
+        }
+        // Reconciliation may not see an addition if an announce arrived
+        // first. Binding a known writer may also make directed work viable.
+        if added || changed {
+            self.out.flush_spool();
         }
         for (old, replacement) in retire {
             if central.retire_duplicate_if_current(&old, &replacement).await {

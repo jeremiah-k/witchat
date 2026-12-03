@@ -142,7 +142,10 @@ bytes. The MIME type and content must pass the mesh file format's validation.
 The byte ceiling leaves room for the signed envelope and metadata below the
 phone's 256-fragment limit. The writer derives frames from the selected
 writers' capacities and requires a single common link for completed handoff.
-File sends share the existing result states and use the bulk lane.
+File sends share the existing result states and use the bulk lane. The
+scheduler leaves at least 20 ms after each locally handed-off file fragment
+before starting the next fragment of the transfer. Control traffic can use
+that interval.
 
 A received `file` carries `key`, `peer_id`, `display_name`,
 `timestamp_ms`, `kind` (`image`, `audio`, or `file`), `filename`, `mime_type`,

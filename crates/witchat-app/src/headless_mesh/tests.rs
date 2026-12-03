@@ -276,7 +276,11 @@ impl Harness {
     }
 
     async fn wait_for_matching(&mut self, kind: &str, pred: impl Fn(&Value) -> bool) -> Value {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        self.wait_for_within(kind, pred, Duration::from_secs(5)).await
+    }
+
+    async fn wait_for_within(&mut self, kind: &str, pred: impl Fn(&Value) -> bool, budget: Duration) -> Value {
+        let deadline = tokio::time::Instant::now() + budget;
         loop {
             assert!(tokio::time::Instant::now() < deadline, "timed out waiting for a {kind} event");
             let line = tokio::time::timeout_at(deadline, self.evt_rx.recv())

@@ -82,18 +82,47 @@ async fn file_send_reuses_tracked_prequeue_and_handoff_contract() {
     assert_eq!(h.stop().await, ShutdownReason::Eof);
 }
 
-#[tokio::test]
-async fn public_file_bound_fits_the_wire_fragment_limit() {
+fn maximum_size_file_bytes() -> Vec<u8> {
     use rand::{RngCore, SeedableRng};
 
-    let mut h = harness_with_files(&[LINK_OUT], true).await;
     let mut bytes = vec![0; witchat_core::PUBLIC_FILE_MAX_BYTES];
     rand::rngs::StdRng::seed_from_u64(5).fill_bytes(&mut bytes);
-    h.line(&command(&bytes)).await;
+    bytes
+}
+
+#[tokio::test(start_paused = true)]
+async fn public_file_bound_fits_the_wire_fragment_limit() {
+    let mut h = harness_with_files(&[LINK_OUT], true).await;
+    h.line(&command(&maximum_size_file_bytes())).await;
     assert_eq!(h.wait_for("send_result").await["state"], "queued");
-    let result = h.wait_for("send_result").await;
+    // A full transfer can need all 256 frame slots. Allow each
+    // inter-fragment gap plus fake-radio processing and timer rounding.
+    let gaps = (witchat_protocol::fragment::MAX_FRAGMENTS - 1) as u32;
+    let budget = crate::outbound::FILE_FRAGMENT_GAP * gaps + Duration::from_secs(2);
+    let result = h.wait_for_within("send_result", |_| true, budget).await;
     assert_eq!(result["state"], "sent_local");
     let frames = result["frames"].as_u64().unwrap();
     assert!(frames > 1 && frames <= witchat_protocol::fragment::MAX_FRAGMENTS as u64);
     assert_eq!(h.stop().await, ShutdownReason::Eof);
+}
+
+#[tokio::test(start_paused = true)]
+async fn shutdown_reports_a_paced_file_that_cannot_finish_draining_as_uncertain() {
+    let mut h = harness_with_files(&[LINK_OUT], true).await;
+    h.line(&command(&maximum_size_file_bytes())).await;
+    let queued = h.wait_for("send_result").await;
+    assert_eq!(queued["state"], "queued");
+
+    tokio::time::sleep(crate::outbound::FILE_FRAGMENT_GAP * 2).await;
+    assert!(h.radio.state.lock().unwrap().frames.iter().any(|(frame, _)| {
+        Packet::decode(frame).is_some_and(|packet| packet.type_id == MessageType::Fragment as u8)
+    }));
+
+    h.line(r#"{"v":1,"type":"shutdown"}"#).await;
+    let terminal = h.wait_for("send_result").await;
+    assert_eq!(terminal["request_id"], queued["request_id"]);
+    assert_eq!(terminal["key"], queued["key"]);
+    assert_eq!(terminal["state"], "uncertain");
+    assert_eq!(h.wait_for("goodbye").await["reason"], "requested");
+    assert_eq!(h.finish().await, ShutdownReason::Requested);
 }

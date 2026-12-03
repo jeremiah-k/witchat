@@ -154,10 +154,10 @@ negotiated capacity. BlueZ can share a socket across subscribers and may
 expose only the initial subscriber's address. Each notification carries one
 complete encoded packet or protocol fragment within that socket's capacity.
 A successful write confirms handoff to that socket.
-Public broadcast has no recipient acknowledgement. A timed-out native
-receipt does not cancel an already queued frame. `partial` and `uncertain`
-are not retry-safe refusals: a frame can still be written after the result.
-Do not automatically resubmit either state. An incomplete notification
+Public broadcast has no acknowledgment of message reassembly. An expired
+native write deadline retires the central writer with delivery uncertainty.
+The operating system may still finish a write after its host future is
+dropped. Do not automatically resubmit `partial` or `uncertain` sends. An incomplete notification
 stream is retained only while progressing (30 s idle bound). A byte stream
 without an explicit packet boundary cannot reliably distinguish an abandoned
 prefix from the payload of a slowly arriving frame. A failed Windows

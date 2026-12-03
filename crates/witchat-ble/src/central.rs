@@ -791,6 +791,7 @@ impl BleCentral {
             write_fence: self.write_fence.clone(),
             writers: self.writers.clone(),
             shutdown_cleanup_failed: self.shutdown_cleanup_failed.clone(),
+            native_operation_unknown: self.native_operation_unknown.clone(),
         };
         {
             let mut writers = self.writers.lock().await;

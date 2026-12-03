@@ -15,6 +15,7 @@ use crate::write_frame::{WriteFence, WriteFrame};
 use btleplug::api::{CharPropFlags, Characteristic, WriteType};
 use btleplug::platform::Peripheral;
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, mpsc, Mutex};
@@ -27,6 +28,9 @@ pub(crate) const LINK_QUEUE: usize = 24;
 /// receiver's buffers keep up; Windows already awaits the controller, so a
 /// shorter gap suffices.
 const FAST_WRITE_GAP: Duration = Duration::from_millis(8);
+/// Bound the entire native frame attempt, including any alternate mode or
+/// transient retry, within the tracked sender's five-second receipt budget.
+const WRITE_DEADLINE: Duration = Duration::from_secs(2);
 #[derive(Clone)]
 pub(crate) struct WriterCtx {
     pub links: Arc<Mutex<HashMap<String, Link>>>,
@@ -35,6 +39,7 @@ pub(crate) struct WriterCtx {
     pub write_fence: Arc<WriteFence>,
     pub writers: Arc<Mutex<HashSet<String>>>,
     pub shutdown_cleanup_failed: Arc<Mutex<AddressHistory>>,
+    pub native_operation_unknown: Arc<AtomicBool>,
 }
 
 pub(crate) fn spawn(
@@ -91,24 +96,27 @@ pub(crate) async fn run_link<G: NativeGatt>(
                 && !frame.abandoned()
                 && !ctx.write_fence.is_closed()
         };
-        let mut result = write_frame(&gatt, &characteristic, kind, &frame, may_retry()).await;
-        if matches!(&result, Err(msg) if is_transient_write_error(msg)) {
-            debug!(%id, "transient GATT write error; retrying once");
-            tokio::time::sleep(Duration::from_millis(150)).await;
-            if frame.abandoned() || ctx.write_fence.is_closed() {
-                frame.complete(false);
-                continue;
+        let result = tokio::time::timeout(WRITE_DEADLINE, async {
+            let result = write_frame(&gatt, &characteristic, kind, &frame, may_retry()).await;
+            if matches!(&result, Err(msg) if is_transient_write_error(msg)) {
+                debug!(%id, "transient GATT write error; retrying once");
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                if may_retry().await {
+                    return write_frame(&gatt, &characteristic, kind, &frame, may_retry()).await;
+                }
             }
-            if !ctx.links.lock().await.get(&id).is_some_and(|link| link.is_writer(&current)) {
-                frame.complete(false);
-                break;
-            }
-            if frame.abandoned() || ctx.write_fence.is_closed() {
-                frame.complete(false);
-                continue;
-            }
-            result = write_frame(&gatt, &characteristic, kind, &frame, may_retry()).await;
-        }
+            result
+        })
+        .await;
+        let Ok(result) = result else {
+            // Dropping the future does not settle the OS operation. Retire
+            // this generation without trying the same frame in another mode.
+            ctx.native_operation_unknown.store(true, Ordering::SeqCst);
+            warn!(%id, bytes = frame.data.len(), "native GATT write timed out; dropping link");
+            frame.complete(false);
+            drop_dead_link(&id, &current, &ctx).await;
+            break;
+        };
         let Err(msg) = result else {
             frame.complete(true);
             if kind == WriteType::WithoutResponse {
@@ -139,6 +147,7 @@ pub(crate) async fn run_link<G: NativeGatt>(
             let _ = ctx.events.send(BleEvent::Error(explain_write_error(&id, &msg)));
         }
     }
+    drop(rx);
     let needs_disconnect = {
         let mut links = ctx.links.lock().await;
         if links.get(&id).is_some_and(|link| link.is_writer(&current)) {
@@ -266,6 +275,7 @@ mod tests {
     #[derive(Clone)]
     struct FakeGatt {
         writes: Script<()>,
+        stall_write: bool,
         disconnects: Script<()>,
         write_calls: Arc<AtomicU32>,
         disconnect_calls: Arc<AtomicU32>,
@@ -279,6 +289,7 @@ mod tests {
         fn new(writes: Vec<Result<(), String>>) -> Self {
             Self {
                 writes: Arc::new(std::sync::Mutex::new(writes.into())),
+                stall_write: false,
                 disconnects: Arc::new(std::sync::Mutex::new(VecDeque::from([Ok(())]))),
                 write_calls: Arc::new(AtomicU32::new(0)),
                 disconnect_calls: Arc::new(AtomicU32::new(0)),
@@ -311,7 +322,11 @@ mod tests {
 
         async fn write(&self, _: &Characteristic, _data: &[u8], _kind: WriteType) -> Result<(), String> {
             self.write_calls.fetch_add(1, Ordering::SeqCst);
-            script(&self.writes)
+            if self.stall_write {
+                std::future::pending().await
+            } else {
+                script(&self.writes)
+            }
         }
 
         async fn subscribe(&self, _characteristic: &Characteristic) -> Result<(), String> {
@@ -342,6 +357,7 @@ mod tests {
                 write_fence: Arc::new(WriteFence::default()),
                 writers: Arc::new(Mutex::new(HashSet::new())),
                 shutdown_cleanup_failed: Default::default(),
+                native_operation_unknown: Default::default(),
             };
             Self { ctx, limit: Arc::new(LinkLimit::unknown()), events: events.subscribe() }
         }
@@ -393,6 +409,26 @@ mod tests {
         assert_eq!(wait_for_event(&mut h.events).await, BleEvent::Disconnected("AA:BB".into()));
         h.writer_exited().await;
         assert_eq!(gatt.calls(), (2, 1));
+        assert!(!h.ctx.links.lock().await.contains_key("AA:BB"));
+    }
+
+    #[tokio::test]
+    async fn a_stalled_native_write_retires_its_writer_without_replaying() {
+        let mut h = Harness::new();
+        let mut gatt = FakeGatt::new(Vec::new());
+        gatt.stall_write = true;
+        let tx = h.run("AA:BB", gatt.clone()).await;
+        let (first, receipt) = WriteFrame::tracked(vec![1]);
+        let (second, queued) = WriteFrame::tracked(vec![2]);
+        tx.send(first).await.unwrap();
+        tx.send(second).await.unwrap();
+
+        assert!(!tokio::time::timeout(Duration::from_secs(3), receipt).await.unwrap().unwrap());
+        assert_eq!(wait_for_event(&mut h.events).await, BleEvent::Disconnected("AA:BB".into()));
+        h.writer_exited().await;
+        assert!(queued.await.is_err());
+        assert!(h.ctx.native_operation_unknown.load(Ordering::SeqCst));
+        assert_eq!(gatt.calls(), (1, 1));
         assert!(!h.ctx.links.lock().await.contains_key("AA:BB"));
     }
 

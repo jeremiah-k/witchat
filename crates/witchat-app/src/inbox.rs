@@ -1,7 +1,7 @@
 //! In-memory conversation state for the GUI: message lines, unread counts,
 //! DM delivery state, and which received DMs still need a read receipt.
 
-use crate::mesh_worker::Delivery;
+use crate::mesh_worker::{Delivery, FileSendStatus};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use witchat_core::ChatLine;
@@ -64,8 +64,8 @@ pub struct Inbox {
     lines: Vec<Entry>,
     unread: HashMap<Conversation, usize>,
     delivery: HashMap<String, Delivery>,
-    /// Percent of an outgoing file handed to the radio, by line id.
-    sending: HashMap<String, u8>,
+    /// Local send status by outgoing file line id.
+    file_sends: HashMap<String, FileSendStatus>,
     read_sent: HashSet<String>,
     /// Bumped whenever lines change, so saved history knows when to write.
     revision: u64,
@@ -178,12 +178,12 @@ impl Inbox {
         self.delivery.get(message_id).copied()
     }
 
-    pub fn set_sending(&mut self, line_id: String, percent: u8) {
-        self.sending.insert(line_id, percent.min(100));
+    pub fn set_file_send(&mut self, line_id: String, status: FileSendStatus) {
+        self.file_sends.insert(line_id, status);
     }
 
-    pub fn sending(&self, line_id: &str) -> Option<u8> {
-        self.sending.get(line_id).copied()
+    pub fn file_send(&self, line_id: &str) -> Option<FileSendStatus> {
+        self.file_sends.get(line_id).copied()
     }
 
     pub fn visible(&self, conv: &Conversation) -> Vec<&Entry> {

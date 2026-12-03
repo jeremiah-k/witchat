@@ -11,7 +11,7 @@
 
 use crate::fanout::{self, Plan};
 use crate::link_bindings::{LinkBindings, LinkView};
-use crate::mesh_worker::UiEvent;
+use crate::mesh_worker::{FileSendStatus, UiEvent};
 use crate::relay_spool::RelaySpool;
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -323,7 +323,7 @@ impl<S: FrameSink> Outbound<S> {
 
     /// Queue a protocol packet (announce, handshake, sync).
     pub fn send(&self, packet: &Packet) {
-        self.enqueue(packet, None, false, None);
+        let _ = self.enqueue(packet, None, false, None);
     }
 
     pub(crate) fn relay_ingress(&self, link: &str, generation: Option<u64>) -> RelayIngress {
@@ -337,12 +337,12 @@ impl<S: FrameSink> Outbound<S> {
     }
 
     pub(crate) fn relay_from(&self, packet: &Packet, ingress: RelayIngress) {
-        self.enqueue(packet, Some(ingress), false, None);
+        let _ = self.enqueue(packet, Some(ingress), false, None);
     }
 
     /// Queue a packet the user sent; surfaces an error if nothing was linked.
     pub fn send_reported(&self, packet: &Packet) {
-        self.enqueue(packet, None, true, None);
+        let _ = self.enqueue(packet, None, true, None);
     }
 
     /// Queue a packet and get a channel that delivers the radio evidence
@@ -356,7 +356,9 @@ impl<S: FrameSink> Outbound<S> {
 
     /// Queue a file; the UI shows progress on the chat line `line_id`.
     pub fn send_file(&self, packet: &Packet, line_id: &str) {
-        self.enqueue(packet, None, true, Some(line_id.to_string()));
+        if self.enqueue(packet, None, false, Some(line_id.to_string())).is_err() {
+            let _ = self.evt_tx.send(UiEvent::FileSend { id: line_id.into(), status: FileSendStatus::NoHandoff });
+        }
     }
 
     /// A link came up: send what was held for one, if still fresh.
@@ -387,23 +389,20 @@ impl<S: FrameSink> Outbound<S> {
         }
     }
 
-    fn enqueue(&self, packet: &Packet, ingress: Option<RelayIngress>, report: bool, progress: Option<String>) {
-        self.enqueue_at(packet, ingress, report, progress, None);
-    }
-
-    fn enqueue_at(
+    fn enqueue(
         &self,
         packet: &Packet,
         ingress: Option<RelayIngress>,
         report: bool,
         progress: Option<String>,
-        since: Option<Instant>,
-    ) {
-        if matches!(self.enqueue_full(packet, ingress, report, progress, None, since), Err(QueueError::Full)) {
+    ) -> Result<(), QueueError> {
+        let result = self.enqueue_full(packet, ingress, report, progress, None, None);
+        if matches!(result, Err(QueueError::Full)) {
             if let Ok(mut stats) = self.stats.lock() {
                 stats.queue_dropped += 1;
             }
         }
+        result
     }
 
     fn enqueue_full(
@@ -488,7 +487,6 @@ struct Transfer {
     frames: Option<Vec<Vec<u8>>>,
     targets: Option<Vec<LinkKey>>,
     next: usize,
-    delivered: usize,
     accepted_frames: usize,
     reported_step: usize,
     started: Instant,
@@ -503,7 +501,6 @@ impl Transfer {
             frames: None,
             targets: None,
             next: 0,
-            delivered: 0,
             accepted_frames: 0,
             reported_step: 0,
             started: Instant::now(),
@@ -665,7 +662,6 @@ async fn step<S: FrameSink>(sink: &S, t: &mut Transfer, evt_tx: &Sender<UiEvent>
         } else {
             sink.broadcast(frame, &skip, t.targets.as_deref()).await
         };
-        t.delivered = if t.job.progress.is_some() { count } else { t.delivered.max(count) };
         t.accepted_frames += usize::from(count > 0);
         t.next += 1;
         let file = t.job.progress.is_some() || t.job.packet.type_id == MessageType::FileTransfer as u8;
@@ -673,19 +669,15 @@ async fn step<S: FrameSink>(sink: &S, t: &mut Transfer, evt_tx: &Sender<UiEvent>
             (file && count > 0 && t.next < total).then(|| tokio::time::Instant::now() + FILE_FRAGMENT_GAP);
     }
     let done = t.next >= total;
-    let step_now = (t.next * PROGRESS_STEPS).checked_div(total).unwrap_or(PROGRESS_STEPS);
+    let step_now = (t.accepted_frames * PROGRESS_STEPS).checked_div(total).unwrap_or(0);
     if let Some(id) = &t.job.progress {
-        if (!done && step_now > t.reported_step) || (done && t.delivered > 0) {
+        if !done && step_now > t.reported_step {
             t.reported_step = step_now;
             let percent = (step_now * 100 / PROGRESS_STEPS) as u8;
-            let _ = evt_tx.send(UiEvent::Progress { id: id.clone(), percent });
+            let _ = evt_tx.send(UiEvent::FileSend { id: id.clone(), status: FileSendStatus::Sending(percent) });
         }
     }
     if done {
-        if t.job.progress.is_some() {
-            let secs = t.started.elapsed().as_secs_f32();
-            tracing::info!(frames = total, links = t.delivered, secs, "file: transfer finished");
-        }
         if t.accepted_frames == 0 && !t.handoffs.uncertain {
             // Work refused by every writer can retain its original spool
             // window. Never replay a partially admitted transfer.
@@ -700,17 +692,37 @@ async fn step<S: FrameSink>(sink: &S, t: &mut Transfer, evt_tx: &Sender<UiEvent>
                 stats.spool_sent += 1;
             }
         }
-        if t.delivered == 0 && t.job.report {
+        if t.accepted_frames == 0 && t.job.report {
             report_undelivered(evt_tx);
         }
         // A published completion means the slot is available to its caller.
         drop(t.job.slot.take());
-        if let Some(result) = t.job.result.take() {
+        if t.job.progress.is_some() || t.job.result.is_some() {
             let mut outcome = std::mem::take(&mut t.handoffs).finish();
-            if outcome.handed_off() && total > 1 {
-                outcome.repair_frames = t.frames.take().unwrap_or_default();
+            if let Some(id) = &t.job.progress {
+                let status = if outcome.handed_off() {
+                    FileSendStatus::HandedOff
+                } else if outcome.partial() {
+                    FileSendStatus::Unconfirmed
+                } else {
+                    FileSendStatus::NoHandoff
+                };
+                tracing::info!(
+                    frames = total,
+                    frames_handed_off = t.accepted_frames,
+                    links = outcome.consistent_links.len(),
+                    secs = t.started.elapsed().as_secs_f32(),
+                    %status,
+                    "file: local BLE send ended"
+                );
+                let _ = evt_tx.send(UiEvent::FileSend { id: id.clone(), status });
             }
-            let _ = result.send(outcome);
+            if let Some(result) = t.job.result.take() {
+                if outcome.handed_off() && total > 1 {
+                    outcome.repair_frames = t.frames.take().unwrap_or_default();
+                }
+                let _ = result.send(outcome);
+            }
         }
     }
     done
@@ -1233,6 +1245,20 @@ mod tests {
         assert!(routing.plan(&packet, Some(&[target(replacement)]), &[]).spool);
     }
 
+    #[test]
+    fn desktop_file_without_a_radio_reports_no_handoff() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let out = Outbound::<Recorder>::spawn(None, tx);
+
+        out.send_file(&packet(MessageType::FileTransfer, 40), "file");
+
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(UiEvent::FileSend { id, status: FileSendStatus::NoHandoff }) if id == "file"
+        ));
+        assert!(rx.try_recv().is_err());
+    }
+
     #[tokio::test]
     async fn file_progress_requires_one_writer_to_accept_every_frame() {
         let key = LinkKey { id: "peer".into(), generation: 1 };
@@ -1246,7 +1272,7 @@ mod tests {
             routing: None,
             spool: None,
             retry_deadline: None,
-            report: true,
+            report: false,
             progress: Some("file".into()),
             result: None,
             slot: None,
@@ -1257,8 +1283,10 @@ mod tests {
         sink.targets.lock().unwrap().clear();
         while !step(&sink, &mut transfer, &tx, &stats).await {}
         let events: Vec<_> = events.try_iter().collect();
-        assert!(events.iter().any(|event| matches!(event, UiEvent::Error(_))));
-        assert!(!events.iter().any(|event| matches!(event, UiEvent::Progress { percent: 100, .. })));
+        assert!(matches!(events.last(), Some(UiEvent::FileSend { status: FileSendStatus::Unconfirmed, .. })));
+        assert!(!events
+            .iter()
+            .any(|event| matches!(event, UiEvent::FileSend { status: FileSendStatus::HandedOff, .. })));
         assert_eq!(stats.lock().unwrap().no_link, 0, "a confirmed prefix is not a no-link result");
     }
 
@@ -1384,7 +1412,7 @@ mod tests {
                 routing: None,
                 spool: None,
                 retry_deadline: None,
-                report: true,
+                report: false,
                 progress: Some("f".into()),
                 result: None,
                 slot: None,
@@ -1439,15 +1467,23 @@ mod tests {
         assert!(order.len() > 150);
         assert!(order.windows(2).all(|w| w[1] == w[0] + 1), "fragments stay in order");
 
-        let progress: Vec<u8> = evt_rx
+        let states: Vec<_> = evt_rx
             .try_iter()
             .filter_map(|e| match e {
-                UiEvent::Progress { percent, .. } => Some(percent),
+                UiEvent::FileSend { status, .. } => Some(status),
                 _ => None,
             })
             .collect();
-        assert_eq!(progress.len(), PROGRESS_STEPS);
-        assert_eq!(progress.last(), Some(&100));
+        assert_eq!(states.last(), Some(&FileSendStatus::HandedOff));
+        let progress: Vec<_> = states[..states.len() - 1]
+            .iter()
+            .map(|state| match state {
+                FileSendStatus::Sending(percent) => *percent,
+                _ => panic!("terminal status before sending finished"),
+            })
+            .collect();
+        assert_eq!(progress.len(), PROGRESS_STEPS - 1);
+        assert_eq!(progress.last(), Some(&95));
         assert!(progress.windows(2).all(|w| w[0] < w[1]));
     }
 }

@@ -150,11 +150,7 @@ impl MeshRouter {
     }
 
     pub fn direct_announcer_packet(&self, packet: &Packet) -> Option<PeerId> {
-        if packet.type_id != MessageType::Announce as u8
-            || (self.public_only && !crate::gossip::Gossip::broadcast(packet))
-            || packet.is_rsr
-            || packet.ttl < DEFAULT_TTL
-        {
+        if !packet.is_direct_announce() || (self.public_only && !crate::gossip::Gossip::broadcast(packet)) {
             return None;
         }
         let sender = PeerId::from_routing_bytes(&packet.sender_id)?;

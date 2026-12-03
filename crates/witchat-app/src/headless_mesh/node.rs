@@ -212,6 +212,11 @@ impl<S: HeadlessRadio> Node<S> {
                 self.reason = Some(hint);
                 self.radio_state();
             }
+            BleEvent::BindAnnounce { link, data } => {
+                if let Some(peer) = self.router.direct_announcer(&data) {
+                    self.bind_link(&link.id, Some(link.generation), &peer.hex);
+                }
+            }
             BleEvent::Frame { from, generation, data } => self.on_frame(&from, generation, &data),
         }
     }

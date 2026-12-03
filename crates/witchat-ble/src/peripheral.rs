@@ -134,7 +134,7 @@ mod server {
     use windows::Foundation::TypedEventHandler;
     use windows::Storage::Streams::{DataReader, DataWriter, IBuffer};
     use witchat_protocol::constants::CHARACTERISTIC_UUID;
-    use witchat_protocol::{MessageType, NotificationStreamAssembler, Packet};
+    use witchat_protocol::{NotificationStreamAssembler, Packet};
 
     const STREAM_TIMEOUT: Duration = Duration::from_secs(30);
     const STREAM_CAPACITY: usize = 16;
@@ -446,12 +446,6 @@ mod server {
                         }
                         ctx.observed_addresses.blocking_lock().observe(&from);
                         let sessions = ctx.subscriber_sessions.lock().unwrap_or_else(|p| p.into_inner());
-                        if !links.contains_key(&from) && sessions.get(&from) == Some(&session) {
-                            ctx.resumed_sessions
-                                .lock()
-                                .unwrap_or_else(|p| p.into_inner())
-                                .insert(from.clone(), session.clone());
-                        }
                         let generation =
                             sessions.get(&from).filter(|owner| **owner == session).and_then(|_| links.get(&from)).map(
                                 |link| {
@@ -486,10 +480,16 @@ mod server {
                         };
                         // Publish under the links lock shared by begin_shutdown.
                         if retained {
+                            if !frames.is_empty() && generation.is_none() && sessions.get(&from) == Some(&session) {
+                                ctx.resumed_sessions
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner())
+                                    .insert(from.clone(), session.clone());
+                            }
                             for data in frames {
                                 if generation.is_none()
                                     && Packet::decode(&data)
-                                        .is_some_and(|packet| packet.type_id == MessageType::Announce as u8)
+                                        .is_some_and(|packet| packet.is_direct_announce() && packet.signature.is_some())
                                 {
                                     let mut pending = ctx.pending_announces.lock().unwrap_or_else(|p| p.into_inner());
                                     pending.retain(|announce| announce.id != from || announce.session != session);
@@ -607,7 +607,8 @@ mod server {
                 continue;
             }
             match failed.get(&id) {
-                Some(None) => continue,
+                Some(None) if resumed.get(&id) != Some(&session) => continue,
+                Some(None) => {}
                 Some(Some(retry)) if Instant::now() < *retry => {
                     ctx.refresh_needed.store(true, Ordering::Release);
                     continue;
@@ -635,8 +636,9 @@ mod server {
             let _ = ctx.events.send(BleEvent::Connected { name: id.clone(), id: id.clone(), generation });
             if let Some(index) = pending.iter().position(|announce| announce.id == id && announce.session == session) {
                 let announce = pending.remove(index);
-                let _ =
-                    ctx.events.send(BleEvent::Frame { from: id, generation: Some(generation), data: announce.data });
+                let _ = ctx
+                    .events
+                    .send(BleEvent::BindAnnounce { link: crate::LinkKey { id, generation }, data: announce.data });
             }
         }
         Ok(())

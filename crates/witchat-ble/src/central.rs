@@ -41,6 +41,12 @@ pub enum BleEvent {
         generation: Option<u64>,
         data: Vec<u8>,
     },
+    /// A buffered direct announce can bind a subscribed writer without
+    /// ingesting the same packet a second time.
+    BindAnnounce {
+        link: LinkKey,
+        data: Vec<u8>,
+    },
     Connected {
         id: String,
         name: String,

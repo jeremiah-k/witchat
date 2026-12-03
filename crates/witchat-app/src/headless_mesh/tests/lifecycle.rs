@@ -347,3 +347,18 @@ async fn interrupt_shuts_down_cleanly() {
         }
     }
 }
+
+#[tokio::test]
+async fn a_buffered_announce_binds_without_reingesting_the_frame() {
+    let mut h = harness(&[LINK_IN]).await;
+    h.wait_for("radio_state").await;
+    let announce = h.node.announce_frame();
+    h.radio.send_event(BleEvent::Frame { from: LINK_IN.into(), generation: None, data: announce.clone() });
+    h.radio.send_event(BleEvent::Connected { id: LINK_IN.into(), name: "phone".into(), generation: 1 });
+    h.radio.send_event(BleEvent::BindAnnounce { link: LinkKey { id: LINK_IN.into(), generation: 1 }, data: announce });
+    h.radio.send_event(BleEvent::Error("snapshot checkpoint".into()));
+    let result = h.wait_for_matching("radio_state", |state| state["reason"] == "snapshot checkpoint").await;
+    assert_eq!(result["links"], 1);
+    assert_eq!(result["stats"]["dedup_drops"], 0);
+    h.stop().await;
+}

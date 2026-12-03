@@ -374,6 +374,17 @@ async fn orderly_shutdown_cancels_pending_adapter_discovery() {
     }
 }
 
+#[test]
+fn a_clock_rebase_does_not_reissue_recent_timestamps() {
+    let mut clock = PublicClock::default();
+    let start = 1_700_000_000_000;
+    for timestamp in [start, start + 1, start + witchat_core::gossip::MAX_FUTURE_MS] {
+        assert_eq!(clock.next(timestamp), Some(timestamp));
+        clock.record(timestamp);
+    }
+    assert_eq!(clock.next(start), Some(start + 2));
+}
+
 #[tokio::test]
 async fn scan_failure_keeps_a_live_peripheral_writer() {
     let mut h = harness(&[LINK_IN]).await;

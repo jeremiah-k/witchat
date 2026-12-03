@@ -336,7 +336,10 @@ impl<S: HeadlessRadio> Node<S> {
             self.send_result(&request_id, "overflow", None, None, json!({"detail": "too many sends in flight"}));
             return;
         }
-        let timestamp = witchat_protocol::packet::now_millis().max(self.last_public_timestamp.saturating_add(1));
+        let Some(timestamp) = self.next_public_timestamp() else {
+            self.error(Some(&request_id), "no fresh send timestamp available");
+            return;
+        };
         let Some(packet) = self.router.build_public_message_at(text, timestamp) else {
             self.error(Some(&request_id), "could not build the public message packet");
             return;
@@ -368,7 +371,7 @@ impl<S: HeadlessRadio> Node<S> {
             self.stats.sends_refused += 1;
             return;
         };
-        self.last_public_timestamp = timestamp;
+        self.public_clock.record(timestamp);
         self.stats.sends_admitted += 1;
         self.pending_sends.insert(request_id.clone(), PendingSend { key: key.clone(), packet });
         let results = self.results_tx.clone();
@@ -376,6 +379,10 @@ impl<S: HeadlessRadio> Node<S> {
             let outcome = rx.await.ok();
             let _ = results.send((request_id, outcome));
         });
+    }
+
+    fn next_public_timestamp(&self) -> Option<u64> {
+        self.public_clock.next(witchat_protocol::packet::now_millis())
     }
 
     pub(super) fn on_send_result(&mut self, request_id: String, outcome: Option<SendOutcome>) {

@@ -179,7 +179,7 @@ struct Node<S: HeadlessRadio> {
     relay_order: VecDeque<String>,
     seen_messages: HashSet<String>,
     message_order: VecDeque<String>,
-    last_public_timestamp: u64,
+    public_clock: PublicClock,
     shutdown: Option<ShutdownReason>,
 }
 
@@ -216,7 +216,7 @@ async fn run_node<S: HeadlessRadio>(
         relay_order: VecDeque::new(),
         seen_messages: HashSet::new(),
         message_order: VecDeque::new(),
-        last_public_timestamp: 0,
+        public_clock: PublicClock::default(),
         shutdown: None,
     };
     let mut announce_tick = tokio::time::interval(ANNOUNCE_EVERY);
@@ -373,6 +373,33 @@ async fn discover_radio<T>(
         result = tokio::time::timeout(ADAPTER_DISCOVERY_TIMEOUT, discover) => {
             result.unwrap_or_else(|_| Err("BLE adapter discovery timed out".into()))
         }
+    }
+}
+
+#[derive(Default)]
+struct PublicClock {
+    used: HashSet<u64>,
+    order: VecDeque<u64>,
+}
+
+impl PublicClock {
+    fn next(&self, now: u64) -> Option<u64> {
+        let end = now.saturating_add(witchat_core::gossip::MAX_FUTURE_MS);
+        let preferred = self.order.back().map_or(now, |last| now.max(last.saturating_add(1)));
+        let start = if preferred < end { preferred } else { now };
+        // After a clock rebase the fresh window can overlap an earlier run
+        // of timestamps. Keep keys distinct even across that overlap.
+        (start..end).chain(now..start).find(|timestamp| !self.used.contains(timestamp))
+    }
+
+    fn record(&mut self, timestamp: u64) {
+        if self.order.len() == MAX_MESSAGE_KEYS {
+            if let Some(oldest) = self.order.pop_front() {
+                self.used.remove(&oldest);
+            }
+        }
+        self.used.insert(timestamp);
+        self.order.push_back(timestamp);
     }
 }
 

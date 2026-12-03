@@ -19,7 +19,7 @@ const MAX_AGE_MS: u64 = 900_000;
 /// iOS `stalePeerTimeoutSeconds`: older announces are not offered.
 const ANNOUNCE_FRESH_MS: u64 = 60_000;
 /// iOS `bleMaxTimestampSkewMs`-style bound on future-dated packets.
-const MAX_FUTURE_MS: u64 = 120_000;
+pub const MAX_FUTURE_MS: u64 = 120_000;
 const GCS_MAX_BYTES: usize = 400;
 const GCS_FPR: f64 = 0.01;
 const ASK_EVERY: Duration = Duration::from_secs(15);

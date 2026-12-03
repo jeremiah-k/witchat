@@ -62,6 +62,10 @@ const PEER_LIFETIME: Duration = Duration::from_secs(90);
 const RADIO_REPORT_EVERY: Duration = Duration::from_secs(30);
 /// Poll within the router's five-second stall and thirty-second expiry limits.
 const FRAGMENT_REPAIR_EVERY: Duration = Duration::from_secs(2);
+/// Retry held relay packets even when no link event follows a full queue.
+/// The spool retains a packet for one minute, so this leaves several
+/// attempts before a held packet expires.
+const SPOOL_DRAIN_EVERY: Duration = Duration::from_secs(10);
 /// The whole shutdown, including the radio release, fits in this budget.
 const STOP_WAIT: Duration = Duration::from_secs(3);
 /// Adapter discovery does not own a scan or peripheral registration yet.
@@ -222,8 +226,10 @@ async fn run_node<S: HeadlessRadio>(
     let mut announce_tick = tokio::time::interval(ANNOUNCE_EVERY);
     let mut radio_tick = tokio::time::interval(RADIO_REPORT_EVERY);
     let mut fragment_tick = tokio::time::interval(FRAGMENT_REPAIR_EVERY);
+    let mut spool_tick = tokio::time::interval(SPOOL_DRAIN_EVERY);
     announce_tick.tick().await;
     radio_tick.tick().await;
+    spool_tick.tick().await;
 
     node.send_announce();
     node.emit(json!({
@@ -269,6 +275,12 @@ async fn run_node<S: HeadlessRadio>(
                 for packet in node.router.resync_fragments() {
                     node.out.send(&packet);
                 }
+            },
+            _ = spool_tick.tick() => {
+                // Held relay packets also retry on link events; draining on
+                // a schedule retries them when queue capacity frees up on a
+                // link that never went away.
+                node.out.flush_spool();
             },
             _ = async {
                 match relay_at {

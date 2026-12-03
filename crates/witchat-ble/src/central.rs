@@ -1140,7 +1140,12 @@ impl BleCentral {
         let (held, held_known) = (Vec::<String>::new(), ids.is_empty() && observed_ids.is_empty());
         let native_settled = !self.native_operation_unknown.load(Ordering::SeqCst);
         // A native operation can still change the census after a query returns.
-        let held_known = held_known && writers_finished && native_settled && !history_incomplete && !cleanup_incomplete;
+        let held_known = held_known
+            && peripheral_released
+            && writers_finished
+            && native_settled
+            && !history_incomplete
+            && !cleanup_incomplete;
         #[cfg(target_os = "linux")]
         let held_known = held_known && disconnected;
         let released = scan_stopped && peripheral_released && disconnected && native_settled;

@@ -411,6 +411,15 @@ mod server {
             // writes. Join cancelled idle socket tasks instead of merely
             // dropping the JoinSet and racing their asynchronous destruction.
             serving.shutdown().await;
+            // An aborted socket task cannot remove its published writer.
+            self.ctx.links.lock().await.retain(|id, _| {
+                if id.starts_with("in:bluez:") {
+                    let _ = self.ctx.events.send(BleEvent::Disconnected(id.clone()));
+                    false
+                } else {
+                    true
+                }
+            });
         }
 
         async fn start_writer(self: &Arc<Self>, writer: CharacteristicWriter, serving: &mut JoinSet<()>) {

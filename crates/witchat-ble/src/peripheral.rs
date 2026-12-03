@@ -731,6 +731,7 @@ mod server {
                     let _ = ctx.events.send(BleEvent::Disconnected(id.clone()));
                 }
             }
+            drop(rx);
             drop(characteristic);
             drop(client);
             drop(ctx);

@@ -148,7 +148,10 @@ A send with no eligible writer returns `no_link`.
 File sends share the existing result states and use the bulk lane. The
 scheduler leaves at least 20 ms after each locally handed-off file fragment
 before starting the next fragment of the transfer. Control traffic can use
-that interval.
+that interval. Windows central links use acknowledged ATT writes for files
+when the remote characteristic supports them. The acknowledgment is for
+the individual GATT write. Verify file reassembly and receipt at the
+destination.
 
 A received `file` carries `key`, `peer_id`, `display_name`,
 `timestamp_ms`, `kind` (`image`, `audio`, or `file`), `filename`, `mime_type`,

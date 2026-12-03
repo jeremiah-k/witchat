@@ -1,7 +1,7 @@
 //! Per-link GATT writer. Each link owns one task so a slow or dying phone
 //! only delays its own frames.
 //!
-//! A frame that fits the negotiated ATT MTU goes as write-without-response:
+//! A frame that fits the negotiated ATT MTU normally goes as write-without-response:
 //! one radio packet, no round trip, like iOS centrals. Larger frames (or an
 //! MTU not yet known) use write-with-response, which Windows turns into a
 //! multi-round-trip long write - correct, but around 200 ms per frame.
@@ -25,8 +25,8 @@ use tracing::{debug, info, warn};
 /// transfer waits about a second; broadcasts wait for room instead.
 pub(crate) const LINK_QUEUE: usize = 24;
 /// Gap after each unacknowledged write. iOS spaces fragments 25-30 ms so the
-/// receiver's buffers keep up; Windows already awaits the controller, so a
-/// shorter gap suffices.
+/// receiver's buffers keep up. File transfers have additional pacing in
+/// the outbound scheduler.
 const FAST_WRITE_GAP: Duration = Duration::from_millis(8);
 /// Bound the entire native frame attempt, including any alternate mode or
 /// transient retry, within the tracked sender's five-second receipt budget.
@@ -86,7 +86,8 @@ pub(crate) async fn run_link<G: NativeGatt>(
             info!(%id, max_write, fast_ok, "BLE link write size");
             logged_limit = max_write;
         }
-        let kind = pick_write_type(frame.data.len(), fast_ok, max_write, reliable);
+        let acknowledged = frame.prefer_response && characteristic.properties.contains(CharPropFlags::WRITE);
+        let kind = pick_write_type(frame.data.len(), fast_ok, max_write, reliable, acknowledged);
         if frame.abandoned() || ctx.write_fence.is_closed() {
             frame.complete(false);
             continue;
@@ -96,6 +97,7 @@ pub(crate) async fn run_link<G: NativeGatt>(
                 && !frame.abandoned()
                 && !ctx.write_fence.is_closed()
         };
+        let started = Instant::now();
         let result = tokio::time::timeout(WRITE_DEADLINE, async {
             let result = write_frame(&gatt, &characteristic, kind, &frame, may_retry()).await;
             if matches!(&result, Err(msg) if is_transient_write_error(msg)) {
@@ -108,6 +110,12 @@ pub(crate) async fn run_link<G: NativeGatt>(
             result
         })
         .await;
+        if frame.prefer_response {
+            tracing::trace!(
+                %id, ?kind, bytes = frame.data.len(), elapsed_us = started.elapsed().as_micros() as u64,
+                success = matches!(&result, Ok(Ok(()))), "file GATT write outcome"
+            );
+        }
         let Ok(result) = result else {
             // Dropping the future does not settle the OS operation. Retire
             // this generation without trying the same frame in another mode.
@@ -187,7 +195,16 @@ async fn drop_dead_link(id: &str, current: &mpsc::WeakSender<WriteFrame>, ctx: &
 }
 
 /// Unacknowledged when the frame fits one ATT packet, else the reliable type.
-fn pick_write_type(len: usize, fast_ok: bool, max_write: Option<usize>, reliable: WriteType) -> WriteType {
+fn pick_write_type(
+    len: usize,
+    fast_ok: bool,
+    max_write: Option<usize>,
+    reliable: WriteType,
+    acknowledged: bool,
+) -> WriteType {
+    if acknowledged {
+        return WriteType::WithResponse;
+    }
     match max_write {
         Some(max) if fast_ok && len <= max => WriteType::WithoutResponse,
         _ => reliable,
@@ -205,7 +222,11 @@ async fn write_frame(
         Ok(()) => Ok(()),
         Err(err) => {
             // A retired object or closed link needs a fresh attachment.
-            if is_stale_object_error(&err) || is_closed_link_error(&err) || !may_retry.await {
+            if (frame.prefer_response && preferred == WriteType::WithResponse)
+                || is_stale_object_error(&err)
+                || is_closed_link_error(&err)
+                || !may_retry.await
+            {
                 return Err(err);
             }
             let other = match preferred {
@@ -430,6 +451,22 @@ mod tests {
         assert!(h.ctx.native_operation_unknown.load(Ordering::SeqCst));
         assert_eq!(gatt.calls(), (1, 1));
         assert!(!h.ctx.links.lock().await.contains_key("AA:BB"));
+    }
+
+    #[test]
+    fn acknowledged_file_writes_use_a_response_even_when_the_frame_fits() {
+        let reliable = WriteType::WithResponse;
+        assert_eq!(pick_write_type(512, true, Some(514), reliable, true), WriteType::WithResponse);
+        assert_eq!(pick_write_type(512, true, Some(514), reliable, false), WriteType::WithoutResponse);
+    }
+
+    #[tokio::test]
+    async fn a_failed_acknowledged_write_does_not_switch_to_unacknowledged() {
+        let gatt = FakeGatt::new(vec![Err("write refused".into())]);
+        let (mut frame, _receipt) = WriteFrame::tracked(vec![1]);
+        frame.prefer_response = true;
+        assert!(write_frame(&gatt, &characteristic(), WriteType::WithResponse, &frame, async { true }).await.is_err());
+        assert_eq!(gatt.calls().0, 1);
     }
 
     #[tokio::test]

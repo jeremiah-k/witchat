@@ -409,7 +409,7 @@ async fn fake_writer_keeps_its_generation_across_a_gated_write() {
     radio.send_event(BleEvent::Connected { id: LINK_OUT.into(), name: "phone".into(), generation: 1 });
     radio.gated();
     let target = LinkKey { id: LINK_OUT.into(), generation: 1 };
-    let writes = radio.broadcast_tracked(b"frame", &[], Some(std::slice::from_ref(&target)));
+    let writes = radio.broadcast_tracked(b"frame", &[], Some(std::slice::from_ref(&target)), false);
     let (receipts, ()) = tokio::join!(biased; writes, async {
         assert_eq!(radio.state.lock().unwrap().frames.len(), 1);
         radio.send_event(BleEvent::Connected { id: LINK_OUT.into(), name: "phone".into(), generation: 2 });

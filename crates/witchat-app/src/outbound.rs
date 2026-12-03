@@ -51,6 +51,7 @@ pub(crate) trait FrameSink: Send + Sync + 'static {
         frame: &[u8],
         skip: &[String],
         targets: Option<&[LinkKey]>,
+        file: bool,
     ) -> impl Future<Output = Vec<LinkHandoff>> + Send;
     /// None denotes a sink without native writer identities (test doubles).
     fn link_targets(&self) -> impl Future<Output = Option<Vec<LinkTarget>>> + Send {
@@ -65,8 +66,18 @@ impl FrameSink for BleCentral {
         BleCentral::broadcast_on(self, frame, skip, targets).await.unwrap_or(0)
     }
 
-    async fn broadcast_tracked(&self, frame: &[u8], skip: &[String], targets: Option<&[LinkKey]>) -> Vec<LinkHandoff> {
-        BleCentral::broadcast_tracked_on(self, frame, skip, targets).await
+    async fn broadcast_tracked(
+        &self,
+        frame: &[u8],
+        skip: &[String],
+        targets: Option<&[LinkKey]>,
+        file: bool,
+    ) -> Vec<LinkHandoff> {
+        if cfg!(windows) && file {
+            self.broadcast_tracked_acknowledged_on(frame, skip, targets).await
+        } else {
+            self.broadcast_tracked_on(frame, skip, targets).await
+        }
     }
 
     async fn link_targets(&self) -> Option<Vec<LinkTarget>> {
@@ -657,8 +668,9 @@ async fn step<S: FrameSink>(sink: &S, t: &mut Transfer, evt_tx: &Sender<UiEvent>
     let exhausted = |targets: &Option<Vec<LinkKey>>| tracked && targets.as_ref().is_some_and(Vec::is_empty);
     if let Some(frame) = frames.get(t.next).filter(|_| !exhausted(&t.targets)) {
         let skip = if t.targets.is_some() { Vec::new() } else { t.job.skip(total) };
+        let file = t.job.progress.is_some() || t.job.packet.type_id == MessageType::FileTransfer as u8;
         let count = if tracked {
-            let receipts = sink.broadcast_tracked(frame, &skip, t.targets.as_deref()).await;
+            let receipts = sink.broadcast_tracked(frame, &skip, t.targets.as_deref(), file).await;
             retain_successful_writers(&mut t.targets, &receipts);
             t.handoffs.observe(receipts)
         } else {
@@ -666,7 +678,6 @@ async fn step<S: FrameSink>(sink: &S, t: &mut Transfer, evt_tx: &Sender<UiEvent>
         };
         t.accepted_frames += usize::from(count > 0);
         t.next += 1;
-        let file = t.job.progress.is_some() || t.job.packet.type_id == MessageType::FileTransfer as u8;
         t.next_file_frame_at =
             (file && count > 0 && t.next < total).then(|| tokio::time::Instant::now() + FILE_FRAGMENT_GAP);
     }
@@ -760,6 +771,7 @@ mod tests {
         frames: Mutex<Vec<Vec<u8>>>,
         skips: Mutex<Vec<Vec<String>>>,
         completed_at: Mutex<Vec<tokio::time::Instant>>,
+        tracked_files: Mutex<Vec<bool>>,
     }
 
     impl FrameSink for Recorder {
@@ -776,7 +788,9 @@ mod tests {
             frame: &[u8],
             skip: &[String],
             targets: Option<&[LinkKey]>,
+            file: bool,
         ) -> Vec<LinkHandoff> {
+            self.tracked_files.lock().unwrap().push(file);
             self.broadcast(frame, skip, targets).await;
             vec![LinkHandoff { link: LinkKey { id: "test".into(), generation: 1 }, handed_off: true }]
         }
@@ -982,7 +996,13 @@ mod tests {
             self.targets.lock().unwrap().iter().filter(|target| targets.contains(&target.key)).count()
         }
 
-        async fn broadcast_tracked(&self, _: &[u8], _: &[String], targets: Option<&[LinkKey]>) -> Vec<LinkHandoff> {
+        async fn broadcast_tracked(
+            &self,
+            _: &[u8],
+            _: &[String],
+            targets: Option<&[LinkKey]>,
+            _: bool,
+        ) -> Vec<LinkHandoff> {
             let targets = targets.expect("native generation plan");
             self.seen.lock().unwrap().push(targets.to_vec());
             self.targets
@@ -1432,6 +1452,7 @@ mod tests {
         assert_eq!(outcome.frames, 3);
         assert!(outcome.handed_off());
         assert_eq!(outcome.repair_frames.len(), 3);
+        assert_eq!(*sink.tracked_files.lock().unwrap(), [true; 3]);
         let times = sink.completed_at.lock().unwrap();
         assert!(times.windows(2).all(|pair| pair[1] - pair[0] >= FILE_FRAGMENT_GAP));
         assert!(times[0] - began < FILE_FRAGMENT_GAP, "first fragment does not wait for a pacing gap");

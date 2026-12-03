@@ -154,6 +154,7 @@ impl FrameSink for FakeRadio {
         frame: &[u8],
         skip: &[String],
         targets: Option<&[LinkKey]>,
+        _file: bool,
     ) -> Vec<witchat_ble::LinkHandoff> {
         self.write(frame, skip, targets)
             .await

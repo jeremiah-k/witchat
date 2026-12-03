@@ -4,17 +4,18 @@ use tokio::sync::{oneshot, Notify};
 /// A radio writer can report its local write/notify result to a tracked send.
 pub(crate) struct WriteFrame {
     pub data: Vec<u8>,
+    pub prefer_response: bool,
     result: Option<oneshot::Sender<bool>>,
 }
 
 impl WriteFrame {
     pub fn untracked(data: Vec<u8>) -> Self {
-        Self { data, result: None }
+        Self { data, prefer_response: false, result: None }
     }
 
     pub fn tracked(data: Vec<u8>) -> (Self, oneshot::Receiver<bool>) {
         let (tx, rx) = oneshot::channel();
-        (Self { data, result: Some(tx) }, rx)
+        (Self { data, prefer_response: false, result: Some(tx) }, rx)
     }
 
     /// A timed-out or cancelled receipt no longer owns a queued attempt.

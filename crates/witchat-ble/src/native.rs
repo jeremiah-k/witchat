@@ -5,8 +5,12 @@
 //! whose session went away. The link logic drives these calls through the
 //! trait so a simulated OS object lifecycle can exercise recovery paths.
 
-use btleplug::api::{CharPropFlags, Characteristic, Peripheral as _, WriteType};
+use btleplug::api::{CharPropFlags, Characteristic, Peripheral as _, ValueNotification, WriteType};
 use btleplug::platform::Peripheral;
+use futures::Stream;
+use std::pin::Pin;
+
+pub(crate) type Notifications = Pin<Box<dyn Stream<Item = ValueNotification> + Send>>;
 
 /// A central mesh link needs both a write mode and a receive subscription.
 pub(crate) fn supports_duplex(characteristic: &Characteristic) -> bool {
@@ -22,6 +26,7 @@ pub(crate) trait NativeGatt: Send + Sync {
     async fn connect(&self) -> Result<(), String>;
     /// One full GATT discovery; returns every characteristic now visible.
     async fn discover(&self) -> Result<Vec<Characteristic>, String>;
+    async fn notifications(&self) -> Result<Notifications, String>;
     async fn subscribe(&self, characteristic: &Characteristic) -> Result<(), String>;
     async fn write(&self, characteristic: &Characteristic, data: &[u8], kind: WriteType) -> Result<(), String>;
     async fn disconnect(&self) -> Result<(), String>;
@@ -48,6 +53,10 @@ impl NativeGatt for BtleplugGatt {
     async fn discover(&self) -> Result<Vec<Characteristic>, String> {
         self.peripheral.discover_services().await.map_err(|e| e.to_string())?;
         Ok(self.peripheral.characteristics().into_iter().collect())
+    }
+
+    async fn notifications(&self) -> Result<Notifications, String> {
+        self.peripheral.notifications().await.map_err(|e| e.to_string())
     }
 
     async fn subscribe(&self, characteristic: &Characteristic) -> Result<(), String> {

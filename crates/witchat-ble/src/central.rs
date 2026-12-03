@@ -768,14 +768,10 @@ impl BleCentral {
         if native.load(Ordering::SeqCst) {
             self.note_cancelled_attach();
         }
-        let characteristic = match prepared {
+        let (characteristic, notifications) = match prepared {
             Some(found) => found?,
             None => return Err(format!("{name}: shutting down")),
         };
-        let notifications = until_stopping(&self.stop_signal, peripheral.notifications())
-            .await
-            .ok_or_else(|| format!("{name}: shutting down"))?
-            .map_err(|err| format!("open notifications for {name}: {err}"))?;
         // On Windows this may own a blocking native session query. Do not
         // abandon it and then report successful release; the outer shutdown
         // deadline still bounds the headless process if the query stalls.
@@ -784,6 +780,7 @@ impl BleCentral {
         if self.stopping.load(Ordering::SeqCst) {
             return Err(format!("{name}: shutting down"));
         }
+        let characteristic_uuid = characteristic.uuid;
         let ctx = WriterCtx {
             links: self.links.clone(),
             backoff: self.backoff.clone(),
@@ -791,7 +788,6 @@ impl BleCentral {
             write_fence: self.write_fence.clone(),
             writers: self.writers.clone(),
             shutdown_cleanup_failed: self.shutdown_cleanup_failed.clone(),
-            native_operation_unknown: self.native_operation_unknown.clone(),
         };
         {
             let mut writers = self.writers.lock().await;
@@ -818,6 +814,9 @@ impl BleCentral {
             tokio::spawn(async move {
                 let mut assembler = NotificationStreamAssembler::new();
                 while let Some(n) = until_stopping(&stopping, notifications.next()).await.flatten() {
+                    if n.uuid != characteristic_uuid {
+                        continue;
+                    }
                     let current = links.lock().await;
                     let Some(link) =
                         current.get(&id).filter(|link| link.heard.as_ref().is_some_and(|h| Arc::ptr_eq(h, &heard)))

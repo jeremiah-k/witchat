@@ -12,7 +12,7 @@
 //! would churn link-up/link-closed every cooldown.
 
 use crate::gatt_probe::{self, Probe};
-use crate::native::{supports_duplex, NativeGatt};
+use crate::native::{supports_duplex, NativeGatt, Notifications};
 use crate::scan_error::is_object_closed_error;
 use btleplug::api::Characteristic;
 use std::future::Future;
@@ -47,7 +47,7 @@ pub(crate) async fn prepare_attach(
     id: &str,
     name: &str,
     native: &AtomicBool,
-) -> Result<Characteristic, String> {
+) -> Result<(Characteristic, Notifications), String> {
     let mut recreates = 0;
     loop {
         info!(%id, %name, "GATT connect");
@@ -80,10 +80,17 @@ pub(crate) async fn prepare_attach(
             Some(found) => found,
             None => recheck_characteristic(link, id, name, native, &seen).await?,
         };
-        match attach_operation(native, tokio::time::timeout(SUBSCRIBE_TIMEOUT, link.subscribe(&characteristic))).await {
-            Ok(Ok(())) => {
+        // Capture the receive stream before the peer can send its first value.
+        // Each object rebuild drops this attempt's stream with the subscription.
+        let subscribe = async {
+            let notifications = link.notifications().await?;
+            link.subscribe(&characteristic).await?;
+            Ok::<_, String>(notifications)
+        };
+        match attach_operation(native, tokio::time::timeout(SUBSCRIBE_TIMEOUT, subscribe)).await {
+            Ok(Ok(notifications)) => {
                 info!(%name, "subscribed to notifications");
-                return Ok(characteristic);
+                return Ok((characteristic, notifications));
             }
             // The objects behind this device are closed; the same call on
             // the same objects fails the same way, so rebuild the device
@@ -149,8 +156,14 @@ async fn recheck_characteristic(
     }
     let exposed: Vec<String> = exposed.iter().map(|(service, count)| format!("{service}({count})")).collect();
     let mut probe = probe_within(id, SERVICE_UUID_MAINNET, native).await;
-    if matches!(&probe, Probe::Missing(d) if d == gatt_probe::NO_SERVICE) {
-        probe = probe_within(id, SERVICE_UUID_TESTNET, native).await;
+    if matches!(&probe, Probe::Missing(d) if d == gatt_probe::NO_SERVICE || d == gatt_probe::NO_CHARACTERISTIC) {
+        let testnet = probe_within(id, SERVICE_UUID_TESTNET, native).await;
+        // Keep the mainnet diagnostic unless testnet supplies better evidence.
+        if !matches!(testnet, Probe::Unknown | Probe::Missing(_))
+            || matches!(&probe, Probe::Missing(d) if d == gatt_probe::NO_SERVICE)
+        {
+            probe = testnet;
+        }
     }
     info!(%id, ?exposed, probe = probe.detail(), "bitchat characteristic not found; GATT probe");
     if matches!(probe, Probe::Ready | Probe::Unreachable(_)) {
@@ -225,6 +238,7 @@ mod tests {
         connect_calls: Arc<AtomicU32>,
         discover_calls: Arc<AtomicU32>,
         subscribe_calls: Arc<AtomicU32>,
+        notification_streams: Arc<AtomicU32>,
         disconnect_calls: Arc<AtomicU32>,
         properties: CharPropFlags,
         disconnect_result: Result<(), String>,
@@ -237,6 +251,7 @@ mod tests {
                 connect_calls: Arc::new(AtomicU32::new(0)),
                 discover_calls: Arc::new(AtomicU32::new(0)),
                 subscribe_calls: Arc::new(AtomicU32::new(0)),
+                notification_streams: Arc::new(AtomicU32::new(0)),
                 disconnect_calls: Arc::new(AtomicU32::new(0)),
                 properties: characteristic().properties,
                 disconnect_result: Ok(()),
@@ -276,8 +291,14 @@ mod tests {
             Ok(vec![found])
         }
 
+        async fn notifications(&self) -> Result<Notifications, String> {
+            self.notification_streams.fetch_add(1, AtomicOrdering::SeqCst);
+            Ok(Box::pin(futures::stream::empty()))
+        }
+
         async fn subscribe(&self, _characteristic: &Characteristic) -> Result<(), String> {
-            self.subscribe_calls.fetch_add(1, AtomicOrdering::SeqCst);
+            let prior = self.subscribe_calls.fetch_add(1, AtomicOrdering::SeqCst);
+            assert_eq!(self.notification_streams.load(AtomicOrdering::SeqCst), prior + 1);
             pop(&self.subscribe_results)
         }
 
@@ -299,7 +320,7 @@ mod tests {
         let result = prepare_attach(&link, "AA:BB", "TCL", &native).await;
         // Still closed after the rebuilds: the attach fails with the surfaced
         // error instead of publishing a link that cannot carry traffic.
-        assert!(result.unwrap_err().contains("subscribe TCL"));
+        assert!(result.err().expect("attach should fail").contains("subscribe TCL"));
         assert_eq!(link.calls(), (3, 3, 3, 2), "two rebuilds between the three subscribes");
     }
 
@@ -308,7 +329,7 @@ mod tests {
         let link = FakeAttach::new(vec![Err(OBJECT_CLOSED.into()), Ok(())]);
         let native = AtomicBool::new(false);
         let found = prepare_attach(&link, "AA:BB", "TCL", &native).await.unwrap();
-        assert_eq!(found.uuid, CHARACTERISTIC_UUID);
+        assert_eq!(found.0.uuid, CHARACTERISTIC_UUID);
         assert_eq!(link.calls(), (2, 2, 2, 1), "one rebuild, then the subscribe succeeds");
     }
 
@@ -317,7 +338,7 @@ mod tests {
         let mut link = FakeAttach::new(vec![Err(OBJECT_CLOSED.into())]);
         link.disconnect_result = Err("disconnect failed".into());
         let native = AtomicBool::new(false);
-        let err = prepare_attach(&link, "AA:BB", "TCL", &native).await.unwrap_err();
+        let err = prepare_attach(&link, "AA:BB", "TCL", &native).await.err().expect("attach should fail");
         assert!(err.contains("disconnect failed"));
         assert_eq!(link.calls(), (1, 1, 1, 1));
     }
@@ -353,7 +374,7 @@ mod tests {
     async fn subscribe_failures_that_are_not_object_closed_refuse_the_attach() {
         let link = FakeAttach::new(vec![Err(LINK_UNREACHABLE.into())]);
         let native = AtomicBool::new(false);
-        let err = prepare_attach(&link, "AA:BB", "TCL", &native).await.unwrap_err();
+        let err = prepare_attach(&link, "AA:BB", "TCL", &native).await.err().expect("attach should fail");
         assert!(err.contains(LINK_UNREACHABLE));
         assert_eq!(link.calls(), (1, 1, 1, 0), "no rebuild and no dispose for a non-closed failure");
     }

@@ -19,9 +19,32 @@ use crate::constants::{RECIPIENT_ID_SIZE, SENDER_ID_SIZE};
 /// then follows the normal compression policy.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct WirePayload {
-    pub(crate) bytes: Vec<u8>,
-    pub(crate) compressed: bool,
-    pub(crate) payload_digest: [u8; 32],
+    bytes: Vec<u8>,
+    compressed: bool,
+    payload_digest: [u8; 32],
+}
+
+impl WirePayload {
+    /// The only way to attach a retained wire form. The digest must be the
+    /// payload the bytes encode, so `encode` cannot emit a stream for
+    /// different contents of the same length.
+    pub(crate) fn retained(bytes: Vec<u8>, compressed: bool, payload_digest: [u8; 32]) -> Self {
+        Self { bytes, compressed, payload_digest }
+    }
+
+    /// The originator's wire bytes when `compressed`, empty otherwise.
+    pub(crate) fn retained_bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    pub(crate) fn retained_compressed(&self) -> bool {
+        self.compressed
+    }
+
+    /// Whether these retained bytes still encode the payload with `digest`.
+    pub(crate) fn encodes_payload(&self, payload_digest: [u8; 32]) -> bool {
+        self.payload_digest == payload_digest
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

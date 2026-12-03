@@ -108,14 +108,14 @@ pub fn encode(packet: &Packet, do_padding: bool) -> Option<Vec<u8>> {
     // substitute its own encoding.
     let wire = packet.wire_payload.as_ref().filter(|wire| {
         let digest: [u8; 32] = Sha256::digest(&packet.payload).into();
-        wire.payload_digest == digest
+        wire.encodes_payload(digest)
     });
     if let Some(wire) = wire {
-        if wire.compressed {
+        if wire.retained_compressed() {
             if payload.len() > max_representable {
                 return None;
             }
-            payload = wire.bytes.clone();
+            payload = wire.retained_bytes().to_vec();
             original_payload_size = Some(packet.payload.len());
             is_compressed = true;
         }
@@ -300,11 +300,8 @@ fn decode_core(raw: &[u8]) -> Option<Packet> {
         // Keep the originator's compressed bytes so re-encodes and signature
         // preimages reuse them (`WirePayload`).
         let payload = compression::decompress(compressed, original_size)?;
-        wire_payload = Some(crate::packet::WirePayload {
-            bytes: compressed.to_vec(),
-            compressed: true,
-            payload_digest: Sha256::digest(&payload).into(),
-        });
+        wire_payload =
+            Some(crate::packet::WirePayload::retained(compressed.to_vec(), true, Sha256::digest(&payload).into()));
         payload
     } else {
         if payload_length > max_payload {
@@ -313,11 +310,7 @@ fn decode_core(raw: &[u8]) -> Option<Packet> {
         // Uncompressed on the wire: mark it so re-encodes keep it that way
         // even when the local policy would compress (`WirePayload`).
         let payload = r.read_exact(payload_length)?.to_vec();
-        wire_payload = Some(crate::packet::WirePayload {
-            bytes: Vec::new(),
-            compressed: false,
-            payload_digest: Sha256::digest(&payload).into(),
-        });
+        wire_payload = Some(crate::packet::WirePayload::retained(Vec::new(), false, Sha256::digest(&payload).into()));
         payload
     };
 
@@ -365,11 +358,8 @@ mod tests {
         encoder.write_all(&payload).unwrap();
         let zlib = encoder.finish().unwrap();
         let mut origin = Packet::new(0x03, [1; 8], payload);
-        origin.wire_payload = Some(crate::packet::WirePayload {
-            bytes: zlib.clone(),
-            compressed: true,
-            payload_digest: Sha256::digest(&origin.payload).into(),
-        });
+        origin.wire_payload =
+            Some(crate::packet::WirePayload::retained(zlib.clone(), true, Sha256::digest(&origin.payload).into()));
         let original = origin.encode(false).unwrap();
         let preimage = origin.encode_for_signing().unwrap();
         let mut decoded = Packet::decode(&original).unwrap();
@@ -377,11 +367,14 @@ mod tests {
         assert!(decoded.decrement_ttl());
         assert_eq!(decoded.encode_for_signing().unwrap(), preimage);
         let relayed = Packet::decode(&decoded.encode(false).unwrap()).unwrap();
-        assert_eq!(relayed.wire_payload.unwrap().bytes, zlib);
+        assert_eq!(relayed.wire_payload.unwrap().retained_bytes(), zlib);
 
         decoded.payload[0] = b'X';
         let amended = Packet::decode(&decoded.encode(false).unwrap()).unwrap();
         assert_eq!(amended.payload, decoded.payload);
-        assert_eq!(amended.wire_payload.unwrap().bytes, compression::compress_raw(&decoded.payload).unwrap());
+        assert_eq!(
+            amended.wire_payload.unwrap().retained_bytes(),
+            compression::compress_raw(&decoded.payload).unwrap()
+        );
     }
 }

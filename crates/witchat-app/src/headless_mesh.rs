@@ -231,7 +231,11 @@ async fn run_node<S: HeadlessRadio>(
     radio_tick.tick().await;
     spool_tick.tick().await;
 
-    node.send_announce();
+    // The startup announce queues radio work; once a fatal stop is
+    // recorded the periodic announce below also stays quiet.
+    if node.evt_tx.stop.reason().is_none() {
+        node.send_announce();
+    }
     node.emit(json!({
         "type": "hello",
         "protocol": PROTOCOL_VERSION,

@@ -54,6 +54,11 @@ const MAX_ASSEMBLIES: usize = 128;
 // aggregate map entries across all simultaneously open streams.
 const MAX_BUFFERED_CHUNKS: usize = u16::MAX as usize;
 
+/// Smallest packet capacity that fits a broadcast within the fragment ceiling.
+pub fn packet_capacity_for_fragments(wire_len: usize) -> usize {
+    BROADCAST_FRAGMENT_OVERHEAD + wire_len.div_ceil(MAX_FRAGMENTS)
+}
+
 /// Chunk size so each fragment fits one write of `link_limit` bytes, as iOS
 /// `fragmentChunkSize(forLinkLimit:)`, but never more than `MAX_FRAGMENTS`
 /// pieces. Where fitting all fragments is impossible, keep the fragment

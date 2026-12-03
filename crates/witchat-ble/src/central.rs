@@ -639,12 +639,9 @@ impl BleCentral {
                     // A shared BlueZ socket does not establish that binding.
                     let links = self.links.lock().await;
                     if links.contains_key(&id)
-                        || links.get(&format!("in:{id}")).is_some_and(|link| {
-                            link.limit.accepts_frame(
-                                witchat_protocol::constants::V1_HEADER_SIZE
-                                    + witchat_protocol::constants::SENDER_ID_SIZE,
-                            )
-                        })
+                        || links
+                            .get(&format!("in:{id}"))
+                            .is_some_and(|link| !link.tx.is_closed() && link.limit.accepts_announce())
                     {
                         continue;
                     }

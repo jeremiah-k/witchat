@@ -76,6 +76,13 @@ impl LinkLimit {
         self.packet_capacity().is_none_or(|capacity| size <= capacity)
     }
 
+    /// A packet writer must be able to fragment a supported announce before
+    /// it can substitute for an outbound attachment.
+    pub(crate) fn accepts_announce(&self) -> bool {
+        let size = witchat_protocol::payload_limits::max_frame_bytes(witchat_protocol::MessageType::Announce as u8);
+        self.accepts_frame(witchat_protocol::fragment::packet_capacity_for_fragments(size))
+    }
+
     /// Largest payload one unacknowledged write or notification can carry,
     /// once negotiated.
     pub(crate) fn max_write(&self) -> Option<usize> {
@@ -135,6 +142,8 @@ mod tests {
         assert!(notification.accepts_frame(64));
         assert!(!notification.accepts_frame(65));
         assert!(LinkLimit::unknown().accepts_frame(65));
+        assert!(!LinkLimit::for_notification(32).accepts_announce());
+        assert!(LinkLimit::for_notification(100).accepts_announce());
     }
 
     #[test]

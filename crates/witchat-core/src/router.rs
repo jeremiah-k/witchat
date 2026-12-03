@@ -177,12 +177,15 @@ impl MeshRouter {
                 || (self.public_files && ty == MessageType::FileTransfer as u8)
         };
         if packet.type_id == MessageType::RequestSync as u8 {
-            return packet.recipient_id.is_none() || self.is_for_us(packet);
+            // A sync request may be broadcast to the all-ones recipient or
+            // addressed to us; one addressed to another peer stays outside
+            // the public scope.
+            return broadcast || self.is_for_us(packet);
         }
         if packet.type_id == MessageType::Fragment as u8 {
             return packet.payload.get(12).is_some_and(|ty| {
                 if *ty == MessageType::RequestSync as u8 {
-                    packet.recipient_id.is_none() || self.is_for_us(packet)
+                    broadcast || self.is_for_us(packet)
                 } else {
                     broadcast && public_type(*ty)
                 }

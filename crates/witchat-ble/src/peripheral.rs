@@ -370,6 +370,38 @@ mod server {
                 Some(done) => done.await.is_ok(),
                 None => true,
             };
+            // The refresh thread stops at the fence and the subscription
+            // handler refuses work once stopping is set, so a phone that
+            // subscribed late would otherwise never reach the census.
+            // Enumerate once more and observe every client; a failed
+            // enumeration leaves the census incomplete instead of complete.
+            // The subscriber array holds WinRT objects, so it is flattened
+            // into owned ids before the census lock is awaited.
+            let enumerated: windows::core::Result<Vec<windows::core::Result<String>>> =
+                self.characteristic.SubscribedClients().map(|clients| {
+                    clients
+                        .into_iter()
+                        .map(|client| match client.Session() {
+                            Ok(session) => session_link_id(&session),
+                            Err(err) => Err(err),
+                        })
+                        .collect()
+                });
+            if enumerated.is_err() {
+                self.ctx.observed_addresses.lock().await.mark_incomplete();
+            } else if let Ok(ids) = enumerated {
+                let mut failed = false;
+                let mut observed = self.ctx.observed_addresses.lock().await;
+                for id in ids {
+                    match id {
+                        Ok(id) => observed.observe(&id),
+                        Err(_) => failed = true,
+                    }
+                }
+                if failed {
+                    observed.mark_incomplete();
+                }
+            }
             self.ctx.links.lock().await.retain(|id, _| !id.starts_with("in:"));
             let notifiers = std::mem::take(&mut *self.ctx.notifiers.lock().unwrap_or_else(|p| p.into_inner()));
             let joined = futures::future::join_all(notifiers).await.into_iter().all(|result| result.is_ok());

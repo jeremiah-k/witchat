@@ -374,9 +374,12 @@ mod server {
                 tokio::select! {
                     biased;
                     _ = stopping.changed() => {
-                        // The control stream can already hold a socket we will
-                        // discard without starting a writer for it.
-                        if let Some(Some(CharacteristicControlEvent::Notify(writer))) = control.next().now_or_never() {
+                        // The control stream can already hold sockets we will
+                        // discard without starting a writer for them. Drain
+                        // every pending event so the census records each
+                        // subscriber before the receiver is dropped; events
+                        // that arrive later are refused acquisitions.
+                        while let Some(Some(CharacteristicControlEvent::Notify(writer))) = control.next().now_or_never() {
                             let mut census = self.census.lock().unwrap_or_else(|p| p.into_inner());
                             census.observe(writer.device_address());
                             census.incomplete = true;

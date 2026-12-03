@@ -201,7 +201,6 @@ fn holds_broadcast_fragments_within_budget() {
     directed.payload[0] ^= 1;
     holder.remember_public(&directed);
     assert_eq!(holder.sync_stats().held_fragments, pieces.len(), "deduped, broadcast only");
-
     let now = now_millis();
     for i in 0..(FRAGMENT_CAP as u64 + 5) {
         let mut piece = pieces[0].clone();
@@ -210,6 +209,52 @@ fn holds_broadcast_fragments_within_budget() {
     }
     assert_eq!(holder.sync_stats().held_fragments, FRAGMENT_CAP);
     assert!(holder.gossip.fragment_bytes <= FRAGMENT_BYTES);
+}
+
+#[test]
+fn a_fragment_reply_stays_bounded_and_repeat_requests_carry_the_rest() {
+    let mut holder = MeshRouter::new(Identity::generate("holder"));
+    let mut receiver = MeshRouter::new(Identity::generate("receiver"));
+    let alice = MeshRouter::new(Identity::generate("alice"));
+    let now = now_millis();
+    let mut total = 0;
+    for n in 0..8u64 {
+        let pieces = fragments_of(&message(&alice, &noise(300), now - n * 1_000));
+        for piece in &pieces {
+            holder.remember_public(piece);
+        }
+        total += pieces.len();
+    }
+    assert!(total > FRAGMENTS_PER_ANSWER, "the fixture must exceed one reply budget");
+
+    let mut out = Ingest::default();
+    let ask = Packet::new(
+        MessageType::RequestSync as u8,
+        receiver.identity.sender_id(),
+        receiver.fragment_request(now, None).encode(),
+    );
+    holder.handle_request_sync(&receiver.local_peer_id(), &ask, &mut out);
+    let first: Vec<Packet> = out.outbox.into_iter().filter(|p| p.type_id == MessageType::Fragment as u8).collect();
+    assert_eq!(first.len(), FRAGMENTS_PER_ANSWER);
+
+    for piece in &first {
+        receiver.ingest_packet(piece.clone());
+    }
+    let mut out2 = Ingest::default();
+    let ask2 = Packet::new(
+        MessageType::RequestSync as u8,
+        receiver.identity.sender_id(),
+        receiver.fragment_request(now, None).encode(),
+    );
+    holder.handle_request_sync(&receiver.local_peer_id(), &ask2, &mut out2);
+    let second: Vec<Packet> = out2.outbox.into_iter().filter(|p| p.type_id == MessageType::Fragment as u8).collect();
+    assert!(!second.is_empty(), "repeat requests must still make progress");
+    let first_payloads: std::collections::HashSet<&[u8]> = first.iter().map(|p| p.payload.as_slice()).collect();
+    assert!(
+        second.iter().all(|p| !first_payloads.contains(p.payload.as_slice())),
+        "a repeat reply must not resend pieces the requester already holds"
+    );
+    assert!(first.len() + second.len() <= total);
 }
 
 #[test]

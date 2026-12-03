@@ -32,6 +32,9 @@ const BUNDLE_MAX_AGE_MS: u64 = 24 * 60 * 60 * 1000;
 const ASK_BUNDLES_EVERY: Duration = Duration::from_secs(60);
 /// iOS `fragmentCapacity`, `maxFragmentBytes`, `fragmentSyncIntervalSeconds`.
 const FRAGMENT_CAP: usize = 600;
+/// Cap on fragment packets in one sync reply, so a repair burst cannot
+/// exceed the bounded outbound queue and drop its own tail.
+const FRAGMENTS_PER_ANSWER: usize = 32;
 const FRAGMENT_BYTES: usize = 1024 * 1024;
 const ASK_FRAGMENTS_EVERY: Duration = Duration::from_secs(30);
 /// iOS BLE cleanup: a broadcast reassembly quiet this long is asked for
@@ -230,9 +233,14 @@ impl Gossip {
                 Some(ids) => p.payload.get(..8).is_some_and(|stream| ids.iter().any(|id| id[..] == *stream)),
                 None => req.since.is_none_or(|s| p.timestamp >= s),
             };
-            out.extend(
-                self.fragments.iter().filter(|(id, p)| wanted(p) && !have.might_contain(id)).map(|(_, p)| p.clone()),
-            );
+            let mut held: Vec<&Packet> = self.fragments.iter().map(|(_, p)| p).filter(|p| wanted(p)).collect();
+            // A repair reply must fit the bounded outbound queue. Prefer
+            // the newest pieces; a requester that still misses older ones
+            // asks again, and its filter advances as pieces land, so no
+            // missing piece is starved by a reply the queue would drop.
+            held.sort_by_key(|p| std::cmp::Reverse(p.timestamp));
+            held.retain(|p| !have.might_contain(&gcs::packet_id(p)));
+            out.extend(held.into_iter().take(FRAGMENTS_PER_ANSWER).cloned());
         }
         for packet in &mut out {
             packet.ttl = 0;

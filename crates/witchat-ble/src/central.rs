@@ -811,10 +811,26 @@ impl BleCentral {
         self.stalls.lock().await.linked();
         self.jammed.lock().await.linked();
         {
-            let mut notifications = notifications;
             let events = self.events.clone();
             let links = self.links.clone();
             let stopping = self.stop_signal.clone();
+            #[cfg(windows)]
+            let notifications = {
+                let (links, id, heard) = (links.clone(), id.clone(), heard.clone());
+                while_connected(notifications, move || {
+                    let (links, id, heard, peripheral) = (links.clone(), id.clone(), heard.clone(), peripheral.clone());
+                    async move {
+                        let status = peripheral.is_connected().await;
+                        let links = links.lock().await;
+                        if !links.get(&id).and_then(|link| link.heard.as_ref()).is_some_and(|h| Arc::ptr_eq(h, &heard))
+                        {
+                            return Ok(false);
+                        }
+                        status
+                    }
+                })
+            };
+            let mut notifications = notifications;
             tokio::spawn(async move {
                 let mut assembler = NotificationStreamAssembler::new();
                 while let Some(n) = until_stopping(&stopping, notifications.next()).await.flatten() {
@@ -1230,6 +1246,26 @@ impl BleCentral {
     }
 }
 
+/// btleplug's WinRT notification channel stays open across disconnects.
+/// Check the same peripheral's connection status, which btleplug updates
+/// from the native callback even after removing it from the adapter list.
+#[cfg(any(windows, test))]
+fn while_connected<E, F: Future<Output = Result<bool, E>> + Send>(
+    notifications: crate::native::Notifications,
+    mut connected: impl FnMut() -> F + Send + 'static,
+) -> crate::native::Notifications {
+    Box::pin(notifications.take_until(async move {
+        let mut ticks = tokio::time::interval(Duration::from_secs(1));
+        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            ticks.tick().await;
+            if matches!(connected().await, Ok(false)) {
+                break;
+            }
+        }
+    }))
+}
+
 /// Windows GATT queries against a phone that stopped answering run ~30 s
 /// each; attaches are serial, so one such phone would stall every other.
 /// The links' phones the OS still reports connected: a connection outliving
@@ -1376,6 +1412,16 @@ mod tests {
         signal.send_replace(true);
         assert_eq!(tokio::time::timeout(Duration::from_secs(1), task).await.unwrap().unwrap(), None);
         assert_eq!(until_stopping(&signal, async { 7 }).await, None);
+    }
+
+    #[tokio::test]
+    async fn a_native_disconnect_ends_an_open_notification_stream() {
+        let mut status = [Err(()), Ok(false)].into_iter();
+        let mut notifications = while_connected(Box::pin(futures::stream::pending()), move || {
+            std::future::ready(status.next().expect("stopped at first confirmed disconnect"))
+        });
+        assert!(tokio::time::timeout(Duration::from_millis(50), notifications.next()).await.is_err());
+        assert!(tokio::time::timeout(Duration::from_secs(2), notifications.next()).await.unwrap().is_none());
     }
 
     #[test]

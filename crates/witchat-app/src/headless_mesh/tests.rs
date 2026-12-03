@@ -84,9 +84,6 @@ impl FakeRadio {
             BleEvent::Disconnected(id) => state.observed_links.retain(|(key, _)| key.id != *id),
             BleEvent::Radio { ready, detail } => {
                 state.scan_status = Some((*ready, detail.clone()));
-                if !*ready {
-                    state.observed_links.clear();
-                }
             }
             BleEvent::Frame { from, generation, .. } if generation.is_none() => {
                 *generation =
@@ -114,7 +111,7 @@ impl FakeRadio {
 }
 
 impl FakeRadio {
-    async fn write(&self, frame: &[u8], skip: &[String]) -> Vec<String> {
+    async fn write(&self, frame: &[u8], skip: &[String], targets: Option<&[LinkKey]>) -> Vec<LinkKey> {
         let (accept, gate) = {
             let mut state = self.state.lock().unwrap();
             state.frames.push((frame.to_vec(), skip.to_vec()));
@@ -124,19 +121,29 @@ impl FakeRadio {
             } else {
                 state.schedule.pop_front().unwrap_or_else(|| state.default_links.clone())
             };
+            let accepted = accept
+                .into_iter()
+                .filter(|id| !skip.contains(id))
+                .map(|id| {
+                    let generation =
+                        state.observed_links.iter().find(|(key, _)| key.id == id).map_or(1, |(key, _)| key.generation);
+                    LinkKey { id, generation }
+                })
+                .filter(|link| targets.is_none_or(|keys| keys.contains(link)))
+                .collect();
             let gate = self.gate.lock().unwrap().clone();
-            (accept, gate)
+            (accepted, gate)
         };
         if let Some(gate) = gate {
             gate.acquire().await.unwrap().forget();
         }
-        accept.into_iter().filter(|id| !skip.contains(id)).collect()
+        accept
     }
 }
 
 impl FrameSink for FakeRadio {
-    async fn broadcast(&self, frame: &[u8], skip: &[String], _targets: Option<&[LinkKey]>) -> usize {
-        self.write(frame, skip).await.len()
+    async fn broadcast(&self, frame: &[u8], skip: &[String], targets: Option<&[LinkKey]>) -> usize {
+        self.write(frame, skip, targets).await.len()
     }
 
     async fn broadcast_tracked(
@@ -145,19 +152,10 @@ impl FrameSink for FakeRadio {
         skip: &[String],
         targets: Option<&[LinkKey]>,
     ) -> Vec<witchat_ble::LinkHandoff> {
-        let accepted = self.write(frame, skip).await;
-        let state = self.state.lock().unwrap();
-        accepted
+        self.write(frame, skip, targets)
+            .await
             .into_iter()
-            .filter_map(|id| {
-                let generation =
-                    state.observed_links.iter().find(|(key, _)| key.id == id).map_or(1, |(key, _)| key.generation);
-                let link = LinkKey { id, generation };
-                if targets.is_some_and(|keys| !keys.contains(&link)) {
-                    return None;
-                }
-                Some(witchat_ble::LinkHandoff { link, handed_off: true })
-            })
+            .map(|link| witchat_ble::LinkHandoff { link, handed_off: true })
             .collect()
     }
 

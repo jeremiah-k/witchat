@@ -290,7 +290,7 @@ async fn run_node<S: HeadlessRadio>(
                     } else if reconciling && matches!(&event, BleEvent::Radio { .. }) {
                         node.recover_lagged_state().await;
                     } else {
-                        node.on_ble(event);
+                        node.on_ble(event).await;
                     }
                     if events.as_ref().is_some_and(|rx| rx.is_empty()) {
                         reconciling = false;
@@ -363,6 +363,19 @@ pub fn run(radio: RadioOptions, nickname: Option<String>) -> Result<()> {
     result
 }
 
+async fn discover_radio<T>(
+    stop: &process::Stop,
+    discover: impl Future<Output = Result<T, String>>,
+) -> Result<T, String> {
+    tokio::select! {
+        biased;
+        reason = stop.wait() => Err(format!("adapter startup stopped: {reason:?}")),
+        result = tokio::time::timeout(ADAPTER_DISCOVERY_TIMEOUT, discover) => {
+            result.unwrap_or_else(|_| Err("BLE adapter discovery timed out".into()))
+        }
+    }
+}
+
 async fn node_process(
     radio: RadioOptions,
     nickname: Option<String>,
@@ -395,13 +408,7 @@ async fn node_process(
             anyhow::bail!("headless identity setup failed");
         }
     };
-    let discovered = tokio::select! {
-        biased;
-        reason = stop.wait_fatal() => Err(format!("adapter startup stopped: {reason:?}")),
-        result = tokio::time::timeout(ADAPTER_DISCOVERY_TIMEOUT, BleCentral::connect_adapter()) => {
-            result.unwrap_or_else(|_| Err("BLE adapter discovery timed out".into()))
-        }
-    };
+    let discovered = discover_radio(&stop, BleCentral::connect_adapter()).await;
     let mut central = match discovered {
         Ok(central) => central,
         Err(reason) => {
@@ -421,7 +428,7 @@ async fn node_process(
     central.set_low_power(radio.low_power);
     let scan = Arc::new(central);
     let events = scan.subscribe();
-    let starting = !stop.reason().is_some_and(|reason| !reason.drains_commands());
+    let starting = stop.reason().is_none();
     if starting {
         let scan_c = scan.clone();
         tokio::spawn(async move { scan_c.maintain_scan().await });

@@ -92,7 +92,11 @@ fn process_stays_alive_past_the_former_shutdown_budget() {
     let exited_early = process.is_finished();
     assert!(!exited_early, "process stopped while stdin and radio were healthy");
     writeln!(client, r#"{{"v":1,"type":"shutdown"}}"#).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
     loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        assert!(!remaining.is_zero(), "goodbye deadline exceeded");
+        events.get_ref().set_read_timeout(Some(remaining)).unwrap();
         line.clear();
         assert_ne!(events.read_line(&mut line).unwrap(), 0, "expected goodbye");
         if serde_json::from_str::<Value>(&line).unwrap()["type"] == "goodbye" {
@@ -346,6 +350,56 @@ async fn interrupt_shuts_down_cleanly() {
             break;
         }
     }
+}
+
+#[tokio::test]
+async fn orderly_shutdown_cancels_pending_adapter_discovery() {
+    for reason in [ShutdownReason::Requested, ShutdownReason::Eof] {
+        let (output, _events) = ProtocolOutput::for_test();
+        let stop = output.stop.clone();
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let discovery = discover_radio(&stop, async {
+            started.send(()).unwrap();
+            std::future::pending::<Result<(), String>>().await
+        });
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(1), async {
+            tokio::join!(discovery, async {
+                ready.await.unwrap();
+                stop.request(reason);
+            })
+        })
+        .await
+        .expect("discovery should stop before the shutdown deadline");
+        assert!(result.unwrap_err().contains("startup stopped"));
+    }
+}
+
+#[tokio::test]
+async fn scan_failure_keeps_a_live_peripheral_writer() {
+    let mut h = harness(&[LINK_IN]).await;
+    h.radio.send_event(BleEvent::Connected { id: LINK_IN.into(), name: "phone".into(), generation: 1 });
+    h.wait_for_matching("radio_state", |state| state["links"] == 1).await;
+    h.radio.send_event(BleEvent::Radio { ready: false, detail: "scan failed".into() });
+    let state = h.wait_for_matching("radio_state", |state| state["ready"] == false).await;
+    assert_eq!(state["links"], 1);
+    assert_eq!(state["link_ids"], json!([LINK_IN]));
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn fake_writer_keeps_its_generation_across_a_gated_write() {
+    let radio = FakeRadio::new(&[LINK_OUT]);
+    radio.send_event(BleEvent::Connected { id: LINK_OUT.into(), name: "phone".into(), generation: 1 });
+    radio.gated();
+    let target = LinkKey { id: LINK_OUT.into(), generation: 1 };
+    let writes = radio.broadcast_tracked(b"frame", &[], Some(std::slice::from_ref(&target)));
+    let (receipts, ()) = tokio::join!(biased; writes, async {
+        assert_eq!(radio.state.lock().unwrap().frames.len(), 1);
+        radio.send_event(BleEvent::Connected { id: LINK_OUT.into(), name: "phone".into(), generation: 2 });
+        radio.release_broadcasts(1);
+    });
+    assert_eq!(receipts.len(), 1);
+    assert_eq!(receipts[0].link, target);
 }
 
 #[tokio::test]

@@ -76,19 +76,6 @@ impl Stop {
         *self.output_failed.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    /// Orderly EOF and shutdown may still drain the already admitted commands.
-    pub(super) async fn wait_fatal(&self) -> ShutdownReason {
-        let mut changes = self.reason.subscribe();
-        loop {
-            if let Some((reason, _)) = *changes.borrow_and_update() {
-                if !reason.drains_commands() {
-                    return reason;
-                }
-            }
-            let _ = changes.changed().await;
-        }
-    }
-
     pub(super) async fn wait(&self) -> ShutdownReason {
         let mut changes = self.reason.subscribe();
         loop {

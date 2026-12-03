@@ -190,14 +190,14 @@ impl<S: HeadlessRadio> Node<S> {
         }
     }
 
-    pub(super) fn on_ble(&mut self, event: BleEvent) {
+    pub(super) async fn on_ble(&mut self, event: BleEvent) {
         match event {
             BleEvent::Adapter(_) => {}
             BleEvent::Radio { ready, detail } => {
                 self.ready = ready;
                 self.reason = (!ready).then_some(detail);
                 if !ready {
-                    self.clear_links();
+                    self.refresh_live_links().await;
                 }
                 self.radio_state();
             }

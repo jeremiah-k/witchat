@@ -220,7 +220,9 @@ async fn write_frame(
             };
             match gatt.write(characteristic, &frame.data, other).await {
                 Ok(()) => Ok(other),
-                Err(alternate) if is_stale_object_error(&alternate) || is_closed_link_error(&alternate) => Err(alternate),
+                Err(alternate) if is_stale_object_error(&alternate) || is_closed_link_error(&alternate) => {
+                    Err(alternate)
+                }
                 Err(_) => Err(err),
             }
         }

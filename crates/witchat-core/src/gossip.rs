@@ -352,7 +352,8 @@ impl MeshRouter {
         self.assembler.gc(FRAGMENT_LIFETIME);
         self.gossip.ask_fragments(now_ms, ids, |packet| {
             Fragment::decode(&packet.payload).is_some_and(|fragment| {
-                self.assembler.holds_from(packet.sender_id, &fragment) || self.completed_streams.contains(&(packet.sender_id, fragment.id))
+                self.assembler.holds_from(packet.sender_id, &fragment)
+                    || self.completed_streams.contains(&(packet.sender_id, fragment.id))
             })
         })
     }

@@ -180,6 +180,9 @@ impl FragmentAssembler {
             return None;
         }
         let current = self.assemblies.get(&key);
+        if fragment.total == 1 && current.is_none() {
+            return Packet::decode(&fragment.data).map(|packet| (packet, replay));
+        }
         if current.is_some_and(|entry| {
             entry.total != fragment.total
                 || entry.original_type != fragment.original_type
@@ -284,13 +287,17 @@ impl FragmentAssembler {
             .map(|(id, a)| (*id, a.seen))
             .collect();
         stalled.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
-        stalled.truncate(MAX_FRAGMENT_IDS);
-        for (id, _) in &stalled {
-            if let Some(a) = self.assemblies.get_mut(id) {
-                a.resync_asked = Some(now);
+        let mut selected = std::collections::HashSet::new();
+        let ids: Vec<_> =
+            stalled.iter().map(|(id, _)| id.1).filter(|id| selected.insert(*id)).take(MAX_FRAGMENT_IDS).collect();
+        for (id, _) in stalled {
+            if selected.contains(&id.1) {
+                if let Some(assembly) = self.assemblies.get_mut(&id) {
+                    assembly.resync_asked = Some(now);
+                }
             }
         }
-        stalled.into_iter().map(|(id, _)| id.1).collect()
+        ids
     }
 }
 
@@ -412,6 +419,36 @@ mod tests {
         assert_eq!(assembler.stalled_broadcast(quiet, retry, later), [[1; 8]], "only the broadcast stream");
         assert!(assembler.stalled_broadcast(quiet, retry, later + Duration::from_secs(5)).is_empty());
         assert_eq!(assembler.stalled_broadcast(quiet, retry, later + retry).len(), 1);
+    }
+
+    #[test]
+    fn one_piece_does_not_displace_an_unfinished_stream_at_capacity() {
+        let mut assembler = FragmentAssembler::new();
+        for id in 0..MAX_ASSEMBLIES {
+            assembler.ingest(piece(id as u8, 0, 2));
+        }
+        let packet = Packet::new(MessageType::Message as u8, [1; 8], b"one piece".to_vec());
+        let fragment = Fragment { data: packet.encode(false).unwrap(), ..piece(200, 0, 1) };
+
+        assert_eq!(assembler.ingest(fragment), Some(packet));
+        assert_eq!(assembler.assemblies.len(), MAX_ASSEMBLIES);
+        assert!(assembler.holds(&piece(0, 0, 2)));
+    }
+
+    #[test]
+    fn repair_selection_counts_distinct_streams_and_marks_each_eligible_sender() {
+        let mut assembler = FragmentAssembler::new();
+        assembler.ingest_observed_from([1; 8], piece(1, 0, 2), true, false);
+        assembler.ingest_observed_from([2; 8], piece(1, 0, 2), true, false);
+        for id in 2..=MAX_FRAGMENT_IDS {
+            assembler.ingest_from(piece(id as u8, 0, 2), true);
+        }
+        let now = Instant::now();
+        let retry = Duration::from_secs(10);
+        let ids = assembler.stalled_broadcast(Duration::ZERO, retry, now);
+        assert_eq!(ids.len(), MAX_FRAGMENT_IDS);
+        assert!(ids.contains(&[MAX_FRAGMENT_IDS as u8; 8]));
+        assert!(assembler.stalled_broadcast(Duration::ZERO, retry, now).is_empty());
     }
 
     #[test]

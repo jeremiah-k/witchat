@@ -555,11 +555,13 @@ impl Worker {
     async fn reconcile_ble_links(&mut self) {
         let Some(central) = self.out.central() else { return };
         let known = central.writable_link_snapshot().await;
-        let (added, _) = self.out.links().reconcile(&known);
+        let (added, removed) = self.out.links().reconcile(&known);
         if added {
             if let Some(announce) = self.announce_packet() {
                 self.out.send(&announce);
             }
+        }
+        if added || removed {
             self.out.flush_spool();
         }
     }
@@ -567,17 +569,11 @@ impl Worker {
     async fn bind_link(&mut self, link: &str, generation: Option<u64>, peer: &str) {
         let Some(generation) = generation else { return };
         let Some(central) = self.out.central().cloned() else { return };
-        let current = self.out.links().key(link).is_some_and(|key| key.generation == generation);
-        let added = if current {
-            false
-        } else {
-            let known = central.writable_link_snapshot().await;
-            let Some((key, since)) = known.iter().find(|(key, _)| key.id == link && key.generation == generation)
-            else {
-                return;
-            };
-            self.out.links().observe(key, *since)
+        let known = central.writable_link_snapshot().await;
+        let Some((key, since)) = known.iter().find(|(key, _)| key.id == link && key.generation == generation) else {
+            return;
         };
+        let added = self.out.links().observe(key, *since);
         let (changed, retire) = {
             let mut links = self.out.links();
             let previous = links.peer_of(link).map(str::to_owned);
@@ -714,6 +710,8 @@ async fn mesh_loop(
                 tick.outbox.extend(w.router.resync_fragments());
                 w.router.courier.store.prune(witchat_protocol::packet::now_millis());
                 w.out.prune_spool();
+                // Cover a route change that arrived before the worker could hold the packet.
+                w.out.flush_spool();
                 w.apply_ingest(tick);
                 w.expire_outbox();
             }
@@ -734,6 +732,12 @@ async fn mesh_loop(
                 match event {
                     Ok(event) => {
                         if reconciling && matches!(&event, BleEvent::Connected { .. } | BleEvent::Disconnected(_)) {
+                            match &event {
+                                BleEvent::Connected { id, .. } | BleEvent::Disconnected(id) => {
+                                    send(&w.evt_tx, UiEvent::LinkLost(id.clone()));
+                                }
+                                _ => {}
+                            }
                             w.reconcile_ble_links().await;
                         } else {
                             w.handle_ble(event).await;

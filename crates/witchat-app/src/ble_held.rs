@@ -74,7 +74,18 @@ fn save_report_to(path: &Path, report: &witchat_ble::ShutdownReport) -> std::io:
     if report.os_held_links_known {
         return save_to(path, &report.os_held_links);
     }
-    let mut phones = load_from(path)?;
+    let mut phones = match load_from(path) {
+        Ok(phones) => phones,
+        Err(err) if err.kind() == std::io::ErrorKind::InvalidData => {
+            // Preserve the damaged evidence before replacing the active record.
+            if report.os_held_links.is_empty() {
+                return Ok(());
+            }
+            fs::copy(path, path.with_extension(format!("{}.damaged", uuid::Uuid::new_v4())))?;
+            Vec::new()
+        }
+        Err(err) => return Err(err),
+    };
     phones.extend(report.os_held_links.iter().cloned());
     phones.sort_unstable();
     phones.dedup();
@@ -131,6 +142,27 @@ pub async fn still_held() -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn malformed_record_is_preserved_when_new_held_phones_are_confirmed() {
+        let dir = std::env::temp_dir().join(format!("witchat-ble-held-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(FILE);
+        fs::write(&path, [0xff]).unwrap();
+        let mut report = witchat_ble::ShutdownReport {
+            radio_released: false,
+            os_held_links: Vec::new(),
+            os_held_links_known: false,
+        };
+        save_report_to(&path, &report).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), [0xff]);
+        report.os_held_links.push("AA:BB:CC:DD:EE:FF".into());
+        save_report_to(&path, &report).unwrap();
+        assert_eq!(load_from(&path).unwrap(), ["AA:BB:CC:DD:EE:FF"]);
+        let damaged = fs::read_dir(&dir).unwrap().flatten().find(|entry| entry.path().extension().is_some_and(|ext| ext == "damaged")).unwrap();
+        assert_eq!(fs::read(damaged.path()).unwrap(), [0xff]);
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn incomplete_census_preserves_held_phones_until_confirmed_clear() {

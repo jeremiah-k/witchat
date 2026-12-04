@@ -237,6 +237,10 @@ impl MeshRouter {
         }
 
         if packet.type_id == MessageType::Fragment as u8 {
+            if packet.sender_id == self.identity.sender_id() {
+                self.drop_packet("own fragment echoed");
+                return out;
+            }
             self.assembler.gc(crate::gossip::FRAGMENT_LIFETIME);
             match Fragment::decode(&packet.payload) {
                 Some(frag) => {
@@ -258,27 +262,27 @@ impl MeshRouter {
                     }
                     let broadcast = crate::gossip::Gossip::broadcast(&packet);
                     let original_type = frag.original_type;
-                    let replay = packet.is_rsr && (self.public_only || file);
                     if let Some((mut reassembled, history, repair)) =
-                        self.assembler.ingest_with_repair(frag, broadcast, replay)
+                        self.assembler.ingest_with_repair(packet.sender_id, frag, broadcast, packet.is_rsr)
                     {
-                        if self.public_only
-                            && (reassembled.type_id != original_type
-                                || reassembled.sender_id != packet.sender_id
-                                || !self.allows_public_packet(&reassembled))
+                        if reassembled.type_id != original_type
+                            || reassembled.sender_id != packet.sender_id
+                            || (self.public_only && !self.allows_public_packet(&reassembled))
                         {
                             self.drop_packet("public fragment envelope mismatch");
                             return out;
                         }
                         reassembled.is_rsr |= history;
-                        let sender_matches = packet.sender_id == reassembled.sender_id;
                         // Keep the signed wire metadata for the original repair stream.
                         let sender_id = reassembled.sender_id;
                         let recipient_id = reassembled.recipient_id;
                         let timestamp = reassembled.timestamp;
                         let ttl = reassembled.ttl;
+                        if history {
+                            reassembled.ttl = 0;
+                        }
                         let out = self.ingest_packet(reassembled);
-                        if sender_matches && (!public_file || out.public_file.is_some()) {
+                        if !public_file || out.public_file.is_some() {
                             if self.completed_streams.len() == COMPLETED_STREAM_CAP {
                                 self.completed_streams.pop_front();
                             }

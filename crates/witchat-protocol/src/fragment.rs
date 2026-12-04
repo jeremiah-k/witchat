@@ -107,7 +107,7 @@ pub fn split_packet(packet: &Packet, chunk_size: Option<usize>) -> Option<Vec<Pa
 }
 
 pub struct FragmentAssembler {
-    assemblies: HashMap<[u8; 8], Assembly>,
+    assemblies: HashMap<AssemblyKey, Assembly>,
     max_fragments: usize,
     buffered_chunks: usize,
     file_frame_limit: Option<usize>,
@@ -124,6 +124,8 @@ impl Default for FragmentAssembler {
         }
     }
 }
+
+type AssemblyKey = ([u8; 8], [u8; 8]);
 
 struct Assembly {
     original_type: u8,
@@ -164,17 +166,25 @@ impl FragmentAssembler {
     /// A replayed piece makes the completed stream historical even if its
     /// last piece was live. Only pieces used in the assembly count.
     pub fn ingest_observed(&mut self, fragment: Fragment, broadcast: bool, replay: bool) -> Option<(Packet, bool)> {
-        self.ingest_with_repair(fragment, broadcast, replay).map(|(packet, history, _)| (packet, history))
+        self.ingest_observed_from([0; 8], fragment, broadcast, replay)
+    }
+
+    pub fn ingest_observed_from(
+        &mut self, sender: [u8; 8], fragment: Fragment, broadcast: bool, replay: bool,
+    ) -> Option<(Packet, bool)> {
+        self.ingest_with_repair(sender, fragment, broadcast, replay).map(|(packet, history, _)| (packet, history))
     }
 
     /// Return the original file pieces only after the bounded assembly is
     /// complete. The caller must validate the signed file before caching them.
     pub fn ingest_with_repair(
         &mut self,
+        sender: [u8; 8],
         fragment: Fragment,
         broadcast: bool,
         replay: bool,
     ) -> Option<(Packet, bool, Vec<Fragment>)> {
+        let key = (sender, fragment.id);
         if fragment.data.is_empty()
             || fragment.total == 0
             || fragment.total as usize > self.max_fragments
@@ -191,7 +201,7 @@ impl FragmentAssembler {
         if fragment.data.len() > max_frame {
             return None;
         }
-        let current = self.assemblies.get(&fragment.id);
+        let current = self.assemblies.get(&key);
         if current.is_some_and(|entry| {
             entry.total != fragment.total
                 || entry.original_type != fragment.original_type
@@ -200,7 +210,7 @@ impl FragmentAssembler {
             return None;
         }
         if current.is_some_and(|entry| fragment.data.len() > max_frame.saturating_sub(entry.bytes)) {
-            self.remove_assembly(&fragment.id);
+            self.remove_assembly(&key);
             return None;
         }
         let finishing = current.map_or(0, |entry| entry.chunks.len()) + 1 == usize::from(fragment.total);
@@ -210,17 +220,17 @@ impl FragmentAssembler {
             let other = self
                 .assemblies
                 .iter()
-                .filter(|(id, _)| **id != fragment.id)
+                .filter(|(id, _)| **id != key)
                 .min_by_key(|(id, entry)| (entry.seen, **id))
                 .map(|(id, _)| *id)?;
             self.remove_assembly(&other);
         }
-        if !self.assemblies.contains_key(&fragment.id) && self.assemblies.len() >= MAX_ASSEMBLIES {
+        if !self.assemblies.contains_key(&key) && self.assemblies.len() >= MAX_ASSEMBLIES {
             if let Some(quietest) = self.assemblies.iter().min_by_key(|(id, a)| (a.seen, **id)).map(|(id, _)| *id) {
                 self.remove_assembly(&quietest);
             }
         }
-        let entry = self.assemblies.entry(fragment.id).or_insert_with(|| Assembly {
+        let entry = self.assemblies.entry(key).or_insert_with(|| Assembly {
             original_type: fragment.original_type,
             total: fragment.total,
             chunks: HashMap::new(),
@@ -257,11 +267,11 @@ impl FragmentAssembler {
         } else {
             Vec::new()
         };
-        self.remove_assembly(&fragment.id);
+        self.remove_assembly(&key);
         Packet::decode(&full).map(|packet| (packet, has_replay, repair))
     }
 
-    fn remove_assembly(&mut self, id: &[u8; 8]) {
+    fn remove_assembly(&mut self, id: &AssemblyKey) {
         if let Some(assembly) = self.assemblies.remove(id) {
             self.buffered_chunks -= assembly.chunks.len();
         }
@@ -269,7 +279,11 @@ impl FragmentAssembler {
 
     /// Whether the live assembly can reuse this cached piece.
     pub fn holds(&self, fragment: &Fragment) -> bool {
-        self.assemblies.get(&fragment.id).is_some_and(|entry| {
+        self.holds_from([0; 8], fragment)
+    }
+
+    pub fn holds_from(&self, sender: [u8; 8], fragment: &Fragment) -> bool {
+        self.assemblies.get(&(sender, fragment.id)).is_some_and(|entry| {
             entry.total == fragment.total
                 && entry.original_type == fragment.original_type
                 && entry.chunks.get(&fragment.index) == Some(&fragment.data)
@@ -293,7 +307,7 @@ impl FragmentAssembler {
     /// `retry_after`, longest-quiet first, at most [`MAX_FRAGMENT_IDS`].
     /// The returned streams count as asked about.
     pub fn stalled_broadcast(&mut self, stalled_after: Duration, retry_after: Duration, now: Instant) -> Vec<[u8; 8]> {
-        let mut stalled: Vec<([u8; 8], Instant)> = self
+        let mut stalled: Vec<(AssemblyKey, Instant)> = self
             .assemblies
             .iter()
             .filter(|(_, a)| {
@@ -311,7 +325,7 @@ impl FragmentAssembler {
                 a.resync_asked = Some(now);
             }
         }
-        stalled.into_iter().map(|(id, _)| id).collect()
+        stalled.into_iter().map(|(id, _)| id.1).collect()
     }
 }
 
@@ -345,18 +359,18 @@ mod tests {
         duplicate.original_type = MessageType::FileTransfer as u8;
         assert!(assembler.ingest(duplicate).is_none());
         assert_eq!(assembler.buffered_chunks, usize::from(total - 1));
-        assert_eq!(assembler.assemblies[&[1; 8]].bytes, usize::from(total - 1) * 8);
+        assert_eq!(assembler.assemblies[&([0; 8], [1; 8])].bytes, usize::from(total - 1) * 8);
 
         assert!(assembler.ingest(piece(2, 0, 2)).is_none());
         assert!(assembler.ingest(piece(3, 0, 2)).is_none());
         assert_eq!(assembler.buffered_chunks, MAX_BUFFERED_CHUNKS);
-        assert!(!assembler.assemblies.contains_key(&[3; 8]));
+        assert!(!assembler.assemblies.contains_key(&([0; 8], [3; 8])));
         let mut last = piece(1, total - 1, total);
         last.original_type = MessageType::FileTransfer as u8;
         // The synthetic bytes cannot decode as a packet, but completion releases its slots.
         assert!(assembler.ingest(last).is_none());
         assert_eq!(assembler.buffered_chunks, 1);
-        assert!(!assembler.assemblies.contains_key(&[1; 8]));
+        assert!(!assembler.assemblies.contains_key(&([0; 8], [1; 8])));
         assembler.gc(Duration::ZERO);
         assert_eq!(assembler.buffered_chunks, 0);
         assert!(assembler.assemblies.is_empty());
@@ -378,7 +392,7 @@ mod tests {
         next.original_type = MessageType::FileTransfer as u8;
         assert!(assembler.ingest(next).is_none());
         assert_eq!(assembler.buffered_chunks, 32_769);
-        assert!(!assembler.assemblies.contains_key(&[2; 8]));
+        assert!(!assembler.assemblies.contains_key(&([0; 8], [2; 8])));
     }
 
     #[test]
@@ -404,6 +418,20 @@ mod tests {
         assert!(split_packet(&packet, Some(1)).is_none());
         let pieces = split_packet(&packet, Some(size.div_ceil(MAX_FRAGMENTS))).unwrap();
         assert!(pieces.len() <= MAX_FRAGMENTS);
+    }
+
+    #[test]
+    fn fragment_namespaces_are_scoped_to_the_envelope_sender() {
+        let mut assembler = FragmentAssembler::new();
+        let first = piece(1, 0, 2);
+        let mut second = first.clone();
+        second.data.push(7);
+        assert!(assembler.ingest_observed_from([1; 8], first.clone(), true, false).is_none());
+        assert!(assembler.ingest_observed_from([2; 8], second.clone(), true, true).is_none());
+        assert!(assembler.holds_from([1; 8], &first));
+        assert!(assembler.holds_from([2; 8], &second));
+        assert!(!assembler.holds_from([1; 8], &second));
+        assert_eq!(assembler.assemblies.len(), 2);
     }
 
     #[test]
@@ -433,6 +461,6 @@ mod tests {
             assembler.ingest(Fragment { id, ..piece(0, 0, 2) });
         }
         assert_eq!(assembler.assemblies.len(), MAX_ASSEMBLIES);
-        assert!(!assembler.assemblies.contains_key(&[0xff; 8]), "the oldest stream goes first");
+        assert!(!assembler.assemblies.contains_key(&([0; 8], [0xff; 8])), "the oldest stream goes first");
     }
 }

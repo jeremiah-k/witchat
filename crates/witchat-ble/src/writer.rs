@@ -113,7 +113,7 @@ pub(crate) async fn run_link<G: NativeGatt>(
         if frame.prefer_response {
             tracing::trace!(
                 %id, ?kind, bytes = frame.data.len(), elapsed_us = started.elapsed().as_micros() as u64,
-                success = matches!(&result, Ok(Ok(()))), "file GATT write outcome"
+                success = matches!(&result, Ok(Ok(_))), "file GATT write outcome"
             );
         }
         let Ok(result) = result else {
@@ -125,12 +125,15 @@ pub(crate) async fn run_link<G: NativeGatt>(
             drop_dead_link(&id, &current, &ctx).await;
             break;
         };
-        let Err(msg) = result else {
-            frame.complete(true);
-            if kind == WriteType::WithoutResponse {
-                tokio::time::sleep(FAST_WRITE_GAP).await;
+        let msg = match result {
+            Ok(kind) => {
+                frame.complete(true);
+                if kind == WriteType::WithoutResponse {
+                    tokio::time::sleep(FAST_WRITE_GAP).await;
+                }
+                continue;
             }
-            continue;
+            Err(msg) => msg,
         };
         let size = frame.data.len();
         frame.complete(false);
@@ -173,6 +176,9 @@ pub(crate) async fn run_link<G: NativeGatt>(
                 failed.forget(&id);
             }
             result => {
+                if result.is_err() {
+                    ctx.native_operation_unknown.store(true, Ordering::SeqCst);
+                }
                 failed.observe(&id);
                 warn!(%id, ?result, "could not confirm writer disconnect");
             }
@@ -217,9 +223,9 @@ async fn write_frame(
     preferred: WriteType,
     frame: &WriteFrame,
     may_retry: impl std::future::Future<Output = bool>,
-) -> Result<(), String> {
+) -> Result<WriteType, String> {
     match gatt.write(characteristic, &frame.data, preferred).await {
-        Ok(()) => Ok(()),
+        Ok(()) => Ok(preferred),
         Err(err) => {
             // A retired object or closed link needs a fresh attachment.
             if (frame.prefer_response && preferred == WriteType::WithResponse)
@@ -234,8 +240,8 @@ async fn write_frame(
                 WriteType::WithoutResponse => WriteType::WithResponse,
             };
             match gatt.write(characteristic, &frame.data, other).await {
-                Ok(()) => Ok(()),
-                Err(alternate) if is_stale_object_error(&alternate) => Err(alternate),
+                Ok(()) => Ok(other),
+                Err(alternate) if is_stale_object_error(&alternate) || is_closed_link_error(&alternate) => Err(alternate),
                 Err(_) => Err(err),
             }
         }
@@ -483,6 +489,14 @@ mod tests {
             assert_eq!(result.is_ok(), owns_link);
             assert_eq!(gatt.calls().0, 1 + u32::from(owns_link));
         }
+    }
+
+    #[tokio::test]
+    async fn alternate_write_reports_successful_mode() {
+        let gatt = FakeGatt::new(vec![Err("write refused".into()), Ok(())]);
+        let frame = WriteFrame::untracked(vec![1]);
+        let result = write_frame(&gatt, &characteristic(), WriteType::WithResponse, &frame, async { true }).await;
+        assert_eq!(result, Ok(WriteType::WithoutResponse));
     }
 
     #[tokio::test]

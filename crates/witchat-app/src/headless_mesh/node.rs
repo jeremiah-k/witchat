@@ -146,6 +146,7 @@ impl<S: HeadlessRadio> Node<S> {
         // The radio's successful retirement emits a disconnect; never remove
         // the old link optimistically before checking both generations.
         if changed {
+            self.out.flush_spool();
             self.radio_state();
         }
     }
@@ -154,6 +155,8 @@ impl<S: HeadlessRadio> Node<S> {
         let (added, removed) = self.out.links().reconcile(known);
         if added {
             self.send_announce();
+        }
+        if added || removed {
             self.out.flush_spool();
         }
         added || removed
@@ -218,11 +221,17 @@ impl<S: HeadlessRadio> Node<S> {
                 self.radio_state();
             }
             BleEvent::BindAnnounce { link, data } => {
+                self.refresh_live_links().await;
                 if let Some(peer) = self.router.direct_announcer(&data) {
                     self.bind_link(&link.id, Some(link.generation), &peer.hex);
                 }
             }
-            BleEvent::Frame { from, generation, data } => self.on_frame(&from, generation, &data),
+            BleEvent::Frame { from, generation, data } => {
+                if self.router.direct_announcer(&data).is_some() {
+                    self.refresh_live_links().await;
+                }
+                self.on_frame(&from, generation, &data);
+            }
         }
     }
 
@@ -508,7 +517,12 @@ impl<S: HeadlessRadio> Node<S> {
                 "partial",
                 Some(&key),
                 Some(&outcome),
-                json!({"detail": "no link confirmed all frames; handoff uncertain", "links_per_frame": outcome.links_per_frame}),
+                json!({
+                    "detail": if outcome.uncertain { "no link confirmed all frames; handoff uncertain" }
+                        else { "no link confirmed all frames; every unconfirmed frame was refused" },
+                    "uncertain": outcome.uncertain,
+                    "links_per_frame": outcome.links_per_frame,
+                }),
             );
         } else {
             self.stats.sends_no_link += 1;

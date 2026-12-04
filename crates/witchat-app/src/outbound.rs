@@ -200,6 +200,20 @@ impl Routing {
             }
         }
         let observed = links.views();
+        if let (Some(targets), Some(recipient)) = (targets, fanout::recipient(packet)) {
+            let bound = observed.iter().filter(|view| view.peer == Some(recipient.as_str()));
+            if bound.clone().next().is_some()
+                && !bound.clone().any(|view| {
+                    targets.iter().any(|target| links.key(view.id).as_ref() == Some(&target.key))
+                })
+            {
+                return Plan {
+                    skip: targets.iter().map(|target| target.key.id.clone()).collect(),
+                    skip_single: Vec::new(),
+                    spool: fanout::can_hold_directed(packet),
+                };
+            }
+        }
         let views = if let Some(targets) = targets {
             targets
                 .iter()
@@ -664,8 +678,8 @@ async fn step<S: FrameSink>(sink: &S, t: &mut Transfer, evt_tx: &Sender<UiEvent>
     }
     let frames = t.frames.as_deref().unwrap_or_default();
     let total = frames.len();
-    let tracked = t.job.result.is_some() || t.job.progress.is_some();
-    let exhausted = |targets: &Option<Vec<LinkKey>>| tracked && targets.as_ref().is_some_and(Vec::is_empty);
+    let tracked = t.job.result.is_some() || t.job.report || t.job.progress.is_some();
+    let exhausted = |targets: &Option<Vec<LinkKey>>| targets.as_ref().is_some_and(Vec::is_empty);
     if let Some(frame) = frames.get(t.next).filter(|_| !exhausted(&t.targets)) {
         let skip = if t.targets.is_some() { Vec::new() } else { t.job.skip(total) };
         let file = t.job.progress.is_some() || t.job.packet.type_id == MessageType::FileTransfer as u8;
@@ -705,7 +719,7 @@ async fn step<S: FrameSink>(sink: &S, t: &mut Transfer, evt_tx: &Sender<UiEvent>
                 stats.spool_sent += 1;
             }
         }
-        if t.accepted_frames == 0 && t.job.report {
+        if t.job.report && (t.next != total || t.accepted_frames != total || total == 0) {
             report_undelivered(evt_tx);
         }
         // A published completion means the slot is available to its caller.
@@ -716,6 +730,9 @@ async fn step<S: FrameSink>(sink: &S, t: &mut Transfer, evt_tx: &Sender<UiEvent>
             // frames skipped after all eligible writers were lost.
             outcome.frames = total;
             outcome.links_per_frame.resize_with(total, Vec::new);
+            if t.next != total {
+                outcome.consistent_links.clear();
+            }
             if let Some(id) = &t.job.progress {
                 let status = if outcome.handed_off() {
                     FileSendStatus::HandedOff
@@ -964,6 +981,25 @@ mod tests {
         bindings.bind("known", "0202020202020202");
         let mut routing = Routing { links: Arc::new(Mutex::new(bindings)), ingress: None };
         assert_eq!(routing.plan(&packet, Some(&targets), &[]).skip, ["new"]);
+    }
+
+    #[test]
+    fn stale_snapshot_does_not_turn_a_known_recipient_into_an_unknown_one() {
+        let mut packet = packet(MessageType::NoiseEncrypted, 80);
+        packet.recipient_id = Some([2; 8]);
+        let targets = ["known", "other"].map(|id| LinkTarget {
+            key: LinkKey { id: id.into(), generation: 1 },
+            write_limit: Some(244),
+            packet_capacity: None,
+        });
+        let mut bindings = LinkBindings::default();
+        let current = LinkKey { generation: 2, ..targets[0].key.clone() };
+        bindings.observe(&current, Instant::now());
+        bindings.bind_current(&current.id, current.generation, "0202020202020202");
+        let mut routing = Routing { links: Arc::new(Mutex::new(bindings)), ingress: None };
+        let (_, selected, spool) = plan_frames(&packet, targets.to_vec(), &Plan::default(), Some(&mut routing));
+        assert!(selected.is_empty());
+        assert!(spool);
     }
 
     #[test]

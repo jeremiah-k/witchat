@@ -654,12 +654,31 @@ impl BleCentral {
                 if self.writers.lock().await.contains(&id) {
                     continue;
                 }
+                // Inbound link ids carry the phone's address, and BlueZ
+                // prefixes acquisition links with "bluez:". The peripheral id
+                // is the address only on Windows, so match the advertised
+                // address to count a live socket writer on every platform.
+                let address = match p.properties().await {
+                    Ok(Some(props)) => Some(props.address.to_string()),
+                    _ => None,
+                };
                 {
                     // A phone already subscribed to our GATT server carries
                     // traffic both ways on platforms with a per-phone writer.
                     // A shared BlueZ socket does not establish that binding.
                     let links = self.links.lock().await;
-                    if links.contains_key(&id)
+                    let addressed = address.as_deref().is_some_and(|address| {
+                        links.iter().any(|(link_id, link)| {
+                            !link.tx.is_closed()
+                                && link.limit.accepts_announce()
+                                && link_id
+                                    .strip_prefix("in:")
+                                    .map(|rest| rest.strip_prefix("bluez:").unwrap_or(rest))
+                                    .is_some_and(|suffix| suffix.eq_ignore_ascii_case(address))
+                        })
+                    });
+                    if addressed
+                        || links.contains_key(&id)
                         || links
                             .get(&format!("in:{id}"))
                             .is_some_and(|link| !link.tx.is_closed() && link.limit.accepts_announce())

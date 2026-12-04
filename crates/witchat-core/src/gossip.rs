@@ -147,7 +147,11 @@ impl Gossip {
         self.fragment_bytes = self.fragments.iter().map(|(_, p)| p.payload.len()).sum();
     }
 
-    /// Newest first, as the filter trims from the tail.
+    /// Newest first, as the filter trims from the tail. Equal timestamps tie
+    /// on the packet id, so the trimmed filter membership cannot depend on
+    /// hash-map iteration order: which packets a sync filter covers must not
+    /// change between processes, and a false positive must not hide a packet
+    /// only under one ordering.
     fn candidates(&self, now_ms: u64) -> Vec<&Packet> {
         let mut all: Vec<&Packet> = self
             .announces
@@ -155,7 +159,7 @@ impl Gossip {
             .filter(|p| Gossip::fresh(p, now_ms, ANNOUNCE_FRESH_MS))
             .chain(self.messages.iter().map(|(_, p)| p))
             .collect();
-        all.sort_by_key(|p| std::cmp::Reverse(p.timestamp));
+        all.sort_by_key(|p| (std::cmp::Reverse(p.timestamp), gcs::packet_id(p)));
         all
     }
 
@@ -168,7 +172,7 @@ impl Gossip {
     pub(crate) fn ask_bundles(&mut self, now_ms: u64) -> RequestSync {
         self.prune(now_ms);
         let mut held: Vec<&Packet> = self.bundles.values().collect();
-        held.sort_by_key(|p| std::cmp::Reverse(p.timestamp));
+        held.sort_by_key(|p| (std::cmp::Reverse(p.timestamp), gcs::packet_id(p)));
         request(&held, bundle_types(), false)
     }
 
@@ -181,7 +185,7 @@ impl Gossip {
     ) -> RequestSync {
         self.prune(now_ms);
         let mut held: Vec<&Packet> = self.fragments.iter().map(|(_, p)| p).filter(|p| usable(p)).collect();
-        held.sort_by_key(|p| std::cmp::Reverse(p.timestamp));
+        held.sort_by_key(|p| (std::cmp::Reverse(p.timestamp), gcs::packet_id(p)));
         RequestSync { fragment_ids: ids, ..request(&held, fragment_types(), false) }
     }
 

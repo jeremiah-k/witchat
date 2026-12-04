@@ -48,7 +48,7 @@ impl WirePayload {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct Packet {
     pub version: u8,
     pub type_id: u8,
@@ -63,8 +63,26 @@ pub struct Packet {
     pub(crate) wire_payload: Option<WirePayload>,
 }
 
+impl PartialEq for Packet {
+    fn eq(&self, other: &Self) -> bool {
+        self.version == other.version
+            && self.type_id == other.type_id
+            && self.sender_id == other.sender_id
+            && self.recipient_id == other.recipient_id
+            && self.timestamp == other.timestamp
+            && self.payload == other.payload
+            && self.signature == other.signature
+            && self.ttl == other.ttl
+            && self.route == other.route
+            && self.is_rsr == other.is_rsr
+    }
+}
+
+impl Eq for Packet {}
+
 impl Packet {
-    /// A live announce that may identify a link, subject to signature verification.
+    /// Select an announce eligible for link binding under the mesh hop convention.
+    /// Signatures authenticate its origin; TTL is unsigned.
     pub fn is_direct_announce(&self) -> bool {
         self.type_id == MessageType::Announce as u8 && !self.is_rsr && self.ttl >= crate::constants::DEFAULT_TTL
     }

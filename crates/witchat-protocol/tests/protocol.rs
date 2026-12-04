@@ -25,7 +25,7 @@ fn v1_packet_roundtrip() {
     packet.ttl = 3;
     let encoded = packet.encode(true).expect("encode");
     let decoded = Packet::decode(&encoded).expect("decode");
-    assert_eq!(decoded.type_id, packet.type_id);
+    assert_eq!(decoded, packet);
     assert_eq!(decoded.ttl, packet.ttl);
     assert_eq!(decoded.timestamp, packet.timestamp);
     assert_eq!(decoded.payload, packet.payload);

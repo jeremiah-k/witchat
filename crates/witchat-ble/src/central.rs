@@ -1034,10 +1034,32 @@ impl BleCentral {
         skip: &[String],
         targets: Option<&[LinkKey]>,
     ) -> Vec<LinkHandoff> {
+        self.broadcast_tracked_with_preference(frame, skip, targets, false).await
+    }
+
+    /// As for a tracked send, preferring a peer-acknowledged ATT write on
+    /// central links that advertise the capability.
+    pub async fn broadcast_tracked_acknowledged_on(
+        &self,
+        frame: &[u8],
+        skip: &[String],
+        targets: Option<&[LinkKey]>,
+    ) -> Vec<LinkHandoff> {
+        self.broadcast_tracked_with_preference(frame, skip, targets, true).await
+    }
+
+    async fn broadcast_tracked_with_preference(
+        &self,
+        frame: &[u8],
+        skip: &[String],
+        targets: Option<&[LinkKey]>,
+        prefer_response: bool,
+    ) -> Vec<LinkHandoff> {
         let writers = self.link_writers(frame.len(), skip, targets).await;
         let results = futures::future::join_all(writers.into_iter().map(|(link, tx)| async move {
             let deadline = tokio::time::Instant::now() + LINK_STALL;
-            let (write, receipt) = WriteFrame::tracked(frame.to_vec());
+            let (mut write, receipt) = WriteFrame::tracked(frame.to_vec());
+            write.prefer_response = prefer_response;
             if tx.send_timeout(write, LINK_STALL).await.is_err() {
                 return None;
             }

@@ -11,9 +11,9 @@
 
 use crate::fanout::{self, Plan};
 use crate::link_bindings::{LinkBindings, LinkView};
-use crate::mesh_worker::UiEvent;
+use crate::mesh_worker::{FileSendStatus, UiEvent};
 use crate::relay_spool::RelaySpool;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -31,6 +31,9 @@ const PROGRESS_STEPS: usize = 20;
 /// Bound control traffic between bulk frames, even with continuously refilled lanes.
 const URGENT_BURST: usize = 8;
 const URGENT_WINDOW: Duration = Duration::from_secs(5);
+/// Give the receiving BLE stack time to process a file fragment after local
+/// handoff. Android uses the same inter-fragment delay on its sending path.
+pub(crate) const FILE_FRAGMENT_GAP: Duration = Duration::from_millis(20);
 
 /// Where frames go: the live BLE links, or a test double. The port for
 /// deterministic tests of everything above it.
@@ -48,6 +51,7 @@ pub(crate) trait FrameSink: Send + Sync + 'static {
         frame: &[u8],
         skip: &[String],
         targets: Option<&[LinkKey]>,
+        file: bool,
     ) -> impl Future<Output = Vec<LinkHandoff>> + Send;
     /// None denotes a sink without native writer identities (test doubles).
     fn link_targets(&self) -> impl Future<Output = Option<Vec<LinkTarget>>> + Send {
@@ -62,8 +66,18 @@ impl FrameSink for BleCentral {
         BleCentral::broadcast_on(self, frame, skip, targets).await.unwrap_or(0)
     }
 
-    async fn broadcast_tracked(&self, frame: &[u8], skip: &[String], targets: Option<&[LinkKey]>) -> Vec<LinkHandoff> {
-        BleCentral::broadcast_tracked_on(self, frame, skip, targets).await
+    async fn broadcast_tracked(
+        &self,
+        frame: &[u8],
+        skip: &[String],
+        targets: Option<&[LinkKey]>,
+        file: bool,
+    ) -> Vec<LinkHandoff> {
+        if cfg!(windows) && file {
+            self.broadcast_tracked_acknowledged_on(frame, skip, targets).await
+        } else {
+            self.broadcast_tracked_on(frame, skip, targets).await
+        }
     }
 
     async fn link_targets(&self) -> Option<Vec<LinkTarget>> {
@@ -334,7 +348,7 @@ impl<S: FrameSink> Outbound<S> {
 
     /// Queue a protocol packet (announce, handshake, sync).
     pub fn send(&self, packet: &Packet) {
-        self.enqueue(packet, None, false, None);
+        let _ = self.enqueue(packet, None, false, None);
     }
 
     pub(crate) fn relay_ingress(&self, link: &str, generation: Option<u64>) -> RelayIngress {
@@ -348,12 +362,12 @@ impl<S: FrameSink> Outbound<S> {
     }
 
     pub(crate) fn relay_from(&self, packet: &Packet, ingress: RelayIngress) {
-        self.enqueue(packet, Some(ingress), false, None);
+        let _ = self.enqueue(packet, Some(ingress), false, None);
     }
 
     /// Queue a packet the user sent; surfaces an error if nothing was linked.
     pub fn send_reported(&self, packet: &Packet) {
-        self.enqueue(packet, None, true, None);
+        let _ = self.enqueue(packet, None, true, None);
     }
 
     /// Queue a packet and get a channel that delivers the radio evidence
@@ -367,7 +381,9 @@ impl<S: FrameSink> Outbound<S> {
 
     /// Queue a file; the UI shows progress on the chat line `line_id`.
     pub fn send_file(&self, packet: &Packet, line_id: &str) {
-        self.enqueue(packet, None, true, Some(line_id.to_string()));
+        if self.enqueue(packet, None, false, Some(line_id.to_string())).is_err() {
+            let _ = self.evt_tx.send(UiEvent::FileSend { id: line_id.into(), status: FileSendStatus::NoHandoff });
+        }
     }
 
     /// A link came up: send what was held for one, if still fresh.
@@ -398,23 +414,20 @@ impl<S: FrameSink> Outbound<S> {
         }
     }
 
-    fn enqueue(&self, packet: &Packet, ingress: Option<RelayIngress>, report: bool, progress: Option<String>) {
-        self.enqueue_at(packet, ingress, report, progress, None);
-    }
-
-    fn enqueue_at(
+    fn enqueue(
         &self,
         packet: &Packet,
         ingress: Option<RelayIngress>,
         report: bool,
         progress: Option<String>,
-        since: Option<Instant>,
-    ) {
-        if matches!(self.enqueue_full(packet, ingress, report, progress, None, since), Err(QueueError::Full)) {
+    ) -> Result<(), QueueError> {
+        let result = self.enqueue_full(packet, ingress, report, progress, None, None);
+        if matches!(result, Err(QueueError::Full)) {
             if let Ok(mut stats) = self.stats.lock() {
                 stats.queue_dropped += 1;
             }
         }
+        result
     }
 
     fn enqueue_full(
@@ -451,7 +464,11 @@ impl<S: FrameSink> Outbound<S> {
             .transpose()
             .map_err(|_| QueueError::Full)?;
         let large = packet.encode(false).is_some_and(|b| b.len() > BULK_BYTES);
-        let lane = if progress.is_some() || large { bulk } else { urgent };
+        let lane = if progress.is_some() || large || packet.type_id == MessageType::FileTransfer as u8 {
+            bulk
+        } else {
+            urgent
+        };
         lane.send(Job {
             packet: packet.clone(),
             plan: Plan::default(),
@@ -500,11 +517,11 @@ struct Transfer {
     frames: Option<Vec<Vec<u8>>>,
     targets: Option<Vec<LinkKey>>,
     next: usize,
-    delivered: usize,
     accepted_frames: usize,
     reported_step: usize,
     started: Instant,
     handoffs: Handoffs,
+    next_file_frame_at: Option<tokio::time::Instant>,
 }
 
 impl Transfer {
@@ -514,11 +531,11 @@ impl Transfer {
             frames: None,
             targets: None,
             next: 0,
-            delivered: 0,
             accepted_frames: 0,
             reported_step: 0,
             started: Instant::now(),
             handoffs: Handoffs::default(),
+            next_file_frame_at: None,
         }
     }
 }
@@ -530,12 +547,12 @@ async fn run<S: FrameSink>(
     evt_tx: Sender<UiEvent>,
     stats: Arc<Mutex<SendStats>>,
 ) {
-    let mut bulk: VecDeque<Transfer> = VecDeque::new();
+    let mut active_bulk: Option<Transfer> = None;
     let mut active_urgent: Option<Transfer> = None;
     loop {
         let burst_started = tokio::time::Instant::now();
         for _ in 0..URGENT_BURST {
-            if burst_started.elapsed() >= URGENT_WINDOW && (!bulk.is_empty() || !bulk_rx.is_empty()) {
+            if burst_started.elapsed() >= URGENT_WINDOW && (active_bulk.is_some() || !bulk_rx.is_empty()) {
                 break;
             }
             if active_urgent.is_none() {
@@ -546,30 +563,36 @@ async fn run<S: FrameSink>(
                 active_urgent = None;
             }
         }
-        // Only fetch the next transfer when it is needed: a producer that
-        // continuously refills the bulk lane cannot monopolize this loop.
-        if bulk.is_empty() {
-            if let Ok(job) = bulk_rx.try_recv() {
-                bulk.push_back(Transfer::new(job));
-            }
+        if active_bulk.is_none() {
+            active_bulk = bulk_rx.try_recv().ok().map(Transfer::new);
         }
-        if let Some(transfer) = bulk.front_mut() {
+        let next_file_frame_at = active_bulk.as_ref().and_then(|transfer| transfer.next_file_frame_at);
+        let bulk_ready = next_file_frame_at.is_none_or(|at| at <= tokio::time::Instant::now());
+        if let Some(transfer) = active_bulk.as_mut().filter(|_| bulk_ready) {
             if step(&*sink, transfer, &evt_tx, &stats).await {
-                bulk.pop_front();
+                active_bulk = None;
             }
             continue;
         }
         if active_urgent.is_some() {
             continue;
         }
+        // A pacing deadline suspends only the bulk lane. Urgent traffic
+        // can use the gap, and the burst bound gives bulk its next turn.
         tokio::select! {
             biased;
-            job = urgent.recv() => match job {
+            job = urgent.recv(), if active_bulk.is_none() || !urgent.is_closed() || !urgent.is_empty() => match job {
                 Some(job) => active_urgent = Some(Transfer::new(job)),
+                None if active_bulk.is_some() => {},
                 None => break,
             },
-            job = bulk_rx.recv() => match job {
-                Some(job) => bulk.push_back(Transfer::new(job)),
+            _ = async {
+                if let Some(at) = next_file_frame_at {
+                    tokio::time::sleep_until(at).await;
+                }
+            }, if next_file_frame_at.is_some() => {},
+            job = bulk_rx.recv(), if active_bulk.is_none() => match job {
+                Some(job) => active_bulk = Some(Transfer::new(job)),
                 None => break,
             },
         }
@@ -675,33 +698,32 @@ async fn step<S: FrameSink>(sink: &S, t: &mut Transfer, evt_tx: &Sender<UiEvent>
         || t.job.progress.is_some()
         || t.job.spool.is_some()
         || t.job.retry_deadline.is_some();
-    if let Some(frame) = frames.get(t.next).filter(|_| !t.targets.as_ref().is_some_and(Vec::is_empty)) {
+    let exhausted = |targets: &Option<Vec<LinkKey>>| targets.as_ref().is_some_and(Vec::is_empty);
+    if let Some(frame) = frames.get(t.next).filter(|_| !exhausted(&t.targets)) {
         let skip = if t.targets.is_some() { Vec::new() } else { t.job.skip(total) };
+        let file = t.job.progress.is_some() || t.job.packet.type_id == MessageType::FileTransfer as u8;
         let count = if tracked {
-            let receipts = sink.broadcast_tracked(frame, &skip, t.targets.as_deref()).await;
+            let receipts = sink.broadcast_tracked(frame, &skip, t.targets.as_deref(), file).await;
             retain_successful_writers(&mut t.targets, &receipts);
             t.handoffs.observe(receipts)
         } else {
             sink.broadcast(frame, &skip, t.targets.as_deref()).await
         };
-        t.delivered = if tracked { count } else { t.delivered.max(count) };
         t.accepted_frames += usize::from(count > 0);
         t.next += 1;
+        t.next_file_frame_at =
+            (file && count > 0 && t.next < total).then(|| tokio::time::Instant::now() + FILE_FRAGMENT_GAP);
     }
-    let done = t.next >= total || t.targets.as_ref().is_some_and(Vec::is_empty);
-    let step_now = (t.next * PROGRESS_STEPS).checked_div(total).unwrap_or(PROGRESS_STEPS);
+    let done = t.next >= total || exhausted(&t.targets);
+    let step_now = (t.accepted_frames * PROGRESS_STEPS).checked_div(total).unwrap_or(0);
     if let Some(id) = &t.job.progress {
-        if (!done && step_now > t.reported_step) || (done && t.next == total && t.delivered > 0) {
+        if !done && step_now > t.reported_step {
             t.reported_step = step_now;
             let percent = (step_now * 100 / PROGRESS_STEPS) as u8;
-            let _ = evt_tx.send(UiEvent::Progress { id: id.clone(), percent });
+            let _ = evt_tx.send(UiEvent::FileSend { id: id.clone(), status: FileSendStatus::Sending(percent) });
         }
     }
     if done {
-        if t.job.progress.is_some() {
-            let secs = t.started.elapsed().as_secs_f32();
-            tracing::info!(frames = total, links = t.delivered, secs, "file: transfer finished");
-        }
         if t.accepted_frames == 0 && !t.handoffs.uncertain {
             // Work refused by every writer can retain its original spool
             // window. Never replay a partially admitted transfer.
@@ -716,22 +738,44 @@ async fn step<S: FrameSink>(sink: &S, t: &mut Transfer, evt_tx: &Sender<UiEvent>
                 stats.spool_sent += 1;
             }
         }
-        if t.job.report && (t.next != total || t.delivered == 0) {
+        if t.job.report && (t.next != total || t.accepted_frames != total || total == 0) {
             report_undelivered(evt_tx);
         }
         // A published completion means the slot is available to its caller.
         drop(t.job.slot.take());
-        if let Some(result) = t.job.result.take() {
+        if tracked {
             let mut outcome = std::mem::take(&mut t.handoffs).finish();
+            // Keep planned frame indexing while reporting no evidence for
+            // frames skipped after all eligible writers were lost.
             outcome.frames = total;
             outcome.links_per_frame.resize_with(total, Vec::new);
             if t.next != total {
                 outcome.consistent_links.clear();
             }
-            if outcome.handed_off() && total > 1 {
-                outcome.repair_frames = t.frames.take().unwrap_or_default();
+            if let Some(id) = &t.job.progress {
+                let status = if outcome.handed_off() {
+                    FileSendStatus::HandedOff
+                } else if outcome.partial() {
+                    FileSendStatus::Unconfirmed
+                } else {
+                    FileSendStatus::NoHandoff
+                };
+                tracing::info!(
+                    frames = total,
+                    frames_handed_off = t.accepted_frames,
+                    links = outcome.consistent_links.len(),
+                    secs = t.started.elapsed().as_secs_f32(),
+                    %status,
+                    "file: local BLE send ended"
+                );
+                let _ = evt_tx.send(UiEvent::FileSend { id: id.clone(), status });
             }
-            let _ = result.send(outcome);
+            if let Some(result) = t.job.result.take() {
+                if outcome.handed_off() && total > 1 {
+                    outcome.repair_frames = t.frames.take().unwrap_or_default();
+                }
+                let _ = result.send(outcome);
+            }
         }
     }
     done
@@ -759,13 +803,19 @@ mod tests {
 
     /// Records frames in send order; each takes a millisecond, like a slow radio.
     #[derive(Default)]
-    struct Recorder(Mutex<Vec<Vec<u8>>>, Mutex<Vec<Vec<String>>>);
+    struct Recorder {
+        frames: Mutex<Vec<Vec<u8>>>,
+        skips: Mutex<Vec<Vec<String>>>,
+        completed_at: Mutex<Vec<tokio::time::Instant>>,
+        tracked_files: Mutex<Vec<bool>>,
+    }
 
     impl FrameSink for Recorder {
         async fn broadcast(&self, frame: &[u8], skip: &[String], _targets: Option<&[LinkKey]>) -> usize {
             tokio::time::sleep(Duration::from_millis(1)).await;
-            self.0.lock().unwrap().push(frame.to_vec());
-            self.1.lock().unwrap().push(skip.to_vec());
+            self.frames.lock().unwrap().push(frame.to_vec());
+            self.skips.lock().unwrap().push(skip.to_vec());
+            self.completed_at.lock().unwrap().push(tokio::time::Instant::now());
             1
         }
 
@@ -774,7 +824,9 @@ mod tests {
             frame: &[u8],
             skip: &[String],
             targets: Option<&[LinkKey]>,
+            file: bool,
         ) -> Vec<LinkHandoff> {
+            self.tracked_files.lock().unwrap().push(file);
             self.broadcast(frame, skip, targets).await;
             vec![LinkHandoff { link: LinkKey { id: "test".into(), generation: 1 }, handed_off: true }]
         }
@@ -1055,7 +1107,13 @@ mod tests {
             self.targets.lock().unwrap().iter().filter(|target| targets.contains(&target.key)).count()
         }
 
-        async fn broadcast_tracked(&self, _: &[u8], _: &[String], targets: Option<&[LinkKey]>) -> Vec<LinkHandoff> {
+        async fn broadcast_tracked(
+            &self,
+            _: &[u8],
+            _: &[String],
+            targets: Option<&[LinkKey]>,
+            _: bool,
+        ) -> Vec<LinkHandoff> {
             let targets = targets.expect("native generation plan");
             self.seen.lock().unwrap().push(targets.to_vec());
             self.targets
@@ -1255,7 +1313,7 @@ mod tests {
             0
         }
 
-        async fn broadcast_tracked(&self, _: &[u8], _: &[String], _: Option<&[LinkKey]>) -> Vec<LinkHandoff> {
+        async fn broadcast_tracked(&self, _: &[u8], _: &[String], _: Option<&[LinkKey]>, _: bool) -> Vec<LinkHandoff> {
             let keys: Vec<LinkKey> = self.targets.lock().unwrap().iter().map(|target| target.key.clone()).collect();
             match *self.receipt.lock().unwrap() {
                 // No receipt: central reports a refused frame as no handoff at all.
@@ -1455,6 +1513,53 @@ mod tests {
         assert!(routing.plan(&packet, Some(&[target(replacement)]), &[]).spool);
     }
 
+    #[test]
+    fn desktop_file_without_a_radio_reports_no_handoff() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let out = Outbound::<Recorder>::spawn(None, tx);
+
+        out.send_file(&packet(MessageType::FileTransfer, 40), "file");
+
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(UiEvent::FileSend { id, status: FileSendStatus::NoHandoff }) if id == "file"
+        ));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn a_tracked_file_retains_planned_counts_after_writer_loss() {
+        let link = LinkKey { id: "phone".into(), generation: 1 };
+        let sink = ChangingSink {
+            targets: Mutex::new(vec![LinkTarget { key: link, write_limit: Some(244), packet_capacity: Some(244) }]),
+            ..Default::default()
+        };
+        let (result, outcome) = oneshot::channel();
+        let mut transfer = Transfer::new(Job {
+            packet: packet(MessageType::FileTransfer, 2_000),
+            plan: Plan::default(),
+            routing: None,
+            spool: None,
+            retry_deadline: None,
+            report: false,
+            progress: None,
+            result: Some(result),
+            slot: None,
+        });
+        let (tx, _) = std::sync::mpsc::channel();
+        let stats = Mutex::default();
+        assert!(!step(&sink, &mut transfer, &tx, &stats).await);
+        let planned = transfer.frames.as_ref().unwrap().len();
+        sink.targets.lock().unwrap().clear();
+        assert!(step(&sink, &mut transfer, &tx, &stats).await);
+        let outcome = outcome.await.unwrap();
+        assert!(outcome.partial());
+        assert_eq!(outcome.frames, planned);
+        assert_eq!(outcome.links_per_frame.len(), planned);
+        assert_eq!(outcome.links_per_frame[0], ["phone"]);
+        assert!(outcome.links_per_frame[1..].iter().all(Vec::is_empty));
+    }
+
     #[tokio::test]
     async fn file_progress_requires_one_writer_to_accept_every_frame() {
         let key = LinkKey { id: "peer".into(), generation: 1 };
@@ -1468,7 +1573,7 @@ mod tests {
             routing: None,
             spool: None,
             retry_deadline: None,
-            report: true,
+            report: false,
             progress: Some("file".into()),
             result: None,
             slot: None,
@@ -1476,11 +1581,16 @@ mod tests {
         let (tx, events) = std::sync::mpsc::channel();
         let stats = Mutex::default();
         assert!(!step(&sink, &mut transfer, &tx, &stats).await);
+        let planned = transfer.frames.as_ref().unwrap().len();
+        assert!(planned > 2);
         sink.targets.lock().unwrap().clear();
-        while !step(&sink, &mut transfer, &tx, &stats).await {}
+        assert!(step(&sink, &mut transfer, &tx, &stats).await);
+        assert_eq!(sink.seen.lock().unwrap().len(), 2, "skip the remaining frames");
         let events: Vec<_> = events.try_iter().collect();
-        assert!(events.iter().any(|event| matches!(event, UiEvent::Error(_))));
-        assert!(!events.iter().any(|event| matches!(event, UiEvent::Progress { percent: 100, .. })));
+        assert!(matches!(events.last(), Some(UiEvent::FileSend { status: FileSendStatus::Unconfirmed, .. })));
+        assert!(!events
+            .iter()
+            .any(|event| matches!(event, UiEvent::FileSend { status: FileSendStatus::HandedOff, .. })));
         assert_eq!(stats.lock().unwrap().no_link, 0, "a confirmed prefix is not a no-link result");
     }
 
@@ -1505,7 +1615,7 @@ mod tests {
             let stats = Mutex::default();
             while !step(&sink, &mut transfer, &evt_tx, &stats).await {}
         }
-        let skips = sink.1.lock().unwrap().clone();
+        let skips = sink.skips.lock().unwrap().clone();
         assert!(skips.len() > 2, "the long one went out in fragments");
         assert_eq!(skips[0], ["in:A", "B"]);
         assert!(skips[1..].iter().all(|s| s == &["in:A"]), "every fragment reaches every chosen link");
@@ -1535,7 +1645,7 @@ mod tests {
         let worker = tokio::spawn(run(sink.clone(), urgent_rx, bulk_rx, evt_tx, Default::default()));
         tokio::time::timeout(Duration::from_secs(2), async {
             loop {
-                if sink.0.lock().unwrap().iter().any(|frame| {
+                if sink.frames.lock().unwrap().iter().any(|frame| {
                     Packet::decode(frame).is_some_and(|p| {
                         p.type_id == MessageType::Fragment as u8
                             && Fragment::decode(&p.payload)
@@ -1550,7 +1660,7 @@ mod tests {
         .await
         .unwrap();
         let first_bulk = sink
-            .0
+            .frames
             .lock()
             .unwrap()
             .iter()
@@ -1567,8 +1677,32 @@ mod tests {
         let _ = worker.await;
     }
 
-    #[tokio::test]
-    async fn control_packets_overtake_a_file_in_flight() {
+    #[tokio::test(start_paused = true)]
+    async fn a_three_frame_tracked_file_only_waits_between_fragments() {
+        use rand::{Rng, SeedableRng};
+
+        let sink = Arc::new(Recorder::default());
+        let (events, _) = std::sync::mpsc::channel();
+        let out = Outbound::with_capacity(Some(sink.clone()), events, Some(1));
+        let mut file = packet(MessageType::FileTransfer, 510);
+        rand::rngs::StdRng::seed_from_u64(7).fill(file.payload.as_mut_slice());
+        let began = tokio::time::Instant::now();
+        let result = out.send_tracked(&file).unwrap();
+        drop(out);
+        let outcome = result.await.unwrap();
+
+        assert_eq!(outcome.frames, 3);
+        assert!(outcome.handed_off());
+        assert_eq!(outcome.repair_frames.len(), 3);
+        assert_eq!(*sink.tracked_files.lock().unwrap(), [true; 3]);
+        let times = sink.completed_at.lock().unwrap();
+        assert!(times.windows(2).all(|pair| pair[1] - pair[0] >= FILE_FRAGMENT_GAP));
+        assert!(times[0] - began < FILE_FRAGMENT_GAP, "first fragment does not wait for a pacing gap");
+        assert_eq!(tokio::time::Instant::now(), times[2], "terminal evidence does not wait for a trailing gap");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn control_packets_overtake_a_paced_file_in_flight() {
         let sink = Arc::new(Recorder::default());
         let (urgent_tx, urgent_rx) = unbounded_channel();
         let (bulk_tx, bulk_rx) = unbounded_channel();
@@ -1583,13 +1717,13 @@ mod tests {
                 routing: None,
                 spool: None,
                 retry_deadline: None,
-                report: true,
+                report: false,
                 progress: Some("f".into()),
                 result: None,
                 slot: None,
             })
             .unwrap();
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        tokio::time::sleep(Duration::from_millis(5)).await;
         let ack = packet(MessageType::NoiseEncrypted, 40);
         urgent_tx
             .send(Job {
@@ -1606,7 +1740,7 @@ mod tests {
             .unwrap();
         let task_done = async {
             loop {
-                let sent = sink.0.lock().unwrap().clone();
+                let sent = sink.frames.lock().unwrap().clone();
                 let fragments =
                     sent.iter().filter_map(|f| Packet::decode(f)).filter(|p| p.type_id == MessageType::Fragment as u8);
                 if fragments.filter_map(|p| Fragment::decode(&p.payload)).any(|f| f.index + 1 == f.total) {
@@ -1619,10 +1753,17 @@ mod tests {
         drop((urgent_tx, bulk_tx));
         task.await.unwrap();
 
-        let sent: Vec<Packet> = sink.0.lock().unwrap().iter().map(|f| Packet::decode(f).unwrap()).collect();
-        assert!(sink.0.lock().unwrap().iter().all(|f| f.len() <= LINK_LIMIT), "each frame fits one write");
+        let sent: Vec<Packet> = sink.frames.lock().unwrap().iter().map(|f| Packet::decode(f).unwrap()).collect();
+        assert!(sink.frames.lock().unwrap().iter().all(|f| f.len() <= LINK_LIMIT), "each frame fits one write");
         let ack_at = sent.iter().position(|p| p.type_id == MessageType::NoiseEncrypted as u8).unwrap();
-        assert!(ack_at < 100, "ack waited behind {ack_at} file fragments");
+        assert_eq!(ack_at, 1, "urgent traffic uses the gap after the first fragment");
+        let times = sink.completed_at.lock().unwrap();
+        let fragment_times: Vec<_> = sent
+            .iter()
+            .zip(times.iter())
+            .filter_map(|(p, at)| (p.type_id == MessageType::Fragment as u8).then_some(*at))
+            .collect();
+        assert!(fragment_times.windows(2).all(|pair| pair[1] - pair[0] >= FILE_FRAGMENT_GAP));
         let order: Vec<u16> = sent
             .iter()
             .filter_map(|p| Fragment::decode(&p.payload).filter(|_| p.type_id == MessageType::Fragment as u8))
@@ -1631,15 +1772,23 @@ mod tests {
         assert!(order.len() > 150);
         assert!(order.windows(2).all(|w| w[1] == w[0] + 1), "fragments stay in order");
 
-        let progress: Vec<u8> = evt_rx
+        let states: Vec<_> = evt_rx
             .try_iter()
             .filter_map(|e| match e {
-                UiEvent::Progress { percent, .. } => Some(percent),
+                UiEvent::FileSend { status, .. } => Some(status),
                 _ => None,
             })
             .collect();
-        assert_eq!(progress.len(), PROGRESS_STEPS);
-        assert_eq!(progress.last(), Some(&100));
+        assert_eq!(states.last(), Some(&FileSendStatus::HandedOff));
+        let progress: Vec<_> = states[..states.len() - 1]
+            .iter()
+            .map(|state| match state {
+                FileSendStatus::Sending(percent) => *percent,
+                _ => panic!("terminal status before sending finished"),
+            })
+            .collect();
+        assert_eq!(progress.len(), PROGRESS_STEPS - 1);
+        assert_eq!(progress.last(), Some(&95));
         assert!(progress.windows(2).all(|w| w[0] < w[1]));
     }
 }

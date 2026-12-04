@@ -3,7 +3,7 @@ use crate::peers::PeerTable;
 use crate::private_chat::DmState;
 use crate::session::SessionTable;
 use std::collections::{HashSet, VecDeque};
-use witchat_crypto::{sign_packet, Identity};
+use witchat_crypto::{sign_packet, verify_packet_with, Identity};
 use witchat_protocol::fragment::FragmentAssembler;
 use witchat_protocol::{split_packet, Announcement, ChatMessage, Fragment, MessageType, Packet, PeerId, DEFAULT_TTL};
 
@@ -32,6 +32,7 @@ pub fn frames_for_link(packet: &Packet, link_limit: Option<usize>) -> Vec<Vec<u8
 
 pub struct MeshRouter {
     pub identity: Identity,
+    pub(crate) public_only: bool,
     pub peers: PeerTable,
     pub sessions: SessionTable,
     pub(crate) assembler: FragmentAssembler,
@@ -56,6 +57,7 @@ impl MeshRouter {
     pub fn new(identity: Identity) -> Self {
         Self {
             identity,
+            public_only: false,
             peers: PeerTable::default(),
             sessions: SessionTable::default(),
             assembler: FragmentAssembler::new(),
@@ -74,6 +76,11 @@ impl MeshRouter {
         }
     }
 
+    /// Public mesh participant. Private control and content never reach its router.
+    pub fn new_public(identity: Identity) -> Self {
+        Self { public_only: true, assembler: FragmentAssembler::public_only(), ..Self::new(identity) }
+    }
+
     pub fn local_peer_id(&self) -> PeerId {
         self.identity.peer_id()
     }
@@ -84,7 +91,7 @@ impl MeshRouter {
             self.identity.noise_public().to_vec(),
             self.identity.signing_public().to_vec(),
         );
-        announcement.capabilities = Some(self.local_capabilities());
+        announcement.capabilities = (!self.public_only).then(|| self.local_capabilities());
         let neighbors = self.diag.neighbors(std::time::Instant::now());
         announcement.direct_neighbors = (!neighbors.is_empty()).then_some(neighbors);
         let payload = announcement.encode()?;
@@ -99,14 +106,18 @@ impl MeshRouter {
     }
 
     pub fn build_public_message(&self, content: &str) -> Option<Packet> {
+        self.build_public_message_at(content, witchat_protocol::packet::now_millis())
+    }
+
+    pub fn build_public_message_at(&self, content: &str, timestamp_ms: u64) -> Option<Packet> {
         // Official iOS/Android put the UTF-8 body in the packet payload
         // (`BLEService.sendMessage` / `BluetoothMeshService`). The older
         // `BitchatMessage.toBinaryPayload()` envelope is not on the wire.
         let mut packet =
             Packet::new(MessageType::Message as u8, self.identity.sender_id(), content.as_bytes().to_vec());
         packet.ttl = DEFAULT_TTL;
-        sign_packet(&mut packet, self.identity.signing_key());
-        Some(packet)
+        packet.timestamp = timestamp_ms;
+        sign_packet(&mut packet, self.identity.signing_key()).then_some(packet)
     }
 
     pub fn outbound_frames(&self, packet: &Packet) -> Vec<Vec<u8>> {
@@ -135,17 +146,48 @@ impl MeshRouter {
             return None;
         }
         let packet = Packet::decode(raw)?;
-        if !packet.is_direct_announce() {
+        self.direct_announcer_packet(&packet)
+    }
+
+    pub fn direct_announcer_packet(&self, packet: &Packet) -> Option<PeerId> {
+        if !packet.is_direct_announce() || (self.public_only && !crate::gossip::Gossip::broadcast(packet)) {
             return None;
         }
         let sender = PeerId::from_routing_bytes(&packet.sender_id)?;
         let ann = Announcement::decode(&packet.payload)?;
-        (sender.hex != self.identity.peer_id().hex && self.announce_trust(&sender, &packet, &ann).verified)
+        (sender.hex != self.identity.peer_id().hex && self.announce_trust(&sender, packet, &ann).verified)
             .then_some(sender)
+    }
+
+    pub(crate) fn allows_public_packet(&self, packet: &Packet) -> bool {
+        let broadcast = crate::gossip::Gossip::broadcast(packet);
+        let public_type = |ty| {
+            matches!(MessageType::from_u8(ty), Some(MessageType::Message | MessageType::Announce | MessageType::Leave))
+        };
+        if packet.type_id == MessageType::RequestSync as u8 {
+            // A sync request may be broadcast to the all-ones recipient or
+            // addressed to us; one addressed to another peer stays outside
+            // the public scope.
+            return broadcast || self.is_for_us(packet);
+        }
+        if packet.type_id == MessageType::Fragment as u8 {
+            return packet.payload.get(12).is_some_and(|ty| {
+                if *ty == MessageType::RequestSync as u8 {
+                    broadcast || self.is_for_us(packet)
+                } else {
+                    broadcast && public_type(*ty)
+                }
+            });
+        }
+        broadcast && public_type(packet.type_id)
     }
 
     pub fn ingest_packet(&mut self, packet: Packet) -> Ingest {
         let mut out = Ingest::default();
+        if self.public_only && !self.allows_public_packet(&packet) {
+            self.drop_packet("outside public mesh scope");
+            return out;
+        }
         let type_name = MessageType::from_u8(packet.type_id).map(|t| t.as_str()).unwrap_or("unknown");
         tracing::debug!(
             ty = type_name,
@@ -192,8 +234,11 @@ impl MeshRouter {
                     if let Some((mut reassembled, history)) =
                         self.assembler.ingest_observed_from(packet.sender_id, frag, broadcast, packet.is_rsr)
                     {
-                        if reassembled.sender_id != packet.sender_id || reassembled.type_id != original_type {
-                            self.drop_packet("fragment envelope mismatch");
+                        if reassembled.type_id != original_type
+                            || reassembled.sender_id != packet.sender_id
+                            || (self.public_only && !self.allows_public_packet(&reassembled))
+                        {
+                            self.drop_packet("public fragment envelope mismatch");
                             return out;
                         }
                         reassembled.is_rsr |= history;
@@ -260,7 +305,7 @@ impl MeshRouter {
                     if self.peers.learn_announce(sender.clone(), ann, verified) {
                         out.events.push(MeshEvent::PeerKnown(sender.clone(), nick));
                     }
-                    if verified {
+                    if verified && !self.public_only {
                         self.drain_prekey_bundle(&sender);
                     }
                 }
@@ -292,15 +337,19 @@ impl MeshRouter {
                     self.remember_public(&packet);
                     let direct = trust.direct;
                     let peer = self.peers.upsert_announce(sender.clone(), ann, trust);
-                    if trust.verified {
+                    if trust.verified && !self.public_only {
                         self.drain_prekey_bundle(&sender);
                     }
                     if direct {
                         out.outbox.extend(self.maybe_request_sync(&sender));
-                        out.outbox.extend(self.maybe_request_prekey_sync(&sender));
+                        if !self.public_only {
+                            out.outbox.extend(self.maybe_request_prekey_sync(&sender));
+                        }
                         out.outbox.extend(self.maybe_request_fragment_sync(&sender));
                     }
-                    self.courier_encounter(&sender, out);
+                    if !self.public_only {
+                        self.courier_encounter(&sender, out);
+                    }
                     out.events.push(MeshEvent::PeerDiscovered(peer.id, peer.nickname));
                 } else {
                     tracing::debug!(
@@ -325,6 +374,15 @@ impl MeshRouter {
                             self.peers.get(&sender).map(|p| p.nickname.clone()).unwrap_or_else(|| sender.short());
                         tracing::debug!(sender = %sender.hex, chars = content.len(), "public message");
                         self.remember_public(&packet);
+                        if self.public_only {
+                            let verified = self
+                                .peers
+                                .get(&sender)
+                                .filter(|peer| peer.verified)
+                                .map(|peer| verify_packet_with(&packet, &peer.signing_public_key));
+                            out.public_message =
+                                Some(PublicMessageEvidence { gossip: packet.is_rsr, ttl: packet.ttl, verified });
+                        }
                         out.events.push(MeshEvent::PublicMessage(ChatLine {
                             id: format!("{}-{}", sender.hex, packet.timestamp),
                             from,
@@ -410,9 +468,17 @@ impl MeshRouter {
     }
 }
 
+/// Evidence for the exact public message dispatched by the router.
+pub struct PublicMessageEvidence {
+    pub gossip: bool,
+    pub ttl: u8,
+    pub verified: Option<bool>,
+}
+
 #[derive(Default)]
 pub struct Ingest {
     pub events: Vec<MeshEvent>,
+    pub public_message: Option<PublicMessageEvidence>,
     pub relay: Option<Packet>,
     pub outbox: Vec<Packet>,
     /// A copy we already had arrived (its [`MeshRouter::dedup_key`]); a relay
@@ -442,6 +508,33 @@ fn decode_public_content(payload: &[u8]) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn public_body_preserves_unicode_and_surrounding_whitespace() {
+        let sender = MeshRouter::new_public(Identity::generate("sender"));
+        let body = " café ";
+        let packet = sender.build_public_message_at(body, 1234).unwrap();
+        for replay in [false, true] {
+            let mut receiver = MeshRouter::new_public(Identity::generate("receiver"));
+            let mut packet = packet.clone();
+            packet.is_rsr = replay;
+            let decoded = Packet::decode(&packet.encode(false).unwrap()).unwrap();
+            let ingest = receiver.ingest_packet(decoded);
+            let lines: Vec<_> = ingest
+                .events
+                .iter()
+                .filter_map(|event| match event {
+                    MeshEvent::PublicMessage(line) => Some(line),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(lines.len(), 1);
+            assert_eq!(lines[0].content, body);
+            assert_eq!(lines[0].timestamp_ms, 1234);
+            assert_eq!(lines[0].peer_id.as_ref().unwrap().hex, sender.local_peer_id().hex);
+            assert_eq!(ingest.public_message.unwrap().gossip, replay);
+        }
+    }
+
     #[test]
     fn repair_fragment_is_never_nested_for_a_smaller_link() {
         let message = Packet::new(MessageType::Message as u8, [1; 8], (0..200).map(|n| n as u8).collect());
@@ -490,6 +583,24 @@ mod tests {
     use super::*;
     use witchat_crypto::Identity;
     use witchat_protocol::RequestSync;
+
+    #[test]
+    fn public_router_excludes_private_handshakes_and_directed_text() {
+        let peer = MeshRouter::new(Identity::generate("peer"));
+        let mut public = MeshRouter::new_public(Identity::generate("public"));
+        let recipient = public.identity.sender_id();
+        let mut handshake = Packet::new(MessageType::NoiseHandshake as u8, peer.identity.sender_id(), vec![1; 32]);
+        let mut private_text = peer.build_public_message("directed").unwrap();
+        for packet in [&mut handshake, &mut private_text] {
+            packet.recipient_id = Some(recipient);
+            let result = public.ingest_packet(packet.clone());
+            assert!(result.events.is_empty());
+            assert!(result.outbox.is_empty());
+            assert!(result.relay.is_none());
+        }
+        let announce = public.build_announce().unwrap();
+        assert!(Announcement::decode(&announce.payload).unwrap().capabilities.is_none());
+    }
 
     #[test]
     fn announce_and_public_message_roundtrip_two_routers() {

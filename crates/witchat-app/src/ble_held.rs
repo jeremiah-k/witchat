@@ -159,7 +159,11 @@ mod tests {
         report.os_held_links.push("AA:BB:CC:DD:EE:FF".into());
         save_report_to(&path, &report).unwrap();
         assert_eq!(load_from(&path).unwrap(), ["AA:BB:CC:DD:EE:FF"]);
-        let damaged = fs::read_dir(&dir).unwrap().flatten().find(|entry| entry.path().extension().is_some_and(|ext| ext == "damaged")).unwrap();
+        let damaged = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .find(|entry| entry.path().extension().is_some_and(|ext| ext == "damaged"))
+            .unwrap();
         assert_eq!(fs::read(damaged.path()).unwrap(), [0xff]);
         fs::remove_dir_all(&dir).unwrap();
     }

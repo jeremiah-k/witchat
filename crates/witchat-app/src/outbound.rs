@@ -113,9 +113,9 @@ impl Routing {
         if let (Some(targets), Some(recipient)) = (targets, fanout::recipient(packet)) {
             let bound = observed.iter().filter(|view| view.peer == Some(recipient.as_str()));
             if bound.clone().next().is_some()
-                && !bound.clone().any(|view| {
-                    targets.iter().any(|target| links.key(view.id).as_ref() == Some(&target.key))
-                })
+                && !bound
+                    .clone()
+                    .any(|view| targets.iter().any(|target| links.key(view.id).as_ref() == Some(&target.key)))
             {
                 return Plan {
                     skip: targets.iter().map(|target| target.key.id.clone()).collect(),
@@ -432,7 +432,9 @@ fn plan_frames(
 ) -> (Vec<Vec<u8>>, Vec<LinkKey>, bool) {
     let mut excluded = Vec::new();
     loop {
-        let plan = routing.as_deref_mut().map_or_else(|| default.clone(), |routing| routing.plan(packet, Some(&targets), &excluded));
+        let plan = routing
+            .as_deref_mut()
+            .map_or_else(|| default.clone(), |routing| routing.plan(packet, Some(&targets), &excluded));
         let selected: Vec<_> = targets
             .iter()
             .filter(|target| !plan.skip.contains(&target.key.id) && !excluded.contains(&target.key.id))
@@ -517,9 +519,7 @@ async fn step<S: FrameSink>(sink: &S, t: &mut Transfer, evt_tx: &Sender<UiEvent>
         t.accepted_frames += usize::from(count > 0);
         t.next += 1;
     }
-    let done = t.next >= total
-        || t.targets.as_ref().is_some_and(Vec::is_empty)
-        || (t.job.report && t.delivered == 0);
+    let done = t.next >= total || t.targets.as_ref().is_some_and(Vec::is_empty) || (t.job.report && t.delivered == 0);
     let step_now = (t.next * PROGRESS_STEPS).checked_div(total).unwrap_or(PROGRESS_STEPS);
     if let Some(id) = &t.job.progress {
         if (!done && step_now > t.reported_step) || (done && t.next == total && t.delivered > 0) {
@@ -969,8 +969,15 @@ mod tests {
         let (urgent_tx, urgent_rx) = unbounded_channel();
         let (bulk_tx, bulk_rx) = unbounded_channel();
         let (evt_tx, _evt_rx) = std::sync::mpsc::channel();
-        let job =
-            |packet| Job { packet, plan: Plan::default(), routing: None, spool: None, retry_deadline: None, report: false, progress: None };
+        let job = |packet| Job {
+            packet,
+            plan: Plan::default(),
+            routing: None,
+            spool: None,
+            retry_deadline: None,
+            report: false,
+            progress: None,
+        };
         for _ in 0..URGENT_BURST * 3 {
             urgent_tx.send(job(packet(MessageType::NoiseEncrypted, 2_000))).unwrap();
         }
@@ -1033,7 +1040,15 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(20)).await;
         let ack = packet(MessageType::NoiseEncrypted, 40);
         urgent_tx
-            .send(Job { packet: ack, plan: Plan::default(), routing: None, spool: None, retry_deadline: None, report: false, progress: None })
+            .send(Job {
+                packet: ack,
+                plan: Plan::default(),
+                routing: None,
+                spool: None,
+                retry_deadline: None,
+                report: false,
+                progress: None,
+            })
             .unwrap();
         let task_done = async {
             loop {

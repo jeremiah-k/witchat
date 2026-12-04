@@ -1175,7 +1175,6 @@ impl BleCentral {
             for id in &subscribers {
                 history.observe(id);
             }
-
         }
         #[cfg(target_os = "linux")]
         let history_incomplete = history_incomplete || self.observed_addresses.lock().await.incomplete;
@@ -1188,7 +1187,8 @@ impl BleCentral {
                 Some(adapter) => crate::bluez_server::connected_subscribers(&adapter, &observed_ids).await,
                 None => (Vec::new(), true),
             };
-            let (outbound_held, outbound_known) = linux_held_outbound(&self.adapter, &observed_ids, !has_notification_adapter).await;
+            let (outbound_held, outbound_known) =
+                linux_held_outbound(&self.adapter, &observed_ids, !has_notification_adapter).await;
             held.extend(outbound_held);
             held.sort_unstable();
             held.dedup();

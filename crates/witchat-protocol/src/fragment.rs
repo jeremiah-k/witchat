@@ -161,7 +161,11 @@ impl FragmentAssembler {
 
     /// Keep distinct envelope senders in separate assembly namespaces.
     pub fn ingest_observed_from(
-        &mut self, sender: [u8; 8], fragment: Fragment, broadcast: bool, replay: bool,
+        &mut self,
+        sender: [u8; 8],
+        fragment: Fragment,
+        broadcast: bool,
+        replay: bool,
     ) -> Option<(Packet, bool)> {
         let key = (sender, fragment.id);
         if fragment.data.is_empty()

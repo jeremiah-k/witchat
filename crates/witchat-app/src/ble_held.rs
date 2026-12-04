@@ -78,6 +78,9 @@ fn save_report_to(path: &Path, report: &witchat_ble::ShutdownReport) -> std::io:
         Ok(phones) => phones,
         Err(err) if err.kind() == std::io::ErrorKind::InvalidData => {
             // Preserve the damaged evidence before replacing the active record.
+            if report.os_held_links.is_empty() {
+                return Ok(());
+            }
             fs::copy(path, path.with_extension(format!("{}.damaged", uuid::Uuid::new_v4())))?;
             Vec::new()
         }

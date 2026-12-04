@@ -325,7 +325,7 @@ pub struct BleCentral {
     #[cfg(target_os = "linux")]
     peripheral_shutdown: Mutex<Option<watch::Receiver<Option<BlueZShutdownOutcome>>>>,
     #[cfg(target_os = "linux")]
-    notification_adapter: Mutex<Option<bluer::Adapter>>,
+    notification_adapter: std::sync::Mutex<Option<bluer::Adapter>>,
     #[cfg(any(windows, target_os = "linux"))]
     pub(crate) peripheral_gate: Mutex<()>,
 }
@@ -385,7 +385,7 @@ impl BleCentral {
             #[cfg(target_os = "linux")]
             peripheral_shutdown: Mutex::new(None),
             #[cfg(target_os = "linux")]
-            notification_adapter: Mutex::new(None),
+            notification_adapter: std::sync::Mutex::new(None),
             #[cfg(any(windows, target_os = "linux"))]
             peripheral_gate: Mutex::new(()),
         })
@@ -1090,7 +1090,7 @@ impl BleCentral {
         let advertised = server.is_some();
         #[cfg(target_os = "linux")]
         let notification_adapter = {
-            let mut adapter = self.notification_adapter.lock().await;
+            let mut adapter = self.notification_adapter.lock().unwrap_or_else(|p| p.into_inner());
             if let Some(server) = server.as_ref() {
                 *adapter = Some(server.adapter());
             }
@@ -1133,20 +1133,19 @@ impl BleCentral {
         // before draining the published links. Advertising and scanning do
         // not have to wait for that phone's native disconnect.
         let _attach = self.attach_gate.lock().await;
-        let history_incomplete = {
-            let history = self.observed_addresses.lock().await;
-            observed_ids.extend(history.addresses.iter().cloned());
-            history.incomplete
-        };
-        let links: Vec<(String, Link)> = self.links.lock().await.drain().collect();
-        let ids: Vec<String> = links.iter().map(|(id, _)| id.clone()).collect();
-        drop(links);
-        {
+        // Record candidates before removing their only live registry entry.
+        // No await separates publication of the history from the drain.
+        let (ids, history_incomplete) = {
+            let mut links = self.links.lock().await;
             let mut history = self.observed_addresses.lock().await;
+            let ids: Vec<String> = links.keys().cloned().collect();
             for id in &ids {
                 history.observe(id);
             }
-        }
+            observed_ids.extend(history.addresses.iter().cloned());
+            links.clear();
+            (ids, history.incomplete)
+        };
         // Only the writer owns disconnect, even for a retired link. Do not
         // issue a second native disconnect from the desktop reset path.
         let wait = async {
@@ -1176,7 +1175,10 @@ impl BleCentral {
             for id in &subscribers {
                 history.observe(id);
             }
+
         }
+        #[cfg(target_os = "linux")]
+        let history_incomplete = history_incomplete || self.observed_addresses.lock().await.incomplete;
         #[cfg(target_os = "linux")]
         observed_ids.extend(ids.into_iter().chain(subscribers));
         #[cfg(target_os = "linux")]

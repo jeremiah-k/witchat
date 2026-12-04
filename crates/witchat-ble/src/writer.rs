@@ -117,12 +117,15 @@ pub(crate) async fn run_link<G: NativeGatt>(
             drop_dead_link(&id, &current, &ctx).await;
             break;
         };
-        let Err(msg) = result else {
-            frame.complete(true);
-            if result == Ok(WriteType::WithoutResponse) {
-                tokio::time::sleep(FAST_WRITE_GAP).await;
+        let msg = match result {
+            Ok(kind) => {
+                frame.complete(true);
+                if kind == WriteType::WithoutResponse {
+                    tokio::time::sleep(FAST_WRITE_GAP).await;
+                }
+                continue;
             }
-            continue;
+            Err(msg) => msg,
         };
         let size = frame.data.len();
         frame.complete(false);

@@ -26,10 +26,27 @@ pub struct Plan {
 }
 
 /// `ingress` is the link a relayed packet arrived on.
+#[cfg(test)]
 pub fn plan(packet: &Packet, links: &[LinkView<'_>], ingress: Option<&str>) -> Plan {
     let ingress_peer = ingress.and_then(|id| links.iter().find(|l| l.id == id)?.peer);
-    let allowed: Vec<&LinkView<'_>> =
-        links.iter().filter(|l| Some(l.id) != ingress && (ingress_peer.is_none() || l.peer != ingress_peer)).collect();
+    plan_from(packet, links, ingress, ingress_peer, &[])
+}
+
+pub fn plan_from(
+    packet: &Packet,
+    links: &[LinkView<'_>],
+    ingress: Option<&str>,
+    ingress_peer: Option<&str>,
+    excluded: &[String],
+) -> Plan {
+    let allowed: Vec<&LinkView<'_>> = links
+        .iter()
+        .filter(|link| {
+            Some(link.id) != ingress
+                && (ingress_peer.is_none() || link.peer != ingress_peer)
+                && !excluded.iter().any(|id| id == link.id)
+        })
+        .collect();
 
     if let Some(to) = recipient(packet) {
         let direct: Vec<&LinkView<'_>> = allowed.iter().copied().filter(|l| l.peer == Some(to.as_str())).collect();
@@ -41,8 +58,11 @@ pub fn plan(packet: &Packet, links: &[LinkView<'_>], ingress: Option<&str>) -> P
         } else {
             collapse(&allowed)
         };
-        let noise = [MessageType::NoiseEncrypted as u8, MessageType::NoiseHandshake as u8].contains(&packet.type_id);
-        return Plan { skip: others(links, &chosen), skip_single: Vec::new(), spool: chosen.is_empty() && noise };
+        return Plan {
+            skip: others(links, &chosen),
+            skip_single: Vec::new(),
+            spool: chosen.is_empty() && can_hold_directed(packet),
+        };
     }
 
     // Announces bind links to peers, so every duplicate link needs one.
@@ -57,6 +77,11 @@ pub fn plan(packet: &Packet, links: &[LinkView<'_>], ingress: Option<&str>) -> P
         plan.skip_single = chosen.iter().map(|l| l.id).filter(|id| !keep.contains(id)).map(str::to_string).collect();
     }
     plan
+}
+
+pub(crate) fn can_hold_directed(packet: &Packet) -> bool {
+    matches!(MessageType::from_u8(packet.type_id), Some(MessageType::NoiseEncrypted | MessageType::NoiseHandshake))
+        && recipient(packet).is_some()
 }
 
 /// The recipient's peer id, for a packet addressed to one peer.

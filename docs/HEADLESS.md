@@ -22,10 +22,11 @@ bad input.
 
 | Bound | Value | Behavior beyond it |
 | --- | --- | --- |
-| stdin line | 64 KiB | refused, `error`, then read the next line |
+| stdin line | 256 KiB | refused, `error`, then read the next line |
 | command backlog | 32 lines | up to 2 s admission wait, then input failure |
 | stdout backlog | 128 lines | stop with a failing exit status |
 | public text body | 32 KiB | `send_result` state `too_large` |
+| public file bytes | 96 KiB | `send_result` state `too_large` |
 | sends in flight | 16 | `send_result` state `overflow` |
 | shared outbound queue | 128 jobs | `overflow` for sends, counted drop for mesh traffic |
 | pending relay copies | 256 | oldest dropped |
@@ -37,7 +38,8 @@ Router-level dedup and fragment tables keep their existing caps. Clients must fi
 ## Events (stdout)
 
 - `hello` — first line on successful startup. `protocol`, `app_version`, `node` (`peer_id`, `nickname`),
-  `identity` path, `advertise` (advertising confirmed at the time of the event).
+  `identity` path, `advertise` (advertising confirmed at the time of the event),
+  and `public_file_max_bytes` (positive when file mode is enabled, null otherwise).
 - `radio_state` — on adapter/role/link change, on demand, and every 30 s.
   `ready` (scan startup confirmed), `reason` (current status or failure detail),
   `advertising`, `advertising_error` (peripheral setup failure or null),
@@ -52,6 +54,7 @@ Router-level dedup and fragment tables keep their existing caps. Clients must fi
   After dropped observations, the node refreshes scan and writable-link data
   and relearns peer bindings from signed announces.
 - `message` — one public text received.
+- `file` — one verified public file received when file mode is enabled.
 - `send_result` — an admitted send emits `queued` followed by a terminal result; an immediate refusal emits only its refusal, see below.
 - `goodbye` — last line: `reason` (`eof`, `requested`, `interrupt`, `input_failed`, `output_failed`),
   `radio_released`, `os_held_links`, `os_held_links_known`. `radio_released: true`
@@ -125,6 +128,49 @@ They may serve multiple phones; a successful local write to such a socket does
 not identify an exclusive recipient. Incoming writes retain the separate
 `in:<address>` ingress identity.
 
+### Public files
+
+Start Witchat with both `--headless-mesh` and `--headless-public-files` to
+enable the `send_public_file` command and the `file` event. Files are
+broadcast on the public BLE mesh. The native file packet carries a filename,
+MIME type, and bytes. Its bytes use standard padded base64 on stdin/stdout.
+
+```json
+{"v":1,"type":"send_public_file","request_id":"file-1","filename":"note.bin","mime_type":"application/octet-stream","data_b64":"aGVsbG8="}
+```
+
+The filename may be null. A supplied name is a basename of at most 255 UTF-8
+bytes. The MIME type and content must pass the mesh file format's validation.
+The 96 KiB payload ceiling leaves room for the signed envelope and metadata.
+The encoded file must also fit within the phone's 256-fragment limit.
+Packet-only links with smaller capacities, such as 185 bytes per packet, have
+a lower usable file size. Witchat excludes links that cannot carry the full
+transfer. Independently of capacity, the Android assembler expires a fragment
+set 30 seconds after its first fragment. At the fragment write rates observed
+on Android phones (about 236-300 ms per write), a ceiling-size transfer of
+roughly 210 fragments needs 50-63 seconds, so practical Android transfers
+stay well below the ceiling; receipt near the ceiling on stock Android is not
+verified. Completed local handoff requires one link to accept every frame.
+A send with no eligible writer returns `no_link`.
+File sends share the existing result states and use the bulk lane. The
+scheduler leaves at least 20 ms after each locally handed-off file fragment
+before starting the next fragment of the transfer. Control traffic can use
+that interval. Windows central links use acknowledged ATT writes for files
+when the remote characteristic supports them. The acknowledgment is for
+the individual GATT write. Verify file reassembly and receipt at the
+destination.
+
+A received `file` carries `key`, `peer_id`, `display_name`,
+`timestamp_ms`, `kind` (`image`, `audio`, or `file`), `filename`, `mime_type`,
+`data_b64`, `provenance`, `verified`, `ingress`, and `hops_left`. Verified
+broadcast files use `bitchat.file.v1:<sender_hex>:<timestamp_ms>:<digest>`,
+where the digest covers the decoded, signed TLV payload. This preserves
+identity across hops, fragments, and compression. Repaired files keep gossip
+provenance. One local handoff says the complete frame set crossed a local
+writer. A recipient observation is a separate test.
+
+### Public text
+
 Request on stdin:
 
 ```json
@@ -141,7 +187,7 @@ original request active. A send that entered the lane carries its message
 | --- | --- |
 | `queued` | admitted to the outbound lane; nothing proved yet |
 | `sent_local` | every frame completed a local write or notify on at least one common link generation; `links` gives the link IDs |
-| `partial` | some frames completed or may have been written, with no common link generation confirmed for all of them; `links_per_frame` shows confirmed local handoffs, and `uncertain` distinguishes frames whose write was left in flight from frames every writer refused |
+| `partial` | some frames completed or may have been written, with no common link generation confirmed for all of them; `links_per_frame` shows confirmed local handoffs; `uncertain` distinguishes an unresolved native attempt from refusal |
 | `uncertain` | shutdown or writer failure prevented a terminal BLE result |
 | `no_link` | no link writer took any frame |
 | `no_radio` | no radio attached at all |
@@ -155,11 +201,14 @@ has a new generation. On Linux, each BlueZ notification socket reports its
 negotiated capacity. BlueZ can share a socket across subscribers and may
 expose only the initial subscriber's address. Each notification carries one
 complete encoded packet or protocol fragment within that socket's capacity.
-A successful write confirms handoff to that socket.
+A successful write confirms handoff to that socket. A second subscriber can
+have a smaller ATT MTU and receive a truncated notification. Verify delivery
+at each subscriber behind a shared socket.
 Public broadcast has no acknowledgment of message reassembly. An expired
 native write deadline retires the central writer with delivery uncertainty.
 The operating system may still finish a write after its host future is
-dropped. Do not automatically resubmit `partial` or `uncertain` sends. An incomplete notification
+dropped. Do not automatically resubmit `partial` or `uncertain` sends.
+An incomplete notification
 stream is retained only while progressing (30 s idle bound). A byte stream
 without an explicit packet boundary cannot reliably distinguish an abandoned
 prefix from the payload of a slowly arriving frame. A failed Windows
@@ -177,9 +226,13 @@ Relaying follows the existing router policy (TTL caps, randomized delay,
 duplicate cancellation). Announces go out on start, on link-up, and every
 15 s. The router accepts broadcast text, announces, leaves, and eligible
 public sync traffic. Private handshakes, directed text, prekey bundles,
-files, and voice are discarded before dispatch. The node asks live neighbors
-for missing public fragments. It serves successfully handed-off local text
-to public sync requesters. Failed and uncertain local sends stay out of the
+and voice are discarded before dispatch. Files are also discarded unless
+`--headless-public-files` is enabled; only eligible signed broadcast files
+from verified senders are accepted. Received file fragments become eligible
+for repair replies only after the reconstructed file passes validation.
+Files received before sender verification can be retried. The node asks
+live neighbors for missing public fragments and serves successfully handed-off
+local messages and eligible file fragments to public sync requesters. Failed and uncertain local sends stay out of the
 sync cache, leaving the next send decision with the parent.
 
 ## Running it

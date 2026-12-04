@@ -4,6 +4,7 @@
 //! instead of after attach timeouts.
 
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 const FILE: &str = "ble-held.txt";
@@ -33,28 +34,122 @@ fn save_to(path: &Path, phones: &[String]) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
     }
-    fs::write(path, phones.join("\n"))
+    let tmp = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
+    let result = (|| {
+        let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        file.write_all(phones.join("\n").as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp, path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
 }
 
-/// The phones recorded at the last exit, forgetting them.
-pub fn take() -> Vec<String> {
-    path().map(|p| take_from(&p)).unwrap_or_default()
+/// Include persisted peers in the same scoped census used for this run.
+pub async fn shutdown(central: &witchat_ble::BleCentral) -> witchat_ble::ShutdownReport {
+    let Some(path) = path() else { return central.shutdown(Vec::new()).await };
+    match load_from(&path) {
+        Ok(phones) => central.shutdown(phones).await,
+        Err(err) => {
+            tracing::warn!(%err, "could not load saved Bluetooth peers for the shutdown census");
+            let mut report = central.shutdown(Vec::new()).await;
+            report.os_held_links_known = false;
+            report
+        }
+    }
 }
 
-fn take_from(path: &Path) -> Vec<String> {
-    let phones = fs::read_to_string(path).unwrap_or_default();
-    let _ = fs::remove_file(path);
-    phones.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).collect()
+/// A partial census can add evidence but cannot erase previous observations.
+pub fn save_report(report: &witchat_ble::ShutdownReport) {
+    let Some(path) = path() else { return };
+    if let Err(err) = save_report_to(&path, report) {
+        tracing::warn!(%err, "could not record Bluetooth connections held at exit");
+    }
 }
 
-/// The recorded phones Windows still reports connected right now.
+fn save_report_to(path: &Path, report: &witchat_ble::ShutdownReport) -> std::io::Result<()> {
+    if report.os_held_links_known {
+        return save_to(path, &report.os_held_links);
+    }
+    let mut phones = match load_from(path) {
+        Ok(phones) => phones,
+        Err(err) if err.kind() == std::io::ErrorKind::InvalidData => {
+            // Preserve the damaged evidence before replacing the active record.
+            if report.os_held_links.is_empty() {
+                return Ok(());
+            }
+            let damaged = fs::read(path)?;
+            fs::write(path.with_extension(format!("{}.damaged", uuid::Uuid::new_v4())), &damaged)?;
+            readable_addresses(&damaged)
+        }
+        Err(err) => return Err(err),
+    };
+    phones.extend(report.os_held_links.iter().cloned());
+    phones.sort_unstable();
+    phones.dedup();
+    save_to(path, &phones)
+}
+
+fn readable_addresses(bytes: &[u8]) -> Vec<String> {
+    bytes
+        .split(|byte| *byte == b'\n')
+        .filter_map(|line| std::str::from_utf8(line).ok())
+        .map(str::trim)
+        .filter(|line| {
+            let mut octets = line.split(':');
+            (0..6).all(|_| {
+                octets.next().is_some_and(|part| part.len() == 2 && part.bytes().all(|byte| byte.is_ascii_hexdigit()))
+            }) && octets.next().is_none()
+        })
+        .map(str::to_string)
+        .collect()
+}
+
+fn load_from(path: &Path) -> std::io::Result<Vec<String>> {
+    match fs::read_to_string(path) {
+        Ok(phones) => Ok(phones.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).collect()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(err) => Err(err),
+    }
+}
+
+/// The recorded phones Windows still reports connected right now. Unknown
+/// observations stay recorded until a later census or successful radio cycle.
 pub async fn still_held() -> Vec<String> {
-    let phones = take();
+    let Some(path) = path() else { return Vec::new() };
+    let phones = match load_from(&path) {
+        Ok(phones) => phones,
+        Err(err) => {
+            tracing::warn!(%err, "could not read recorded Bluetooth connections");
+            return Vec::new();
+        }
+    };
     if phones.is_empty() {
         return phones;
     }
     tokio::task::spawn_blocking(move || {
-        phones.into_iter().filter(|p| witchat_ble::radio::os_connected(p) == Some(true)).collect()
+        let mut held = Vec::new();
+        let mut retained = Vec::new();
+        let original_count = phones.len();
+        for phone in phones {
+            match witchat_ble::radio::os_connected(&phone) {
+                Some(true) => {
+                    held.push(phone.clone());
+                    retained.push(phone);
+                }
+                Some(false) => {}
+                None => retained.push(phone),
+            }
+        }
+        if retained.len() != original_count {
+            if let Err(err) = save_to(&path, &retained) {
+                tracing::warn!(%err, "could not update recorded Bluetooth connections");
+            }
+        }
+        held
     })
     .await
     .unwrap_or_default()
@@ -65,14 +160,48 @@ mod tests {
     use super::*;
 
     #[test]
-    fn held_phones_are_read_once_and_an_empty_save_clears() {
+    fn malformed_record_is_preserved_when_new_held_phones_are_confirmed() {
+        let dir = std::env::temp_dir().join(format!("witchat-ble-held-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(FILE);
+        let original = b"11:22:33:44:55:66\n\xff\n";
+        fs::write(&path, original).unwrap();
+        let mut report = witchat_ble::ShutdownReport {
+            radio_released: false,
+            os_held_links: Vec::new(),
+            os_held_links_known: false,
+        };
+        save_report_to(&path, &report).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), original);
+        report.os_held_links.push("AA:BB:CC:DD:EE:FF".into());
+        save_report_to(&path, &report).unwrap();
+        assert_eq!(load_from(&path).unwrap(), ["11:22:33:44:55:66", "AA:BB:CC:DD:EE:FF"]);
+        let damaged = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .find(|entry| entry.path().extension().is_some_and(|ext| ext == "damaged"))
+            .unwrap();
+        assert_eq!(fs::read(damaged.path()).unwrap(), original);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn incomplete_census_preserves_held_phones_until_confirmed_clear() {
         let dir = std::env::temp_dir().join(format!("witchat-ble-held-{}", std::process::id()));
         let path = dir.join(FILE);
         save_to(&path, &["AA:BB:CC:DD:EE:FF".into(), "11:22:33:44:55:66".into()]).unwrap();
-        assert_eq!(take_from(&path), ["AA:BB:CC:DD:EE:FF", "11:22:33:44:55:66"]);
-        assert!(take_from(&path).is_empty(), "taken once");
-        save_to(&path, &["AA:BB:CC:DD:EE:FF".into()]).unwrap();
-        save_to(&path, &[]).unwrap();
+        let report = witchat_ble::ShutdownReport {
+            radio_released: false,
+            os_held_links: vec!["22:33:44:55:66:77".into()],
+            os_held_links_known: false,
+        };
+        save_report_to(&path, &report).unwrap();
+        assert_eq!(load_from(&path).unwrap(), ["11:22:33:44:55:66", "22:33:44:55:66:77", "AA:BB:CC:DD:EE:FF"]);
+        save_report_to(
+            &path,
+            &witchat_ble::ShutdownReport { radio_released: true, os_held_links: Vec::new(), os_held_links_known: true },
+        )
+        .unwrap();
         assert!(!path.exists());
         save_to(&path, &[]).unwrap();
         let _ = fs::remove_dir_all(&dir);

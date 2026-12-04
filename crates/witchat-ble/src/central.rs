@@ -60,6 +60,13 @@ pub enum BleEvent {
     Report(RadioReport),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScanStatus {
+    Ready,
+    PoweredOff,
+    Failed,
+}
+
 const MAX_LINKS: usize = 8;
 const MAX_INFLIGHT: usize = 3;
 const MAX_CENSUS_PEERS: usize = 64;
@@ -311,7 +318,9 @@ pub struct BleCentral {
     /// Phones that timed out on a connection Windows already held.
     jammed: Mutex<DenialWatch>,
     scan_alive: AtomicBool,
-    scan_status: std::sync::Mutex<Option<(bool, String)>>,
+    // Even epochs allow outbound attachment. Odd epochs mark power-off.
+    radio_epoch: AtomicU64,
+    scan_status: std::sync::Mutex<Option<(ScanStatus, String)>>,
     low_power: AtomicBool,
     /// Set by [`Self::shutdown`]: no more scanning or attaching.
     stopping: AtomicBool,
@@ -372,6 +381,7 @@ impl BleCentral {
             stalls: Mutex::new(DenialWatch::needing(STALLED_PHONES)),
             jammed: Mutex::new(DenialWatch::needing(1)),
             scan_alive: AtomicBool::new(false),
+            radio_epoch: AtomicU64::new(0),
             scan_status: Default::default(),
             low_power: AtomicBool::new(false),
             stopping: AtomicBool::new(false),
@@ -484,24 +494,21 @@ impl BleCentral {
         self.start_scan_now().await.map_err(|e| explain_scan_error(&e))
     }
 
-    fn publish_scan_status(&self, ready: bool, detail: String) {
-        let mut status = self.scan_status.lock().unwrap_or_else(|poison| poison.into_inner());
-        if status.as_ref().is_some_and(|(old_ready, old_detail)| *old_ready == ready && old_detail == &detail) {
+    fn publish_scan_status(&self, state: ScanStatus, detail: String) {
+        let mut status = self.scan_status.lock().unwrap_or_else(|p| p.into_inner());
+        if status.as_ref().is_some_and(|(previous, message)| *previous == state && *message == detail) {
             return;
         }
-        *status = Some((ready, detail.clone()));
-        if ready {
-            info!(%detail, "BLE scan ready");
-        }
-        let _ = self.events.send(BleEvent::Radio { ready, detail });
-    }
-
-    pub fn scan_status(&self) -> Option<(bool, String)> {
-        self.scan_status.lock().unwrap_or_else(|poison| poison.into_inner()).clone()
-    }
-
-    pub async fn writable_links(&self) -> Vec<String> {
-        self.writable_link_snapshot().await.into_iter().map(|(key, _)| key.id).collect()
+        *status = Some((state, detail.clone()));
+        let event = match state {
+            ScanStatus::Ready => {
+                info!(%detail, "BLE scan ready");
+                BleEvent::Radio { ready: true, detail }
+            }
+            ScanStatus::PoweredOff => BleEvent::Radio { ready: false, detail },
+            ScanStatus::Failed => BleEvent::Error(detail),
+        };
+        let _ = self.events.send(event);
     }
 
     /// Capture actual attachment age and writer generation under the same lock.
@@ -549,12 +556,15 @@ impl BleCentral {
                 }
                 self.scan_alive.store(false, Ordering::SeqCst);
                 self.drop_all_links().await;
-                self.publish_scan_status(false, radio_off_hint().into());
+                self.publish_scan_status(ScanStatus::PoweredOff, radio_off_hint().into());
                 tokio::time::sleep(Duration::from_secs(2)).await;
                 delay = Duration::from_millis(400);
                 continue;
             }
 
+            if matches!(state, CentralState::PoweredOn) {
+                self.radio_epoch.fetch_and(!1, Ordering::SeqCst);
+            }
             if scanning {
                 match next_scan_step(self.low_power.load(Ordering::SeqCst), scan_started.elapsed()) {
                     ScanStep::Keep(wait) => tokio::time::sleep(wait).await,
@@ -577,13 +587,13 @@ impl BleCentral {
                     scanning = true;
                     scan_started = Instant::now();
                     delay = Duration::from_millis(400);
-                    self.publish_scan_status(true, "BLE scan started for official service UUID".into());
+                    self.publish_scan_status(ScanStatus::Ready, "BLE scan started for official service UUID".into());
                 }
                 Err(err) => {
                     scanning = false;
                     self.scan_alive.store(false, Ordering::SeqCst);
                     // Scan failure alone does not end an established GATT connection.
-                    self.publish_scan_status(false, explain_scan_error(&err));
+                    self.publish_scan_status(ScanStatus::Failed, explain_scan_error(&err));
                     if !is_retryable_scan_error(&err) {
                         tokio::time::sleep(Duration::from_secs(5)).await;
                     } else {
@@ -600,6 +610,10 @@ impl BleCentral {
             let mut links = self.links.lock().await;
             if self.stopping.load(Ordering::SeqCst) {
                 return;
+            }
+            let epoch = self.radio_epoch.load(Ordering::SeqCst);
+            if epoch & 1 == 0 {
+                self.radio_epoch.store(epoch.wrapping_add(3), Ordering::SeqCst);
             }
             let mut history = self.observed_addresses.lock().await;
             for id in links.keys() {
@@ -654,28 +668,18 @@ impl BleCentral {
                 if self.writers.lock().await.contains(&id) {
                     continue;
                 }
-                // Inbound link ids carry the phone's address, and BlueZ
-                // prefixes acquisition links with "bluez:". The peripheral id
-                // is the address only on Windows, so match the advertised
-                // address to count a live socket writer on every platform.
-                let address = match p.properties().await {
-                    Ok(Some(props)) => Some(props.address.to_string()),
-                    _ => None,
-                };
+                // Peripheral IDs are platform-specific. Match inbound writers
+                // by the phone's Bluetooth address in both backends.
+                let address = p.address().to_string();
                 {
                     // A phone already subscribed to our GATT server carries
                     // traffic both ways on platforms with a per-phone writer.
                     // A shared BlueZ socket does not establish that binding.
                     let links = self.links.lock().await;
-                    let addressed = address.as_deref().is_some_and(|address| {
-                        links.iter().any(|(link_id, link)| {
-                            !link.tx.is_closed()
-                                && link.limit.accepts_announce()
-                                && link_id
-                                    .strip_prefix("in:")
-                                    .map(|rest| rest.strip_prefix("bluez:").unwrap_or(rest))
-                                    .is_some_and(|suffix| suffix.eq_ignore_ascii_case(address))
-                        })
+                    let addressed = links.iter().any(|(link_id, link)| {
+                        !link.tx.is_closed()
+                            && link.limit.accepts_announce()
+                            && link_id.strip_prefix("in:").is_some_and(|suffix| suffix.eq_ignore_ascii_case(&address))
                     });
                     if addressed
                         || links.contains_key(&id)
@@ -800,6 +804,10 @@ impl BleCentral {
     }
 
     async fn attach_inner(&self, peripheral: Peripheral, id: String, name: String) -> Result<(), String> {
+        let epoch = self.radio_epoch.load(Ordering::SeqCst);
+        if epoch & 1 != 0 {
+            return Ok(());
+        }
         let native = AtomicBool::new(false);
         let link = BtleplugGatt::new(peripheral.clone());
         let prepared = until_stopping(&self.stop_signal, attach::prepare_attach(&link, &id, &name, &native)).await;
@@ -807,7 +815,10 @@ impl BleCentral {
         // OS census cannot settle it.
         if native.load(Ordering::SeqCst) {
             self.note_cancelled_attach();
-            return Err(format!("{name}: native attach did not settle"));
+            return Err(match prepared {
+                Some(Err(err)) => err,
+                _ => format!("{name}: native attach did not settle"),
+            });
         }
         let (characteristic, notifications) = match prepared {
             Some(found) => found?,
@@ -830,12 +841,16 @@ impl BleCentral {
             writers: self.writers.clone(),
             shutdown_cleanup_failed: self.shutdown_cleanup_failed.clone(),
             native_operation_unknown: self.native_operation_unknown.clone(),
+            stop: self.stop_signal.subscribe(),
         };
         {
             let mut writers = self.writers.lock().await;
             let mut links = self.links.lock().await;
             if self.stopping.load(Ordering::SeqCst) || self.write_fence.is_closed() {
                 return Err(format!("{name}: shutting down"));
+            }
+            if self.radio_epoch.load(Ordering::SeqCst) != epoch {
+                return Err(format!("{name}: radio power changed during attach"));
             }
             writers.insert(id.clone());
             let tx = writer::spawn(id.clone(), peripheral.clone(), characteristic, limit.clone(), ctx);

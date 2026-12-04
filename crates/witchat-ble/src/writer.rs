@@ -18,7 +18,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::{broadcast, mpsc, Mutex};
+use tokio::sync::{broadcast, mpsc, watch, Mutex};
 use tracing::{debug, info, warn};
 
 /// Frames waiting for one phone. Shallow, so an ack queued behind a file
@@ -40,6 +40,7 @@ pub(crate) struct WriterCtx {
     pub writers: Arc<Mutex<HashSet<String>>>,
     pub shutdown_cleanup_failed: Arc<Mutex<AddressHistory>>,
     pub native_operation_unknown: Arc<AtomicBool>,
+    pub stop: watch::Receiver<bool>,
 }
 
 pub(crate) fn spawn(
@@ -67,7 +68,14 @@ pub(crate) async fn run_link<G: NativeGatt>(
     mut rx: mpsc::Receiver<WriteFrame>,
 ) {
     let mut logged_limit = None;
-    while let Some(frame) = rx.recv().await {
+    let mut stop = ctx.stop.clone();
+    while !*stop.borrow() {
+        let frame = tokio::select! {
+            biased;
+            _ = stop.changed() => None,
+            frame = rx.recv() => frame,
+        };
+        let Some(frame) = frame else { break };
         if frame.abandoned() {
             continue;
         }
@@ -96,13 +104,15 @@ pub(crate) async fn run_link<G: NativeGatt>(
                 && !frame.abandoned()
                 && !ctx.write_fence.is_closed()
         };
+        let mut native_in_progress = false;
         let result = tokio::time::timeout(WRITE_DEADLINE, async {
-            let result = write_frame(&gatt, &characteristic, kind, &frame, may_retry()).await;
+            let result = write_frame(&gatt, &characteristic, kind, &frame, may_retry(), &mut native_in_progress).await;
             if matches!(&result, Err(msg) if is_transient_write_error(msg)) {
                 debug!(%id, "transient GATT write error; retrying once");
                 tokio::time::sleep(Duration::from_millis(150)).await;
                 if may_retry().await {
-                    return write_frame(&gatt, &characteristic, kind, &frame, may_retry()).await;
+                    return write_frame(&gatt, &characteristic, kind, &frame, may_retry(), &mut native_in_progress)
+                        .await;
                 }
             }
             result
@@ -111,8 +121,10 @@ pub(crate) async fn run_link<G: NativeGatt>(
         let Ok(result) = result else {
             // Dropping the future does not settle the OS operation. Retire
             // this generation without trying the same frame in another mode.
-            ctx.native_operation_unknown.store(true, Ordering::SeqCst);
-            warn!(%id, bytes = frame.data.len(), "native GATT write timed out; dropping link");
+            if native_in_progress {
+                ctx.native_operation_unknown.store(true, Ordering::SeqCst);
+            }
+            warn!(%id, bytes = frame.data.len(), native_in_progress, "GATT frame deadline expired; dropping link");
             frame.complete(false);
             drop_dead_link(&id, &current, &ctx).await;
             break;
@@ -160,7 +172,7 @@ pub(crate) async fn run_link<G: NativeGatt>(
         !links.contains_key(&id)
     };
     if needs_disconnect {
-        // Keep ownership until the native connection has been released.
+        // Keep the address reservation until native cleanup returns.
         let result = tokio::time::timeout(crate::central::SHUTDOWN_DISCONNECT, gatt.disconnect()).await;
         let mut failed = ctx.shutdown_cleanup_failed.lock().await;
         match result {
@@ -176,6 +188,7 @@ pub(crate) async fn run_link<G: NativeGatt>(
             }
         }
     }
+    // Attach will not publish a replacement while this reservation exists.
     ctx.writers.lock().await.remove(&id);
     debug!(%id, "link writer stopped");
 }
@@ -206,19 +219,30 @@ async fn write_frame(
     preferred: WriteType,
     frame: &WriteFrame,
     may_retry: impl std::future::Future<Output = bool>,
+    native_in_progress: &mut bool,
 ) -> Result<WriteType, String> {
-    match gatt.write(characteristic, &frame.data, preferred).await {
+    let write = |kind| gatt.write(characteristic, &frame.data, kind);
+    *native_in_progress = true;
+    let result = write(preferred).await;
+    *native_in_progress = false;
+    match result {
         Ok(()) => Ok(preferred),
         Err(err) => {
             // A retired object or closed link needs a fresh attachment.
             if is_stale_object_error(&err) || is_closed_link_error(&err) || !may_retry.await {
                 return Err(err);
             }
-            let other = match preferred {
-                WriteType::WithResponse => WriteType::WithoutResponse,
-                WriteType::WithoutResponse => WriteType::WithResponse,
+            let (other, capability) = match preferred {
+                WriteType::WithResponse => (WriteType::WithoutResponse, CharPropFlags::WRITE_WITHOUT_RESPONSE),
+                WriteType::WithoutResponse => (WriteType::WithResponse, CharPropFlags::WRITE),
             };
-            match gatt.write(characteristic, &frame.data, other).await {
+            if !characteristic.properties.contains(capability) {
+                return Err(err);
+            }
+            *native_in_progress = true;
+            let alternate = write(other).await;
+            *native_in_progress = false;
+            match alternate {
                 Ok(()) => Ok(other),
                 Err(alternate) if is_stale_object_error(&alternate) || is_closed_link_error(&alternate) => {
                     Err(alternate)
@@ -271,7 +295,7 @@ mod tests {
         Characteristic {
             uuid: CHARACTERISTIC_UUID,
             service_uuid: SERVICE_UUID_MAINNET,
-            properties: CharPropFlags::WRITE_WITHOUT_RESPONSE | CharPropFlags::NOTIFY,
+            properties: CharPropFlags::WRITE | CharPropFlags::WRITE_WITHOUT_RESPONSE | CharPropFlags::NOTIFY,
             descriptors: Default::default(),
         }
     }
@@ -353,11 +377,13 @@ mod tests {
         ctx: WriterCtx,
         limit: Arc<LinkLimit>,
         events: broadcast::Receiver<BleEvent>,
+        stop: watch::Sender<bool>,
     }
 
     impl Harness {
         fn new() -> Self {
             let (events, _) = broadcast::channel(64);
+            let (stop, stop_rx) = watch::channel(false);
             let ctx = WriterCtx {
                 links: Arc::new(Mutex::new(HashMap::new())),
                 backoff: Arc::new(Mutex::new(AttachBackoff::default())),
@@ -366,8 +392,9 @@ mod tests {
                 writers: Arc::new(Mutex::new(HashSet::new())),
                 shutdown_cleanup_failed: Default::default(),
                 native_operation_unknown: Default::default(),
+                stop: stop_rx,
             };
-            Self { ctx, limit: Arc::new(LinkLimit::unknown()), events: events.subscribe() }
+            Self { ctx, limit: Arc::new(LinkLimit::unknown()), events: events.subscribe(), stop }
         }
 
         async fn run(&self, id: &str, gatt: FakeGatt) -> mpsc::Sender<WriteFrame> {
@@ -421,6 +448,20 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn shutdown_wakes_an_idle_writer_with_a_retained_sender() {
+        let h = Harness::new();
+        let gatt = FakeGatt::new(Vec::new());
+        let sender = h.run("AA:BB", gatt.clone()).await;
+
+        h.ctx.write_fence.close();
+        h.stop.send_replace(true);
+
+        h.writer_exited().await;
+        assert!(sender.is_closed());
+        assert_eq!(gatt.calls(), (0, 1));
+    }
+
+    #[tokio::test]
     async fn a_stalled_native_write_retires_its_writer_without_replaying() {
         let mut h = Harness::new();
         let mut gatt = FakeGatt::new(Vec::new());
@@ -449,18 +490,46 @@ mod tests {
             }
             let gatt = FakeGatt::new(writes);
             let frame = WriteFrame::untracked(vec![1]);
-            let result =
-                write_frame(&gatt, &characteristic(), WriteType::WithoutResponse, &frame, async { owns_link }).await;
+            let result = write_frame(
+                &gatt,
+                &characteristic(),
+                WriteType::WithoutResponse,
+                &frame,
+                async { owns_link },
+                &mut false,
+            )
+            .await;
             assert_eq!(result.is_ok(), owns_link);
             assert_eq!(gatt.calls().0, 1 + u32::from(owns_link));
         }
     }
 
     #[tokio::test]
+    async fn deadline_while_waiting_for_local_retry_permission_leaves_native_settled() {
+        let gatt = FakeGatt::new(vec![Err("write refused".into())]);
+        let frame = WriteFrame::untracked(vec![1]);
+        let mut active = false;
+        let characteristic = characteristic();
+        let attempt = write_frame(
+            &gatt,
+            &characteristic,
+            WriteType::WithoutResponse,
+            &frame,
+            std::future::pending(),
+            &mut active,
+        );
+
+        assert!(tokio::time::timeout(Duration::ZERO, attempt).await.is_err());
+        assert!(!active);
+        assert_eq!(gatt.calls().0, 1);
+    }
+
+    #[tokio::test]
     async fn alternate_write_reports_successful_mode() {
         let gatt = FakeGatt::new(vec![Err("write refused".into()), Ok(())]);
         let frame = WriteFrame::untracked(vec![1]);
-        let result = write_frame(&gatt, &characteristic(), WriteType::WithResponse, &frame, async { true }).await;
+        let result =
+            write_frame(&gatt, &characteristic(), WriteType::WithResponse, &frame, async { true }, &mut false).await;
         assert_eq!(result, Ok(WriteType::WithoutResponse));
     }
 

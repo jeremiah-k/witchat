@@ -63,7 +63,7 @@ pub fn is_stale_object_error(err: &str) -> bool {
     if e.contains("characteristic") && e.contains("missing after rediscovery") {
         return true;
     }
-    if e.contains("service with uuid") && e.contains("not found") {
+    if (e.contains("service with uuid") || e.contains("characteristic with uuid")) && e.contains("not found") {
         return true;
     }
     e.contains("the os retired the gatt objects behind this link")
@@ -126,6 +126,7 @@ mod tests {
         assert!(is_stale_object_error("characteristic a1b2c3d4-e5f6-4a5b-8c9d-0e1f2a3b4c5d missing after rediscovery"));
         // btleplug answering a write on a service the OS already tore down.
         assert!(is_stale_object_error("Service with UUID f47b5e2d-4a9e-4c5a-9b3f-8e1d2c3a4b5c not found."));
+        assert!(is_stale_object_error("Characteristic with UUID f47b5e2d-4a9e-4c5a-9b3f-8e1d2c3a4b5c not found."));
         // resolve_and_retry's terminal verdict after the recovery budget.
         assert!(is_stale_object_error("the OS retired the GATT objects behind this link"));
     }

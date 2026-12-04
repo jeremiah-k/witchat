@@ -159,15 +159,16 @@ async fn recheck_characteristic(
     if native.load(Ordering::SeqCst) {
         return Err(format!("{name}: native probe did not settle"));
     }
-    if matches!(&probe, Probe::Missing(d) if d == gatt_probe::NO_SERVICE || d == gatt_probe::NO_CHARACTERISTIC) {
+    if !matches!(probe, Probe::Ready | Probe::Unreachable(_)) {
         let testnet = probe_within(id, SERVICE_UUID_TESTNET, native).await;
         // Keep the mainnet diagnostic unless testnet supplies better evidence.
         if native.load(Ordering::SeqCst) {
             return Err(format!("{name}: native probe did not settle"));
         }
-        if (!matches!(&testnet, Probe::Unknown)
-            && !matches!(&testnet, Probe::Missing(d) if d == gatt_probe::NO_SERVICE || d == gatt_probe::NO_CHARACTERISTIC))
-            || matches!(&probe, Probe::Missing(d) if d == gatt_probe::NO_SERVICE)
+        if matches!(testnet, Probe::Ready | Probe::Unreachable(_))
+            || (matches!(&testnet, Probe::Missing(d) if d != gatt_probe::NO_SERVICE)
+                && (matches!(&probe, Probe::Unknown)
+                    || matches!(&probe, Probe::Missing(d) if d == gatt_probe::NO_SERVICE)))
         {
             probe = testnet;
         }

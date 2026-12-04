@@ -10,6 +10,7 @@ use uuid::Uuid;
 
 /// [`Probe::Missing`] detail when the device has no bitchat service at all.
 pub(crate) const NO_SERVICE: &str = "no bitchat service in the GATT database";
+#[cfg(windows)]
 pub(crate) const NO_CHARACTERISTIC: &str = "bitchat service without its characteristic";
 /// In a [`Probe`] detail when the phone (or Windows) refused the query.
 pub(crate) const ACCESS_DENIED: &str = "access denied";

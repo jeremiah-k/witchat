@@ -57,7 +57,7 @@ impl WriteFence {
         self.state.lock().unwrap_or_else(|p| p.into_inner()).0 = true;
     }
 
-    /// Only one headless shutdown owner waits. The caller owns its deadline.
+    /// The caller owns its shutdown deadline.
     pub async fn wait_settled(&self) {
         loop {
             let notified = self.settled.notified();
@@ -76,7 +76,7 @@ impl Drop for WritePermit<'_> {
         let mut state = self.0.state.lock().unwrap_or_else(|p| p.into_inner());
         state.1 -= 1;
         if state.0 && state.1 == 0 {
-            self.0.settled.notify_one();
+            self.0.settled.notify_waiters();
         }
     }
 }
@@ -93,6 +93,23 @@ mod tests {
         drop(receipt);
         assert!(frame.abandoned());
         assert!(!WriteFrame::untracked(vec![1]).abandoned());
+    }
+
+    #[tokio::test]
+    async fn the_last_write_wakes_every_shutdown_waiter() {
+        let fence = WriteFence::default();
+        let permit = fence.enter().unwrap();
+        fence.close();
+        let first = fence.wait_settled();
+        let second = fence.wait_settled();
+        tokio::pin!(first, second);
+        assert!(futures::poll!(&mut first).is_pending());
+        assert!(futures::poll!(&mut second).is_pending());
+
+        drop(permit);
+
+        assert!(futures::poll!(&mut first).is_ready());
+        assert!(futures::poll!(&mut second).is_ready());
     }
 
     #[tokio::test]

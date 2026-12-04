@@ -150,7 +150,7 @@ impl App {
                 // on click until a user-facing auto-play on/off setting exists.
                 return self.on_line(line, Some(Media::load(path, kind)));
             }
-            UiEvent::Progress { id, percent } => self.inbox.set_sending(id, percent),
+            UiEvent::FileSend { id, status } => self.inbox.set_file_send(id, status),
             UiEvent::Talking { id, on, public } => {
                 let talking = if public { &mut self.mesh_talking } else { &mut self.talking };
                 if on {

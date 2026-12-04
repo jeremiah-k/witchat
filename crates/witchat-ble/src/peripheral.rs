@@ -478,18 +478,17 @@ mod server {
                         }
                         ctx.observed_addresses.blocking_lock().observe(&from);
                         let sessions = ctx.subscriber_sessions.lock().unwrap_or_else(|p| p.into_inner());
-                        let generation =
-                            sessions.get(&from).filter(|owner| **owner == session).and_then(|_| links.get(&from)).map(
-                                |link| {
-                                    link.touch();
-                                    link.generation()
-                                },
-                            );
+                        let owner =
+                            sessions.get(&from).filter(|owner| **owner == session).and_then(|_| links.get(&from));
+                        let generation = owner.map(Link::generation);
                         let mut streams = ctx.assemblers.lock().unwrap_or_else(|p| p.into_inner());
                         let now = Instant::now();
                         streams.retain(|(_, _, seen, _)| now.duration_since(*seen) < STREAM_TIMEOUT);
                         let existing = streams.iter().position(|(id, owner, _, _)| *id == from && *owner == session);
                         let (frames, retained) = if let Some(index) = existing {
+                            if with_response {
+                                request.Respond()?;
+                            }
                             let (_, _, seen, stream) = &mut streams[index];
                             *seen = now;
                             let frames = stream.append(&data).frames;
@@ -500,18 +499,22 @@ mod server {
                         } else {
                             let mut stream = NotificationStreamAssembler::new();
                             let frames = stream.append(&data).frames;
-                            let retained = if !stream.is_pending() {
-                                true
-                            } else if streams.len() < STREAM_CAPACITY {
-                                streams.push((from.clone(), session.clone(), now, stream));
-                                true
-                            } else {
-                                false
-                            };
+                            let retained = !stream.is_pending() || streams.len() < STREAM_CAPACITY;
+                            if retained {
+                                if with_response {
+                                    request.Respond()?;
+                                }
+                                if stream.is_pending() {
+                                    streams.push((from.clone(), session.clone(), now, stream));
+                                }
+                            }
                             (frames, retained)
                         };
                         // Publish under the links lock shared by begin_shutdown.
                         if retained {
+                            if let Some(owner) = owner {
+                                owner.touch();
+                            }
                             if !frames.is_empty() && generation.is_none() && sessions.get(&from) == Some(&session) {
                                 ctx.resumed_sessions
                                     .lock()
@@ -524,16 +527,18 @@ mod server {
                                         .is_some_and(|packet| packet.is_direct_announce() && packet.signature.is_some())
                                 {
                                     let mut pending = ctx.pending_announces.lock().unwrap_or_else(|p| p.into_inner());
-                                    pending.retain(|announce| announce.id != from || announce.session != session);
-                                    if pending.len() == STREAM_CAPACITY {
-                                        pending.remove(0);
+                                    if pending.len() < STREAM_CAPACITY
+                                        && !pending.iter().any(|announce| {
+                                            announce.id == from && announce.session == session && announce.data == data
+                                        })
+                                    {
+                                        pending.push(PendingAnnounce {
+                                            id: from.clone(),
+                                            session: session.clone(),
+                                            seen: now,
+                                            data: data.clone(),
+                                        });
                                     }
-                                    pending.push(PendingAnnounce {
-                                        id: from.clone(),
-                                        session: session.clone(),
-                                        seen: now,
-                                        data: data.clone(),
-                                    });
                                 }
                                 debug!(%from, bytes = data.len(), "frame from inbound link");
                                 let _ = ctx.events.send(BleEvent::Frame { from: from.clone(), generation, data });
@@ -549,12 +554,8 @@ mod server {
                     if !known && sender.as_ref().is_some() {
                         ctx.refresh_needed.store(true, Ordering::Release);
                     }
-                    if with_response {
-                        if retained {
-                            request.Respond()?;
-                        } else {
-                            request.RespondWithProtocolError(0x11)?; // Insufficient Resources
-                        }
+                    if with_response && !retained {
+                        request.RespondWithProtocolError(0x11)?; // Insufficient Resources
                     }
                     Ok(())
                 })();
@@ -666,11 +667,9 @@ mod server {
             links.insert(id.clone(), link);
             info!(%id, "phone subscribed to our GATT server");
             let _ = ctx.events.send(BleEvent::Connected { name: id.clone(), id: id.clone(), generation });
-            if let Some(index) = pending.iter().position(|announce| announce.id == id && announce.session == session) {
-                let announce = pending.remove(index);
-                let _ = ctx
-                    .events
-                    .send(BleEvent::BindAnnounce { link: crate::LinkKey { id, generation }, data: announce.data });
+            for announce in pending.extract_if(.., |announce| announce.id == id && announce.session == session) {
+                let link = crate::LinkKey { id: id.clone(), generation };
+                let _ = ctx.events.send(BleEvent::BindAnnounce { link, data: announce.data });
             }
         }
         Ok(())
@@ -714,10 +713,12 @@ mod server {
                     frame.complete(false);
                     break;
                 };
-                if !ctx.links.blocking_lock().get(&id).is_some_and(|link| link.is_writer(&current)) {
+                let activity =
+                    ctx.links.blocking_lock().get(&id).filter(|link| link.is_writer(&current)).map(Link::activity);
+                let Some(activity) = activity else {
                     frame.complete(false);
                     break;
-                }
+                };
                 // Android parses each notification as one complete packet.
                 // Recheck the live capacity because WinRT can change it after planning.
                 let max = client.MaxNotificationSize().map(usize::from).unwrap_or(20);
@@ -744,13 +745,14 @@ mod server {
                     // Never append later frames to a failed writer. Retry
                     // with a fresh generation after a bounded delay.
                     let mut links = ctx.links.blocking_lock();
-                    if links.get(&id).is_some_and(|link| link.is_writer(&current)) {
+                    if let Some(link) = links.get(&id).filter(|link| link.is_writer(&current)) {
+                        let resumed = link.activity() != activity;
                         links.remove(&id);
                         ctx.failed_notifiers
                             .lock()
                             .unwrap_or_else(|p| p.into_inner())
-                            .insert(id.clone(), (!unreachable).then(|| Instant::now() + REFRESH_INTERVAL));
-                        if !unreachable {
+                            .insert(id.clone(), (!unreachable || resumed).then(|| Instant::now() + REFRESH_INTERVAL));
+                        if !unreachable || resumed {
                             ctx.refresh_needed.store(true, Ordering::Release);
                         }
                         let _ = ctx.events.send(BleEvent::Disconnected(id.clone()));

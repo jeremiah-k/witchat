@@ -599,7 +599,14 @@ mod server {
                 })
                 .await
                 .unwrap();
-                assert_eq!(result.await.unwrap(), if size == 44 { crate::write_frame::WriteResult::HandedOff } else { crate::write_frame::WriteResult::Refused });
+                assert_eq!(
+                    result.await.unwrap(),
+                    if size == 44 {
+                        crate::write_frame::WriteResult::HandedOff
+                    } else {
+                        crate::write_frame::WriteResult::Refused
+                    }
+                );
             }
             assert_eq!(writes, vec![vec![1; 44]]);
         }

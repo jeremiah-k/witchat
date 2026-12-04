@@ -94,14 +94,15 @@ fn save_report_to(path: &Path, report: &witchat_ble::ShutdownReport) -> std::io:
 }
 
 fn readable_addresses(bytes: &[u8]) -> Vec<String> {
-    bytes.split(|byte| *byte == b'\n')
+    bytes
+        .split(|byte| *byte == b'\n')
         .filter_map(|line| std::str::from_utf8(line).ok())
         .map(str::trim)
         .filter(|line| {
             let mut octets = line.split(':');
-            (0..6).all(|_| octets.next().is_some_and(|part| {
-                part.len() == 2 && part.bytes().all(|byte| byte.is_ascii_hexdigit())
-            })) && octets.next().is_none()
+            (0..6).all(|_| {
+                octets.next().is_some_and(|part| part.len() == 2 && part.bytes().all(|byte| byte.is_ascii_hexdigit()))
+            }) && octets.next().is_none()
         })
         .map(str::to_string)
         .collect()

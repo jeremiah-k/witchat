@@ -691,9 +691,7 @@ impl BleCentral {
                     return Ok(());
                 }
                 let id = p.id().to_string();
-                if self.writers.lock().await.contains(&id)
-                    || self.unsettled_addresses.lock().await.blocks_attach(&id)
-                {
+                if self.writers.lock().await.contains(&id) || self.unsettled_addresses.lock().await.blocks_attach(&id) {
                     continue;
                 }
                 // Peripheral IDs are platform-specific. Match inbound writers

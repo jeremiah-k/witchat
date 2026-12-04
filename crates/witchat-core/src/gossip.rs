@@ -187,10 +187,16 @@ impl Gossip {
         usable: impl Fn(&Packet) -> bool,
     ) -> RequestSync {
         self.prune(now_ms);
-        let mut held: Vec<&Packet> = self.fragments.iter().map(|(_, p)| p)
-            .filter(|p| usable(p) && ids.as_ref().is_none_or(|ids| {
-                p.payload.get(..8).is_some_and(|stream| ids.iter().any(|id| id[..] == *stream))
-            }))
+        let mut held: Vec<&Packet> = self
+            .fragments
+            .iter()
+            .map(|(_, p)| p)
+            .filter(|p| {
+                usable(p)
+                    && ids.as_ref().is_none_or(|ids| {
+                        p.payload.get(..8).is_some_and(|stream| ids.iter().any(|id| id[..] == *stream))
+                    })
+            })
             .collect();
         held.sort_by_key(|p| (std::cmp::Reverse(p.timestamp), gcs::packet_id(p)));
         RequestSync { fragment_ids: ids, ..request_with_budget(&held, fragment_types(), false, 1024) }

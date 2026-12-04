@@ -19,6 +19,11 @@ Witchat sends each WinRT notification as one Bitchat packet or protocol fragment
 The central reassembles incoming notifications that carry part of a packet.
 Witchat plans around the subscriber's current capacity and rechecks it before
 the write. Use `--no-advertise` to qualify the central path by itself.
+A stale GATT object retires the whole writer generation; a replacement must
+connect, discover and subscribe again. A timed-out native operation does not
+establish that Windows cancelled it. An incomplete shutdown census preserves
+previously recorded connection evidence. After an identity wipe, reconnect
+BLE peers before relying on new directed bindings.
 
 ## cargo not recognized
 

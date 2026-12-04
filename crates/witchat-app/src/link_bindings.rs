@@ -197,6 +197,7 @@ mod tests {
         assert_eq!(bindings.bind("ZZ", "p1"), ["AA"]);
         assert!(!bindings.observe(&newer, t0 + Duration::from_secs(10)));
         assert_eq!(bindings.peer_of("ZZ"), Some("p1"));
+        assert_eq!(bindings.views().iter().find(|view| view.id == "ZZ").unwrap().up_at, t0 + Duration::from_secs(1));
         assert!(bindings.observe(&witchat_ble::LinkKey { generation: 3, ..newer }, t0 + Duration::from_secs(2)));
         assert_eq!(bindings.peer_of("ZZ"), None);
     }

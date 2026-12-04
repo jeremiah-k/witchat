@@ -305,14 +305,14 @@ impl<S: FrameSink> Outbound<S> {
         let large = packet.encode(false).is_some_and(|b| b.len() > BULK_BYTES);
         let lane = if progress.is_some() || large { bulk } else { urgent };
         let job = Job {
-                packet: packet.clone(),
-                plan: Plan::default(),
-                routing: Some(routing),
-                spool,
-                retry_deadline: since.map(|at| at + crate::relay_spool::WINDOW),
-                report,
-                progress,
-            };
+            packet: packet.clone(),
+            plan: Plan::default(),
+            routing: Some(routing),
+            spool,
+            retry_deadline: since.map(|at| at + crate::relay_spool::WINDOW),
+            report,
+            progress,
+        };
         let _ = lane.send(job);
     }
 }
@@ -355,8 +355,15 @@ struct Transfer {
 impl Transfer {
     fn new(job: Job) -> Self {
         Self {
-            job, frames: None, targets: None, next: 0, delivered: 0,
-            accepted_frames: 0, uncertain: false, reported_step: 0, started: Instant::now(),
+            job,
+            frames: None,
+            targets: None,
+            next: 0,
+            delivered: 0,
+            accepted_frames: 0,
+            uncertain: false,
+            reported_step: 0,
+            started: Instant::now(),
         }
     }
 }
@@ -756,6 +763,25 @@ mod tests {
         bindings.bind("known", "0202020202020202");
         let mut routing = Routing { links: Arc::new(Mutex::new(bindings)), ingress: None };
         assert_eq!(routing.plan(&packet, Some(&targets), &[]).skip, ["new"]);
+    }
+
+    #[test]
+    fn stale_snapshot_does_not_turn_a_known_recipient_into_an_unknown_one() {
+        let mut packet = packet(MessageType::NoiseEncrypted, 80);
+        packet.recipient_id = Some([2; 8]);
+        let targets = ["known", "other"].map(|id| LinkTarget {
+            key: LinkKey { id: id.into(), generation: 1 },
+            write_limit: Some(244),
+            packet_capacity: None,
+        });
+        let mut bindings = LinkBindings::default();
+        let current = LinkKey { generation: 2, ..targets[0].key.clone() };
+        bindings.observe(&current, Instant::now());
+        bindings.bind_current(&current.id, current.generation, "0202020202020202");
+        let mut routing = Routing { links: Arc::new(Mutex::new(bindings)), ingress: None };
+        let (_, selected, spool) = plan_frames(&packet, targets.to_vec(), &Plan::default(), Some(&mut routing));
+        assert!(selected.is_empty());
+        assert!(spool);
     }
 
     #[test]

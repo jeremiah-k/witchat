@@ -144,6 +144,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn malformed_record_is_preserved_when_new_held_phones_are_confirmed() {
+        let dir = std::env::temp_dir().join(format!("witchat-ble-held-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(FILE);
+        fs::write(&path, [0xff]).unwrap();
+        let mut report = witchat_ble::ShutdownReport {
+            radio_released: false,
+            os_held_links: Vec::new(),
+            os_held_links_known: false,
+        };
+        save_report_to(&path, &report).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), [0xff]);
+        report.os_held_links.push("AA:BB:CC:DD:EE:FF".into());
+        save_report_to(&path, &report).unwrap();
+        assert_eq!(load_from(&path).unwrap(), ["AA:BB:CC:DD:EE:FF"]);
+        let damaged = fs::read_dir(&dir).unwrap().flatten().find(|entry| entry.path().extension().is_some_and(|ext| ext == "damaged")).unwrap();
+        assert_eq!(fs::read(damaged.path()).unwrap(), [0xff]);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn incomplete_census_preserves_held_phones_until_confirmed_clear() {
         let dir = std::env::temp_dir().join(format!("witchat-ble-held-{}", std::process::id()));
         let path = dir.join(FILE);

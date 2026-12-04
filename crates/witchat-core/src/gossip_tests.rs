@@ -137,6 +137,26 @@ fn public_router_accepts_a_sync_request_addressed_to_broadcast() {
 }
 
 #[test]
+fn desktop_router_answers_a_sync_request_addressed_to_broadcast() {
+    let mut holder = MeshRouter::new(Identity::generate("holder"));
+    let alice = MeshRouter::new(Identity::generate("alice"));
+    let asker = MeshRouter::new(Identity::generate("asker"));
+    holder.remember_public(&message(&alice, "visible to everyone", now_millis()));
+    let data = (0..400).map(|i| (i % 251) as u8).collect();
+    let req = RequestSync { types: Some(PUBLIC_MESSAGES), data, ..RequestSync::empty_ask() };
+    let ask =
+        Packet::new(MessageType::RequestSync as u8, asker.identity.sender_id(), req.encode()).with_recipient([0xff; 8]);
+    let frames = crate::router::frames_for_link(&ask, Some(100));
+    assert!(frames.len() > 1);
+    let mut replies = Vec::new();
+    for frame in frames {
+        replies.extend(holder.ingest(&frame).outbox);
+    }
+    assert_eq!(holder.sync_stats().answered, 1, "a broadcast sync request is answered");
+    assert!(replies.iter().any(|p| p.type_id == MessageType::Message as u8), "the held message is answered");
+}
+
+#[test]
 fn public_router_still_rejects_a_sync_request_addressed_to_another_peer() {
     let mut holder = MeshRouter::new_public(Identity::generate("holder"));
     let asker = MeshRouter::new(Identity::generate("asker"));

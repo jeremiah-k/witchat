@@ -203,9 +203,9 @@ impl Routing {
         if let (Some(targets), Some(recipient)) = (targets, fanout::recipient(packet)) {
             let bound = observed.iter().filter(|view| view.peer == Some(recipient.as_str()));
             if bound.clone().next().is_some()
-                && !bound.clone().any(|view| {
-                    targets.iter().any(|target| links.key(view.id).as_ref() == Some(&target.key))
-                })
+                && !bound
+                    .clone()
+                    .any(|view| targets.iter().any(|target| links.key(view.id).as_ref() == Some(&target.key)))
             {
                 return Plan {
                     skip: targets.iter().map(|target| target.key.id.clone()).collect(),

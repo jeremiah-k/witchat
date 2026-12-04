@@ -170,7 +170,11 @@ impl FragmentAssembler {
     }
 
     pub fn ingest_observed_from(
-        &mut self, sender: [u8; 8], fragment: Fragment, broadcast: bool, replay: bool,
+        &mut self,
+        sender: [u8; 8],
+        fragment: Fragment,
+        broadcast: bool,
+        replay: bool,
     ) -> Option<(Packet, bool)> {
         self.ingest_with_repair(sender, fragment, broadcast, replay).map(|(packet, history, _)| (packet, history))
     }

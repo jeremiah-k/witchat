@@ -124,7 +124,7 @@ fn print_event(event: &UiEvent) {
             let flag = if line.is_private { "DM" } else { "#" };
             println!("[{flag}] {}: {}", line.from, line.content);
         }
-        UiEvent::Progress { id, percent } => println!("* sending {id}: {percent}%"),
+        UiEvent::FileSend { id, status } => println!("* file {id}: {status}"),
         UiEvent::Talking { id, on, public } => {
             let place = if *public { " in #mesh" } else { "" };
             println!("* {id} {}{place}", if *on { "is talking (live)" } else { "stopped talking" })

@@ -1,7 +1,12 @@
 use super::*;
+use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use rand::Rng;
-use witchat_core::router::PublicMessageEvidence;
-use witchat_core::{relay_policy, ChatLine, MeshEvent};
+use witchat_core::router::{PublicFileEvidence, PublicMessageEvidence};
+use witchat_core::{
+    relay_policy, safe_public_filename, ChatLine, IncomingFile, MeshEvent, PUBLIC_FILE_MAX_BYTES,
+    PUBLIC_FILE_MIME_BYTES,
+};
+use witchat_protocol::{FilePacket, MediaKind};
 
 impl<S: HeadlessRadio> Node<S> {
     pub(super) fn emit(&self, mut value: Value) {
@@ -257,10 +262,18 @@ impl<S: HeadlessRadio> Node<S> {
             self.schedule_relay(relay, from, generation);
         }
         for event in ingest.events {
-            if let MeshEvent::PublicMessage(line) = event {
-                if let Some(evidence) = ingest.public_message.take() {
-                    self.emit_message(line, evidence, from);
+            match event {
+                MeshEvent::PublicMessage(line) => {
+                    if let Some(evidence) = ingest.public_message.take() {
+                        self.emit_message(line, evidence, from);
+                    }
                 }
+                MeshEvent::FileReceived(file) => {
+                    if let Some(evidence) = ingest.public_file.take() {
+                        self.emit_file(file, evidence, from);
+                    }
+                }
+                _ => {}
             }
         }
     }
@@ -317,20 +330,27 @@ impl<S: HeadlessRadio> Node<S> {
         }
     }
 
-    fn emit_message(&mut self, line: ChatLine, evidence: PublicMessageEvidence, ingress: &str) {
-        let Some(peer) = line.peer_id else { return };
-        let key = message_key(&peer.hex, line.timestamp_ms, &line.content);
-        if !self.seen_messages.insert(key.clone()) {
+    fn first_inbound_key(&mut self, key: &str) -> bool {
+        if !self.seen_messages.insert(key.to_owned()) {
             self.stats.dedup_drops += 1;
-            return;
+            return false;
         }
-        self.message_order.push_back(key.clone());
+        self.message_order.push_back(key.to_owned());
         if self.message_order.len() > MAX_MESSAGE_KEYS {
             if let Some(oldest) = self.message_order.pop_front() {
                 self.seen_messages.remove(&oldest);
             }
         }
         self.stats.messages_in += 1;
+        true
+    }
+
+    fn emit_message(&mut self, line: ChatLine, evidence: PublicMessageEvidence, ingress: &str) {
+        let Some(peer) = line.peer_id else { return };
+        let key = message_key(&peer.hex, line.timestamp_ms, &line.content);
+        if !self.first_inbound_key(&key) {
+            return;
+        }
         self.emit(json!({
             "type": "message",
             "key": key,
@@ -340,6 +360,28 @@ impl<S: HeadlessRadio> Node<S> {
             "text": line.content,
             "provenance": if evidence.gossip { "gossip" } else { "live" },
             "verified": evidence.verified,
+            "ingress": ingress,
+            "hops_left": evidence.ttl,
+        }));
+    }
+
+    fn emit_file(&mut self, file: IncomingFile, evidence: PublicFileEvidence, ingress: &str) {
+        let key = file_key(&file.peer_id.hex, file.timestamp_ms, &evidence.payload_digest);
+        if !self.first_inbound_key(&key) {
+            return;
+        }
+        self.emit(json!({
+            "type": "file",
+            "key": key,
+            "peer_id": file.peer_id.hex,
+            "display_name": file.from,
+            "timestamp_ms": file.timestamp_ms,
+            "kind": match file.kind { MediaKind::Image => "image", MediaKind::Audio => "audio", MediaKind::File => "file" },
+            "filename": file.name,
+            "mime_type": file.mime,
+            "data_b64": B64.encode(&file.content),
+            "provenance": if evidence.gossip { "gossip" } else { "live" },
+            "verified": true,
             "ingress": ingress,
             "hops_left": evidence.ttl,
         }));
@@ -368,6 +410,7 @@ impl<S: HeadlessRadio> Node<S> {
         }
         match value.get("type").and_then(Value::as_str).unwrap_or("") {
             "send_public" => self.send_public(request_id, &value),
+            "send_public_file" if self.public_files => self.send_public_file(request_id, &value),
             "radio_state" => self.radio_state(),
             "shutdown" => self.shutdown = Some(ShutdownReason::Requested),
             other => self.error(request_id.as_deref(), &format!("unknown type {other:?}")),
@@ -379,9 +422,7 @@ impl<S: HeadlessRadio> Node<S> {
             self.error(None, "send_public requires a string request_id");
             return;
         };
-        if self.pending_sends.contains_key(&request_id) {
-            self.stats.sends_refused += 1;
-            self.error(Some(&request_id), "request_id is already in flight");
+        if !self.new_send_id(&request_id) {
             return;
         }
         let Some(text) = value.get("text").and_then(Value::as_str) else {
@@ -398,9 +439,7 @@ impl<S: HeadlessRadio> Node<S> {
             self.send_result(&request_id, "too_large", None, None, json!({"detail": "text too long"}));
             return;
         }
-        if self.pending_sends.len() >= MAX_INFLIGHT_SENDS {
-            self.stats.sends_refused += 1;
-            self.send_result(&request_id, "overflow", None, None, json!({"detail": "too many sends in flight"}));
+        if !self.has_send_slot(&request_id) {
             return;
         }
         let Some(timestamp) = self.next_public_timestamp() else {
@@ -412,6 +451,59 @@ impl<S: HeadlessRadio> Node<S> {
             return;
         };
         let key = message_key(&hexutil::encode(&packet.sender_id), packet.timestamp, text);
+        self.queue_public(request_id, packet, key);
+    }
+
+    fn send_public_file(&mut self, request_id: Option<String>, value: &Value) {
+        let Some(request_id) = request_id else {
+            self.error(None, "send_public_file requires a string request_id");
+            return;
+        };
+        if !self.new_send_id(&request_id) {
+            return;
+        }
+        let file = match decode_public_file(value) {
+            Ok(file) => file,
+            Err((state, detail)) => {
+                self.stats.sends_refused += 1;
+                self.send_result(&request_id, state, None, None, json!({"detail": detail}));
+                return;
+            }
+        };
+        if !self.has_send_slot(&request_id) {
+            return;
+        }
+        let Some(timestamp) = self.next_public_timestamp() else {
+            self.error(Some(&request_id), "no fresh send timestamp available");
+            return;
+        };
+        let Some(packet) = self.router.build_public_file_at(&file, timestamp) else {
+            self.error(Some(&request_id), "could not build the public file packet");
+            return;
+        };
+        let key = file_key(&hexutil::encode(&packet.sender_id), packet.timestamp, &Sha256::digest(&packet.payload));
+        self.queue_public(request_id, packet, key);
+    }
+
+    fn new_send_id(&mut self, request_id: &str) -> bool {
+        if self.pending_sends.contains_key(request_id) {
+            self.stats.sends_refused += 1;
+            self.error(Some(request_id), "request_id is already in flight");
+            return false;
+        }
+        true
+    }
+
+    fn has_send_slot(&mut self, request_id: &str) -> bool {
+        if self.pending_sends.len() >= MAX_INFLIGHT_SENDS {
+            self.stats.sends_refused += 1;
+            self.send_result(request_id, "overflow", None, None, json!({"detail": "too many sends in flight"}));
+            return false;
+        }
+        true
+    }
+
+    fn queue_public(&mut self, request_id: String, packet: Packet, key: String) {
         let admission = self.evt_tx.admit(|| {
             let queued = self.out.send_tracked(&packet);
             let line = match &queued {
@@ -438,7 +530,7 @@ impl<S: HeadlessRadio> Node<S> {
             self.stats.sends_refused += 1;
             return;
         };
-        self.public_clock.record(timestamp);
+        self.public_clock.record(packet.timestamp);
         self.stats.sends_admitted += 1;
         self.pending_sends.insert(request_id.clone(), PendingSend { key: key.clone(), packet });
         let results = self.results_tx.clone();
@@ -478,17 +570,17 @@ impl<S: HeadlessRadio> Node<S> {
             self.send_result(&request_id, "sent_local", Some(&key), Some(&outcome), json!({}));
         } else if outcome.partial() {
             self.stats.sends_partial += 1;
-            let detail = if outcome.uncertain {
-                "no link confirmed all frames; handoff uncertain"
-            } else {
-                "no link confirmed all frames; every unconfirmed frame was refused"
-            };
             self.send_result(
                 &request_id,
                 "partial",
                 Some(&key),
                 Some(&outcome),
-                json!({"detail": detail, "uncertain": outcome.uncertain, "links_per_frame": outcome.links_per_frame}),
+                json!({
+                    "detail": if outcome.uncertain { "no link confirmed all frames; handoff uncertain" }
+                        else { "no link confirmed all frames; every unconfirmed frame was refused" },
+                    "uncertain": outcome.uncertain,
+                    "links_per_frame": outcome.links_per_frame,
+                }),
             );
         } else {
             self.stats.sends_no_link += 1;
@@ -548,4 +640,28 @@ impl<S: HeadlessRadio> Node<S> {
         }));
         reason
     }
+}
+
+fn decode_public_file(value: &Value) -> Result<FilePacket, (&'static str, &'static str)> {
+    let invalid = |detail| ("invalid", detail);
+    let name = match value.get("filename") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(name)) if safe_public_filename(name) => Some(name.clone()),
+        _ => return Err(invalid("filename must be a safe basename")),
+    };
+    let mime = value["mime_type"]
+        .as_str()
+        .filter(|mime| mime.len() <= PUBLIC_FILE_MIME_BYTES)
+        .ok_or_else(|| invalid("invalid MIME type"))?;
+    let data = value["data_b64"].as_str().ok_or_else(|| invalid("missing file bytes"))?;
+    if data.len() > PUBLIC_FILE_MAX_BYTES.div_ceil(3) * 4 {
+        return Err(("too_large", "file exceeds public mesh byte limit"));
+    }
+    let content = B64.decode(data).map_err(|_| invalid("malformed base64"))?;
+    if content.len() > PUBLIC_FILE_MAX_BYTES {
+        return Err(("too_large", "file exceeds public mesh byte limit"));
+    }
+    let file = FilePacket { name, mime: Some(mime.to_owned()), content };
+    file.validate().ok_or_else(|| invalid("unsupported MIME type or file contents"))?;
+    Ok(file)
 }

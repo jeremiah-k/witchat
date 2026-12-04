@@ -5,8 +5,8 @@
 //! `BLEService+LinkLayerPeripheralRole`). On Windows a phone that
 //! subscribes becomes an ordinary link in [`BleCentral`]'s table, keyed
 //! `in:<address>`, so broadcasts and fragment sizing reach it unchanged.
-//! Linux goes through BlueZ, which notifies all subscribers at once; see
-//! `bluez_server`. Writes are reassembled per phone and arrive as
+//! Linux uses packet-oriented BlueZ notification sockets which may be shared. Incoming
+//! writes are reassembled per phone and arrive as
 //! [`BleEvent::Frame`].
 //!
 //! Many desktop adapters cannot advertise; then this fails with
@@ -22,9 +22,37 @@ pub enum PeripheralError {
     Other(String),
 }
 
+#[cfg(windows)]
+pub(crate) type Startup = tokio::task::JoinHandle<Result<Server, PeripheralError>>;
+
 impl BleCentral {
+    // Both callers hold peripheral_gate. The handle remains in the registry
+    // if the caller waiting for startup is cancelled.
+    #[cfg(windows)]
+    pub(crate) async fn finish_windows_startup(&self) -> Result<(), PeripheralError> {
+        let mut startup = self.peripheral_startup.lock().await;
+        if let Some(task) = startup.as_mut() {
+            let result = task.await;
+            startup.take();
+            let started = result.map_err(|err| PeripheralError::Other(err.to_string()))??;
+            *self.server.lock().unwrap_or_else(|p| p.into_inner()) = Some(started);
+        }
+        Ok(())
+    }
+
     /// Publish the bitchat service and advertise it. Returns a status line.
     pub async fn start_peripheral(&self) -> Result<String, PeripheralError> {
+        #[cfg(any(windows, target_os = "linux"))]
+        let _startup = self.peripheral_gate.lock().await;
+        #[cfg(any(windows, target_os = "linux"))]
+        {
+            if self.write_fence.is_closed() {
+                return Err(PeripheralError::Unsupported("BLE radio is stopping"));
+            }
+            if let Some(server) = self.server.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
+                return Ok(server.status());
+            }
+        }
         #[cfg(any(windows, target_os = "linux"))]
         let service = if self.include_testnet {
             witchat_protocol::constants::SERVICE_UUID_TESTNET
@@ -33,17 +61,41 @@ impl BleCentral {
         };
         #[cfg(windows)]
         {
-            let ctx = server::Ctx { links: self.links.clone(), events: self.events.clone() };
-            let started = tokio::task::spawn_blocking(move || server::Server::start(service, ctx))
-                .await
-                .map_err(|e| PeripheralError::Other(e.to_string()))??;
-            let status = started.status();
-            *self.server.lock().unwrap_or_else(|p| p.into_inner()) = Some(started);
-            Ok(status)
+            let mut startup = self.peripheral_startup.lock().await;
+            if startup.is_none() {
+                let ctx = server::Ctx {
+                    links: self.links.clone(),
+                    events: self.events.clone(),
+                    assemblers: Default::default(),
+                    subscriber_sessions: Default::default(),
+                    observed_addresses: self.observed_addresses.clone(),
+                    resumed_sessions: Default::default(),
+                    subscriber_refresh: Default::default(),
+                    failed_notifiers: Default::default(),
+                    pending_announces: Default::default(),
+                    refresh_needed: Default::default(),
+                    refresh_ready: Default::default(),
+                    stopping: tokio::sync::watch::channel(false).0,
+                    notifiers: Default::default(),
+                    write_fence: self.write_fence.clone(),
+                };
+                *startup = Some(tokio::task::spawn_blocking(move || server::Server::start(service, ctx)));
+            }
+            drop(startup);
+            self.finish_windows_startup().await?;
+            let server = self.server.lock().unwrap_or_else(|p| p.into_inner());
+            server
+                .as_ref()
+                .map(Server::status)
+                .ok_or_else(|| PeripheralError::Other("Windows peripheral startup produced no server".into()))
         }
         #[cfg(target_os = "linux")]
         {
-            let ctx = crate::bluez_server::Ctx { links: self.links.clone(), events: self.events.clone() };
+            let ctx = crate::bluez_server::Ctx {
+                links: self.links.clone(),
+                events: self.events.clone(),
+                write_fence: self.write_fence.clone(),
+            };
             let started = crate::bluez_server::start(service, ctx).await?;
             let status = started.status();
             *self.server.lock().unwrap_or_else(|p| p.into_inner()) = Some(started);
@@ -81,11 +133,14 @@ pub(crate) use server::Server;
 #[cfg(windows)]
 mod server {
     use super::{adapter_peripheral_support, inbound_link_id, PeripheralError};
-    use crate::central::{BleEvent, Link};
+    use crate::central::{AddressHistory, BleEvent, Link};
     use crate::link_limit::LinkLimit;
+    use crate::write_frame::WriteFrame;
     use crate::writer::LINK_QUEUE;
     use std::collections::HashMap;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex as StdMutex};
+    use std::time::{Duration, Instant};
     use tokio::sync::{broadcast, mpsc, Mutex};
     use tracing::{debug, info, warn};
     use uuid::Uuid;
@@ -101,12 +156,37 @@ mod server {
     use windows::Foundation::TypedEventHandler;
     use windows::Storage::Streams::{DataReader, DataWriter, IBuffer};
     use witchat_protocol::constants::CHARACTERISTIC_UUID;
-    use witchat_protocol::NotificationStreamAssembler;
+    use witchat_protocol::{NotificationStreamAssembler, Packet};
+
+    const STREAM_TIMEOUT: Duration = Duration::from_secs(30);
+    const STREAM_CAPACITY: usize = 16;
+    const REFRESH_INTERVAL: Duration = Duration::from_secs(1);
+
+    pub(super) struct PendingAnnounce {
+        id: String,
+        session: GattSession,
+        seen: Instant,
+        data: Vec<u8>,
+    }
 
     /// What the server shares with the central role.
     pub(crate) struct Ctx {
         pub links: Arc<Mutex<HashMap<String, Link>>>,
         pub events: broadcast::Sender<BleEvent>,
+        pub assemblers: StdMutex<Vec<(String, GattSession, Instant, NotificationStreamAssembler)>>,
+        pub subscriber_sessions: StdMutex<HashMap<String, GattSession>>,
+        pub subscriber_refresh: StdMutex<()>,
+        // None means unreachable until the native subscription changes.
+        pub failed_notifiers: StdMutex<HashMap<String, Option<Instant>>>,
+        pub observed_addresses: Arc<Mutex<AddressHistory>>,
+        // A write on a silently retired session permits writer recreation.
+        pub resumed_sessions: StdMutex<HashMap<String, GattSession>>,
+        pub(super) pending_announces: StdMutex<Vec<PendingAnnounce>>,
+        pub refresh_needed: AtomicBool,
+        pub refresh_ready: AtomicBool,
+        pub stopping: tokio::sync::watch::Sender<bool>,
+        pub notifiers: StdMutex<Vec<tokio::sync::oneshot::Receiver<()>>>,
+        pub write_fence: Arc<crate::write_frame::WriteFence>,
     }
 
     /// Keeps the WinRT objects alive; dropping it stops advertising.
@@ -115,6 +195,10 @@ mod server {
         characteristic: GattLocalCharacteristic,
         tokens: [i64; 3],
         status: GattServiceProviderAdvertisementStatus,
+        advertising: bool,
+        ctx: Arc<Ctx>,
+        refresh_stop: std::sync::mpsc::Sender<()>,
+        refresh_done: Option<tokio::sync::oneshot::Receiver<()>>,
     }
 
     fn guid(id: Uuid) -> GUID {
@@ -150,6 +234,26 @@ mod server {
             }
         }
         Ok(status)
+    }
+
+    /// Owns an accepted advertising request inside [`Server::start`]: every
+    /// error return stops the request before the failed startup is dropped,
+    /// so a retry's shutdown report cannot claim the radio released while
+    /// the failed request still holds it.
+    struct AdvertisingStop<'a>(&'a GattServiceProvider);
+
+    impl AdvertisingStop<'_> {
+        fn settle(self) {
+            std::mem::forget(self);
+        }
+    }
+
+    impl Drop for AdvertisingStop<'_> {
+        fn drop(&mut self) {
+            if let Err(err) = self.0.StopAdvertising() {
+                warn!(%err, "could not stop a failed Windows advertising request");
+            }
+        }
     }
 
     fn session_link_id(session: &GattSession) -> windows::core::Result<String> {
@@ -234,6 +338,7 @@ mod server {
                 ))
                 .map_err(win("advertising status handler"))?;
             provider.StartAdvertisingWithParameters(&adv).map_err(win("start advertising"))?;
+            let advertising = AdvertisingStop(&provider);
             let status = settle(&provider)?;
             let _ = provider.RemoveAdvertisementStatusChanged(status_token);
             info!(%service, status = status.0, "GATT server advertising status");
@@ -248,7 +353,93 @@ mod server {
                     error => bt_error("advertising", error),
                 });
             }
-            Ok(Self { provider, characteristic, tokens, status })
+            let (refresh_stop, stop) = std::sync::mpsc::channel();
+            let (finished, refresh_done) = tokio::sync::oneshot::channel();
+            let refresh_ctx = ctx.clone();
+            let refresh_characteristic = characteristic.clone();
+            if let Err(err) = std::thread::Builder::new().name("witchat-subscriptions".into()).spawn(move || {
+                while matches!(stop.recv_timeout(REFRESH_INTERVAL), Err(std::sync::mpsc::RecvTimeoutError::Timeout)) {
+                    if refresh_ctx.write_fence.is_closed() {
+                        break;
+                    }
+                    refresh_ctx
+                        .assemblers
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .retain(|(_, _, seen, _)| seen.elapsed() < STREAM_TIMEOUT);
+                    refresh_ctx
+                        .pending_announces
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .retain(|announce| announce.seen.elapsed() < STREAM_TIMEOUT);
+                    if refresh_ctx.refresh_ready.load(Ordering::Acquire)
+                        && refresh_ctx.refresh_needed.swap(false, Ordering::AcqRel)
+                    {
+                        if let Err(err) = sync_subscribers(&refresh_characteristic, &refresh_ctx) {
+                            warn!(%err, "could not refresh Windows subscribers");
+                            refresh_ctx.refresh_needed.store(true, Ordering::Release);
+                        }
+                    }
+                }
+                drop(refresh_characteristic);
+                drop(refresh_ctx);
+                let _ = finished.send(());
+            }) {
+                let _ = characteristic.RemoveWriteRequested(tokens[0]);
+                let _ = characteristic.RemoveReadRequested(tokens[1]);
+                let _ = characteristic.RemoveSubscribedClientsChanged(tokens[2]);
+                return Err(PeripheralError::Other(format!("could not start subscriber refresh: {err}")));
+            }
+            advertising.settle();
+            ctx.refresh_ready.store(true, Ordering::Release);
+            ctx.refresh_needed.store(true, Ordering::Release);
+            Ok(Self {
+                provider,
+                characteristic,
+                tokens,
+                status,
+                advertising: true,
+                ctx,
+                refresh_stop,
+                refresh_done: Some(refresh_done),
+            })
+        }
+
+        pub(crate) async fn shutdown(mut self) -> bool {
+            self.ctx.stopping.send_replace(true);
+            let _ = self.refresh_stop.send(());
+            self.observe_current_subscribers().await;
+            let stopped = self.stop_advertising();
+            let refresh_joined = match self.refresh_done.take() {
+                Some(done) => done.await.is_ok(),
+                None => true,
+            };
+            self.observe_current_subscribers().await;
+            self.ctx.links.lock().await.retain(|id, _| !id.starts_with("in:"));
+            let notifiers = std::mem::take(&mut *self.ctx.notifiers.lock().unwrap_or_else(|p| p.into_inner()));
+            let joined = futures::future::join_all(notifiers).await.into_iter().all(|result| result.is_ok());
+            stopped && refresh_joined && joined
+        }
+
+        async fn observe_current_subscribers(&self) {
+            let characteristic = self.characteristic.clone();
+            let snapshot = tokio::task::spawn_blocking(move || subscriber_snapshot(&characteristic)).await;
+            let mut history = self.ctx.observed_addresses.lock().await;
+            match snapshot {
+                Ok(snapshot) => record_subscribers(&mut history, &snapshot),
+                Err(_) => history.mark_incomplete(),
+            }
+        }
+
+        fn stop_advertising(&mut self) -> bool {
+            if self.advertising {
+                if let Err(err) = self.provider.StopAdvertising() {
+                    warn!(%err, "could not confirm Windows advertising stopped");
+                    return false;
+                }
+                self.advertising = false;
+            }
+            true
         }
 
         pub(crate) fn status(&self) -> String {
@@ -262,56 +453,142 @@ mod server {
 
     impl Drop for Server {
         fn drop(&mut self) {
+            self.ctx.stopping.send_replace(true);
+            let _ = self.refresh_stop.send(());
             let _ = self.characteristic.RemoveWriteRequested(self.tokens[0]);
             let _ = self.characteristic.RemoveReadRequested(self.tokens[1]);
             let _ = self.characteristic.RemoveSubscribedClientsChanged(self.tokens[2]);
-            let _ = self.provider.StopAdvertising();
+            self.stop_advertising();
         }
     }
 
-    /// A phone wrote to us. Answer first (iOS: centrals time out quickly),
-    /// then reassemble: a frame may span several writes. A phone whose link
-    /// was dropped as silent is linked again here.
+    /// A phone wrote to us. Retain only incomplete streams, scoped to the
+    /// native session rather than its reusable address. Complete requests
+    /// after the local admission decision, including refused writes.
     fn on_write(ctx: Arc<Ctx>) -> TypedEventHandler<GattLocalCharacteristic, GattWriteRequestedEventArgs> {
-        let assemblers: StdMutex<HashMap<String, NotificationStreamAssembler>> = StdMutex::new(HashMap::new());
         TypedEventHandler::new(
             move |sender: windows::core::Ref<GattLocalCharacteristic>,
                   args: windows::core::Ref<GattWriteRequestedEventArgs>| {
                 let Some(args) = args.as_ref() else { return Ok(()) };
+                let permit = ctx.write_fence.enter();
                 let deferral = args.GetDeferral()?;
-                let request = args.GetRequestAsync()?.get()?;
-                let data = bytes_of(&request.Value()?)?;
-                if request.Option()? == GattWriteOption::WriteWithResponse {
-                    request.Respond()?;
-                }
-                deferral.Complete()?;
-                let from = session_link_id(&args.Session()?)?;
-                let known = match ctx.links.blocking_lock().get(&from) {
-                    Some(link) => {
-                        link.touch();
-                        true
+                let result = (|| -> windows::core::Result<()> {
+                    let request = args.GetRequestAsync()?.get()?;
+                    let with_response = request.Option()? == GattWriteOption::WriteWithResponse;
+                    if permit.is_none() || *ctx.stopping.borrow() || ctx.write_fence.is_closed() {
+                        if with_response {
+                            request.RespondWithProtocolError(0x03)?; // Write Not Permitted
+                        }
+                        return Ok(());
                     }
-                    None => false,
-                };
-                if !known {
-                    if let Some(characteristic) = sender.as_ref() {
-                        sync_subscribers(characteristic, &ctx)?;
+                    let data = bytes_of(&request.Value()?)?;
+                    if data.is_empty() {
+                        if with_response {
+                            request.Respond()?;
+                        }
+                        return Ok(());
                     }
-                }
-                let frames = {
-                    let mut map = assemblers.lock().unwrap_or_else(|p| p.into_inner());
-                    map.entry(from.clone()).or_default().append(&data).frames
-                };
-                for data in frames {
-                    debug!(%from, bytes = data.len(), "frame from inbound link");
-                    let _ = ctx.events.send(BleEvent::Frame { from: from.clone(), data });
-                }
-                Ok(())
+                    let session = args.Session()?;
+                    let from = session_link_id(&session)?;
+                    let (retained, known) = {
+                        let links = ctx.links.blocking_lock();
+                        if *ctx.stopping.borrow() || ctx.write_fence.is_closed() {
+                            drop(links);
+                            if with_response {
+                                request.RespondWithProtocolError(0x03)?;
+                            }
+                            return Ok(());
+                        }
+                        ctx.observed_addresses.blocking_lock().observe(&from);
+                        let sessions = ctx.subscriber_sessions.lock().unwrap_or_else(|p| p.into_inner());
+                        let owner =
+                            sessions.get(&from).filter(|owner| **owner == session).and_then(|_| links.get(&from));
+                        let generation = owner.map(Link::generation);
+                        let mut streams = ctx.assemblers.lock().unwrap_or_else(|p| p.into_inner());
+                        let now = Instant::now();
+                        streams.retain(|(_, _, seen, _)| now.duration_since(*seen) < STREAM_TIMEOUT);
+                        let existing = streams.iter().position(|(id, owner, _, _)| *id == from && *owner == session);
+                        let (frames, retained) = if let Some(index) = existing {
+                            if with_response {
+                                request.Respond()?;
+                            }
+                            let (_, _, seen, stream) = &mut streams[index];
+                            *seen = now;
+                            let frames = stream.append(&data).frames;
+                            if !stream.is_pending() {
+                                streams.swap_remove(index);
+                            }
+                            (frames, true)
+                        } else {
+                            let mut stream = NotificationStreamAssembler::new();
+                            let frames = stream.append(&data).frames;
+                            let retained = !stream.is_pending() || streams.len() < STREAM_CAPACITY;
+                            if retained {
+                                if with_response {
+                                    request.Respond()?;
+                                }
+                                if stream.is_pending() {
+                                    streams.push((from.clone(), session.clone(), now, stream));
+                                }
+                            }
+                            (frames, retained)
+                        };
+                        // Publish under the links lock shared by begin_shutdown.
+                        if retained {
+                            if let Some(owner) = owner {
+                                owner.touch();
+                            }
+                            if !frames.is_empty() && generation.is_none() && sessions.get(&from) == Some(&session) {
+                                ctx.resumed_sessions
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner())
+                                    .insert(from.clone(), session.clone());
+                            }
+                            for data in frames {
+                                if generation.is_none()
+                                    && Packet::decode(&data)
+                                        .is_some_and(|packet| packet.is_direct_announce() && packet.signature.is_some())
+                                {
+                                    let mut pending = ctx.pending_announces.lock().unwrap_or_else(|p| p.into_inner());
+                                    if pending.len() < STREAM_CAPACITY
+                                        && !pending.iter().any(|announce| {
+                                            announce.id == from && announce.session == session && announce.data == data
+                                        })
+                                    {
+                                        pending.push(PendingAnnounce {
+                                            id: from.clone(),
+                                            session: session.clone(),
+                                            seen: now,
+                                            data: data.clone(),
+                                        });
+                                    }
+                                }
+                                debug!(%from, bytes = data.len(), "frame from inbound link");
+                                let _ = ctx.events.send(BleEvent::Frame { from: from.clone(), generation, data });
+                            }
+                        }
+                        (retained, generation.is_some())
+                    };
+                    if !retained {
+                        let _ = ctx.events.send(BleEvent::Error("incoming BLE stream capacity exhausted".into()));
+                    }
+                    // Subscription changes are normally reported separately.
+                    // Defer a fresh snapshot rather than blocking the write reply.
+                    if !known && sender.as_ref().is_some() {
+                        ctx.refresh_needed.store(true, Ordering::Release);
+                    }
+                    if with_response && !retained {
+                        request.RespondWithProtocolError(0x11)?; // Insufficient Resources
+                    }
+                    Ok(())
+                })();
+                let completed = deferral.Complete();
+                result?;
+                completed
             },
         )
     }
 
-    /// The characteristic is readable as on iOS, but carries no value.
     fn on_read() -> TypedEventHandler<GattLocalCharacteristic, GattReadRequestedEventArgs> {
         TypedEventHandler::new(|_, args: windows::core::Ref<GattReadRequestedEventArgs>| {
             let Some(args) = args.as_ref() else { return Ok(()) };
@@ -327,34 +604,151 @@ mod server {
     fn on_subscribers(ctx: Arc<Ctx>) -> TypedEventHandler<GattLocalCharacteristic, windows::core::IInspectable> {
         TypedEventHandler::new(move |sender: windows::core::Ref<GattLocalCharacteristic>, _| {
             let Some(characteristic) = sender.as_ref() else { return Ok(()) };
-            sync_subscribers(characteristic, &ctx)
+            if *ctx.stopping.borrow() || ctx.write_fence.is_closed() {
+                // This callback may be the only observation of a phone that
+                // unsubscribes as advertising stops. It must not start a writer.
+                let snapshot = subscriber_snapshot(characteristic);
+                record_subscribers(&mut ctx.observed_addresses.blocking_lock(), &snapshot);
+                return snapshot.map(|_| ());
+            }
+            let result = sync_subscribers(characteristic, &ctx);
+            if result.is_err() {
+                ctx.refresh_needed.store(true, Ordering::Release);
+            }
+            result
         })
     }
 
-    fn sync_subscribers(characteristic: &GattLocalCharacteristic, ctx: &Arc<Ctx>) -> windows::core::Result<()> {
-        let mut current: HashMap<String, GattSubscribedClient> = HashMap::new();
-        for client in characteristic.SubscribedClients()? {
-            if let Ok(id) = session_link_id(&client.Session()?) {
-                current.insert(id, client);
+    type Subscribers = HashMap<String, (GattSession, GattSubscribedClient)>;
+    type SubscriberSnapshot = windows::core::Result<(Subscribers, bool)>;
+
+    fn subscriber_snapshot(characteristic: &GattLocalCharacteristic) -> SubscriberSnapshot {
+        let mut known = HashMap::new();
+        let mut complete = true;
+        let clients = characteristic.SubscribedClients()?;
+        let cursor = clients.First()?;
+        loop {
+            // An enumeration failure mid-walk must not discard the
+            // subscribers already identified: return them with the census
+            // marked incomplete so shutdown keeps querying for the rest.
+            let has_current = match cursor.HasCurrent() {
+                Ok(has) => has,
+                Err(err) => {
+                    warn!(%err, "could not walk the Windows subscriber list");
+                    complete = false;
+                    break;
+                }
+            };
+            if !has_current {
+                break;
+            }
+            let client = cursor.Current()?;
+            match client.Session().and_then(|session| session_link_id(&session).map(|id| (id, session))) {
+                Ok((id, session)) => {
+                    known.insert(id, (session, client));
+                }
+                Err(err) => {
+                    warn!(%err, "could not identify a Windows subscriber");
+                    complete = false;
+                }
+            }
+            if cursor.MoveNext().is_err() {
+                complete = false;
+                break;
             }
         }
+        Ok((known, complete))
+    }
+
+    fn record_subscribers(history: &mut crate::central::AddressHistory, snapshot: &SubscriberSnapshot) {
+        match snapshot {
+            Ok((known, complete)) => {
+                for id in known.keys() {
+                    history.observe(id);
+                }
+                if !complete {
+                    history.mark_incomplete();
+                }
+            }
+            Err(_) => history.mark_incomplete(),
+        }
+    }
+
+    fn sync_subscribers(characteristic: &GattLocalCharacteristic, ctx: &Arc<Ctx>) -> windows::core::Result<()> {
+        let Some(_permit) = ctx.write_fence.enter() else { return Ok(()) };
+        let _refresh = ctx.subscriber_refresh.lock().unwrap_or_else(|p| p.into_inner());
+        if *ctx.stopping.borrow() || ctx.write_fence.is_closed() || !ctx.refresh_ready.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let snapshot = subscriber_snapshot(characteristic);
+        record_subscribers(&mut ctx.observed_addresses.blocking_lock(), &snapshot);
+        let (current, complete) = snapshot?;
+        if !complete {
+            // The refresh already cleared refresh_needed. A subscriber the
+            // snapshot could not identify must not wait for an unrelated
+            // subscription event; ask for another snapshot until it is.
+            ctx.refresh_needed.store(true, Ordering::Release);
+        }
         let mut links = ctx.links.blocking_lock();
-        let gone: Vec<String> =
-            links.keys().filter(|id| id.starts_with("in:") && !current.contains_key(*id)).cloned().collect();
+        if *ctx.stopping.borrow() || ctx.write_fence.is_closed() {
+            return Ok(());
+        }
+        let mut sessions = ctx.subscriber_sessions.lock().unwrap_or_else(|p| p.into_inner());
+        let mut failed = ctx.failed_notifiers.lock().unwrap_or_else(|p| p.into_inner());
+        let mut resumed = ctx.resumed_sessions.lock().unwrap_or_else(|p| p.into_inner());
+        let same_session =
+            |id: &str| current.get(id).map_or(!complete, |(session, _)| sessions.get(id) == Some(session));
+        failed.retain(|id, _| same_session(id));
+        let gone: Vec<String> = links.keys().filter(|id| id.starts_with("in:") && !same_session(id)).cloned().collect();
         for id in gone {
+            ctx.observed_addresses.blocking_lock().observe(&id);
             links.remove(&id);
             info!(%id, "phone unsubscribed from our GATT server");
             let _ = ctx.events.send(BleEvent::Disconnected(id));
         }
-        for (id, client) in current {
+        // Subscription changes are not write-session boundaries. Keep
+        // session-scoped prefixes until the idle sweep; an old session can
+        // never supply a prefix to a different session.
+        resumed.retain(|id, session| current.get(id).map_or(!complete, |(known, _)| known == session));
+        let mut pending = ctx.pending_announces.lock().unwrap_or_else(|p| p.into_inner());
+        pending.retain(|announce| announce.seen.elapsed() < STREAM_TIMEOUT);
+        sessions.retain(|id, session| current.get(id).map_or(!complete, |(known, _)| known == session));
+        for (id, (session, client)) in current {
             if links.contains_key(&id) {
                 continue;
             }
+            match failed.get(&id) {
+                Some(None) if resumed.get(&id) != Some(&session) => continue,
+                Some(None) => {}
+                Some(Some(retry)) if Instant::now() < *retry => {
+                    ctx.refresh_needed.store(true, Ordering::Release);
+                    continue;
+                }
+                Some(Some(_)) => {}
+                None if sessions.get(&id) == Some(&session) && resumed.get(&id) != Some(&session) => {
+                    // A silent sweep removed this writer. Unrelated refreshes
+                    // must not block the outbound attach it was retired for.
+                    continue;
+                }
+                None => {}
+            }
             let limit = Arc::new(LinkLimit::for_client(client.clone()));
-            let tx = spawn_notifier(id.clone(), characteristic.clone(), client, ctx.clone());
-            links.insert(id.clone(), Link::inbound(tx, limit));
+            let Some(tx) = spawn_notifier(id.clone(), characteristic.clone(), client, ctx.clone()) else {
+                ctx.refresh_needed.store(true, Ordering::Release);
+                continue;
+            };
+            failed.remove(&id);
+            resumed.remove(&id);
+            sessions.insert(id.clone(), session.clone());
+            let link = Link::inbound(tx, limit);
+            let generation = link.generation();
+            links.insert(id.clone(), link);
             info!(%id, "phone subscribed to our GATT server");
-            let _ = ctx.events.send(BleEvent::Connected { name: id.clone(), id });
+            let _ = ctx.events.send(BleEvent::Connected { name: id.clone(), id: id.clone(), generation });
+            for announce in pending.extract_if(.., |announce| announce.id == id && announce.session == session) {
+                let link = crate::LinkKey { id: id.clone(), generation };
+                let _ = ctx.events.send(BleEvent::BindAnnounce { link, data: announce.data });
+            }
         }
         Ok(())
     }
@@ -366,33 +760,104 @@ mod server {
         characteristic: GattLocalCharacteristic,
         client: GattSubscribedClient,
         ctx: Arc<Ctx>,
-    ) -> mpsc::Sender<Vec<u8>> {
-        let (tx, mut rx) = mpsc::channel::<Vec<u8>>(LINK_QUEUE);
+    ) -> Option<mpsc::Sender<WriteFrame>> {
+        let mut notifiers = ctx.notifiers.lock().unwrap_or_else(|p| p.into_inner());
+        notifiers.retain_mut(|done| matches!(done.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Empty)));
+        if notifiers.len() >= 16 {
+            warn!("Windows notification link capacity exhausted");
+            return None;
+        }
+        let (finished, done) = tokio::sync::oneshot::channel();
+        let (tx, mut rx) = mpsc::channel::<WriteFrame>(LINK_QUEUE);
+        let current = tx.downgrade();
+        let ctx = ctx.clone();
         let spawned = std::thread::Builder::new().name(format!("witchat-notify-{id}")).spawn(move || {
-            while let Some(frame) = rx.blocking_recv() {
-                // Phones reassemble a notification stream, so a frame larger
-                // than one notification is split rather than dropped.
-                let max = client.MaxNotificationSize().map(usize::from).unwrap_or(20).max(20);
-                for chunk in frame.chunks(max) {
-                    match notify(&characteristic, &client, chunk) {
-                        Ok(GattCommunicationStatus::Success) => {}
-                        Ok(status) if status == GattCommunicationStatus::Unreachable => {
-                            info!(%id, "phone unreachable; dropping inbound link");
-                            ctx.links.blocking_lock().remove(&id);
-                            let _ = ctx.events.send(BleEvent::Disconnected(id.clone()));
-                            return;
-                        }
-                        Ok(status) => warn!(%id, status = status.0, "notification refused"),
-                        Err(err) => warn!(%id, %err, "notification failed"),
+            // The server can be dropped without an async shutdown. A local
+            // stop flag breaks the ctx -> link sender -> worker ownership cycle.
+            let mut stop = ctx.stopping.subscribe();
+            while !*stop.borrow() {
+                let frame = futures::executor::block_on(async {
+                    tokio::select! {
+                        biased;
+                        _ = stop.changed() => None,
+                        frame = rx.recv() => frame,
                     }
+                });
+                let Some(frame) = frame else { break };
+                if frame.abandoned() {
+                    continue;
+                }
+                let Some(_permit) = ctx.write_fence.enter() else {
+                    frame.refuse();
+                    break;
+                };
+                let activity =
+                    ctx.links.blocking_lock().get(&id).filter(|link| link.is_writer(&current)).map(Link::activity);
+                let Some(activity) = activity else {
+                    frame.refuse();
+                    break;
+                };
+                // Android parses each notification as one complete packet.
+                // Recheck the live capacity because WinRT can change it after planning.
+                let max = client.MaxNotificationSize().map(usize::from).unwrap_or(20);
+                if frame.abandoned() {
+                    continue;
+                }
+                if frame.data.len() > max {
+                    frame.refuse();
+                    continue;
+                }
+                let (handed_off, unreachable) = match notify(&characteristic, &client, &frame.data) {
+                    Ok(GattCommunicationStatus::Success) => (true, false),
+                    Ok(status) => {
+                        warn!(%id, status = status.0, "notification refused; retiring writer");
+                        (false, status == GattCommunicationStatus::Unreachable)
+                    }
+                    Err(err) => {
+                        warn!(%id, %err, "notification failed; retiring writer");
+                        (false, false)
+                    }
+                };
+                frame.complete(handed_off);
+                if !handed_off {
+                    // Never append later frames to a failed writer. Retry
+                    // with a fresh generation after a bounded delay.
+                    let mut links = ctx.links.blocking_lock();
+                    if let Some(link) = links.get(&id).filter(|link| link.is_writer(&current)) {
+                        let resumed = link.activity() != activity;
+                        links.remove(&id);
+                        ctx.failed_notifiers
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .insert(id.clone(), (!unreachable || resumed).then(|| Instant::now() + REFRESH_INTERVAL));
+                        if !unreachable || resumed {
+                            ctx.refresh_needed.store(true, Ordering::Release);
+                        }
+                        let _ = ctx.events.send(BleEvent::Disconnected(id.clone()));
+                    }
+                    break;
                 }
             }
+            {
+                let mut links = ctx.links.blocking_lock();
+                if links.get(&id).is_some_and(|link| link.is_writer(&current)) {
+                    links.remove(&id);
+                    let _ = ctx.events.send(BleEvent::Disconnected(id.clone()));
+                }
+            }
+            drop(rx);
+            drop(characteristic);
+            drop(client);
+            drop(ctx);
+            let _ = finished.send(());
             debug!(%id, "notify thread stopped");
         });
         if let Err(err) = spawned {
             warn!(%err, "could not start notify thread");
+            return None;
         }
-        tx
+        notifiers.push(done);
+        Some(tx)
     }
 
     fn notify(
@@ -431,7 +896,22 @@ mod tests {
     #[test]
     #[ignore = "advertises on the real Bluetooth adapter"]
     fn gatt_server_publishes() {
-        let ctx = server::Ctx { links: Default::default(), events: tokio::sync::broadcast::channel(8).0 };
+        let ctx = server::Ctx {
+            links: Default::default(),
+            events: tokio::sync::broadcast::channel(8).0,
+            assemblers: Default::default(),
+            subscriber_sessions: Default::default(),
+            observed_addresses: Default::default(),
+            resumed_sessions: Default::default(),
+            subscriber_refresh: Default::default(),
+            failed_notifiers: Default::default(),
+            pending_announces: Default::default(),
+            refresh_needed: Default::default(),
+            refresh_ready: Default::default(),
+            stopping: tokio::sync::watch::channel(false).0,
+            notifiers: Default::default(),
+            write_fence: Default::default(),
+        };
         match Server::start(witchat_protocol::constants::SERVICE_UUID_TESTNET, ctx) {
             Ok(server) => {
                 println!("{}", server.status());

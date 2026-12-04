@@ -17,7 +17,11 @@ Add your user to the `bluetooth` group, then log out and back in:
 sudo usermod -aG bluetooth "$USER"
 ```
 
-witchat scans for and connects to phones, and also publishes the bitchat GATT service through BlueZ (`GattManager1` + `LEAdvertisingManager1`) so phones can connect to the PC. The status line reads `advertising bitchat service via BlueZ…` or `central-only: <reason>` (adapter off, no advertising support, or a D-Bus policy refusal). A phone that connects in logs `phone writing to our GATT server` and `phone subscribed to our GATT server`; BlueZ notifies all such phones together, so they share one `in:bluez` link. `--no-advertise` turns it off. This is built and compiles in CI but has not been run against a phone on a real Linux desktop yet. The independent [BitChat Desktop](https://github.com/youhanasheriff/bitchat-desktop) Linux preview is GTK4 discovery only; it does not message. Witchat on Linux is the iced messenger from this repo, not that scanner.
+Witchat scans for phones and publishes the Bitchat GATT service through BlueZ (`GattManager1` and `LEAdvertisingManager1`) so phones can connect to the PC. The status line reads `advertising bitchat service via BlueZ…` or `central-only: <reason>` if peripheral setup fails. The debug log records `accepted GATT write` for complete packets and partial writes. BlueZ notification sockets acquired through AcquireNotify log `phone subscribed to our GATT server` and appear as `in:bluez:<acquisition-address>` links, distinct from `in:<address>` write ingress. A socket can serve multiple subscribers; relay selection does not exclude the socket solely because its acquisition address matches ingress. Each successful local socket write hands BlueZ one complete packet or fragment within the socket’s capacity. `--no-advertise` turns off the peripheral role.
+
+Packet-oriented notification writers require at least the minimum mesh packet size. Do not split a packet into arbitrary 20-byte notifications: peers that decode each notification independently cannot reconstruct that stream. BlueZ versions differ in socket fanout and can share a socket across subscribers; a successful send describes the socket, not any phone's receipt. Qualify concurrent subscribers and mixed MTUs separately. A daemon that does not support notification acquisition may leave the peripheral receive-only; use the central path in that case.
+
+The independent [BitChat Desktop](https://github.com/youhanasheriff/bitchat-desktop) Linux preview provides GTK4 discovery. Witchat on Linux uses the iced messenger from this repository.
 
 The public download is this portable binary in a `.tar.gz`, with `witchat.sha256` beside it, shipped in the same release as the Windows zip. Unzip and run it; there is no distro package. Copying the folder to a USB stick does not replace the checksum.
 
@@ -34,7 +38,7 @@ Run it as a user service from the repo (one line each):
 
 Stop it with `systemctl --user disable --now witchat-relay`. The relay connects to Nostr relays directly unless its own `relay/social.json` has a `tor_proxy` (copy the field from your main `social.json`). Run the relay or the GUI on one machine, not both: they share the Bluetooth adapter, so whichever starts second exits and names the one already running (the unit retries every 10 s, so the relay resumes once the window app quits).
 
-The unit and the logind inhibitor are tested in CI but have not run on a real Linux desktop with a phone yet, any more than the GATT server above. If you have both, the [Linux lab](../CONTRIBUTING.md#linux-lab) steps say what to check.
+For the [Linux lab](../CONTRIBUTING.md#linux-lab), check the relay service and inhibitor. For a traffic check, send between two phones that cannot reach each other directly and that no other mesh node can both hear, so this relay is their only forwarding path. The receiving phone displaying the message alone does not attribute the hop to this relay: the relay's periodic `relayed:` count in `journalctl --user -u witchat-relay` must rise across the send while the unit and inhibitor are active.
 
 ## Tor (opt-in)
 
@@ -57,3 +61,87 @@ Closing the window leaves witchat in the tray when a notification-area host is r
 Identity is `identity.json` under the platform data dir. When a session Secret Service (GNOME Keyring, KWallet, KeePassXC, …) is running, the file is an envelope around ciphertext and the wrap key lives in the keyring; the 24 h DM outbox is sealed the same way. Without a keyring the identity is mode `0600` plaintext and the outbox stays in memory. Windows uses DPAPI for both.
 
 CI builds the Linux binary in [`.github/workflows/ci.yml`](../.github/workflows/ci.yml). Downloads are GitHub Releases built by CI from the tagged commit.
+
+### Notification scope
+
+A notification writer represents a BlueZ socket. BlueZ 5.66 can share one
+socket across subscribers and may expose only the acquisition address. A
+successful local datagram write describes the socket, not any phone's
+receipt. Check the receiving phone to establish delivery. The socket's
+frame limit is the smallest capacity any phone Witchat observed on it
+negotiated: every AcquireNotify acquisition contributes its socket
+capacity, and a write from any phone while a subscription is live
+contributes its negotiated MTU, so a later subscriber with a smaller MTU
+lowers the limit live instead of receiving frames it cannot reassemble.
+A phone stops counting when BlueZ reports it disconnected — while a
+smaller phone pins the limit, Witchat re-checks contributors against
+BlueZ about every 30 seconds and on each new subscription, and only a
+disconnected answer stops a phone counting — or when its notification
+socket closes, or when the last subscription ends. A connected phone
+that wrote once and never subscribed keeps counting until it
+disconnects. The table of contributors holds 64 phones; a new phone past
+that replaces the largest entry, which cannot raise the limit, and the
+smallest observed capacity stays in force. Delivery to subscribers whose
+capacity Witchat never observed, and multi-phone delivery with mixed
+MTUs, still require native qualification. The peripheral notification
+path requires an AcquireNotify socket. A phone that negotiates a capacity
+smaller than a complete packet or fragment needs an outbound central
+path. The subscription log records acquisition, which can occur before
+the phone sends a write.
+
+During shutdown Witchat joins its notification tasks and drops the
+advertisement and GATT handles. The BlueZ library requests unregistration
+asynchronously, and Witchat never sees the daemon's reply: a report that
+the radio released is a receipt for settled local teardown, not a
+daemon-acknowledged unregistration, and a notification supervisor that
+fails to join keeps the release unconfirmed. The held-link census is
+separate from that release: it is complete when every connection the run
+observed was queried and answered, advertised run or not, and an omitted
+peer or a failed query keeps it incomplete. A completed census preserves
+the connections it observed; a census that had to replace a damaged
+connection record stays incomplete until a radio cycle clears the
+archived damaged bytes; an expired shutdown deadline may return no Linux
+census progress.
+
+Incoming write prefixes expire after inactivity or an observed
+disconnect. BlueZ does not supply a connection generation with these
+callbacks. A same-address reconnect can race disconnect observation, and
+an abandoned prefix followed by more bytes is indistinguishable from a
+slow transfer. An observed disconnect or 30 seconds without writes clears it.
+A header that declares more payload than the decoder could ever accept
+resets the stream at once instead of waiting for those recoveries.
+While a notification link is live for the write's address, Witchat
+attributes those frames to that link (`in:bluez:<acquisition-address>` with
+its generation) so the phone's announce binds the link for directed traffic;
+without a live link, frames carry the bare `in:<address>` ingress id and
+bind nothing. A shared socket does not make that attribution an exclusive
+recipient: BlueZ can forward a directed send to every subscriber it
+acquired the socket for, and the local write confirms none of them
+received it. Check the receiving phone.
+
+A transfer that cannot fit the wire fragment count and payload limits is refused
+before native writes rather than attempted as one oversized GATT value. This
+can restrict large encrypted desktop files; a larger compatible transfer format
+requires separate peer qualification. A timed-out central GATT operation
+quarantines its address for the lifetime of the radio owner: a replacement
+outbound attach to that address is skipped, while inbound notification
+subscriptions for the address are not. When a central link's writer exits on
+its own while the phone also holds a live inbound link on the same device — one
+ACL carries both directions — the writer leaves the device connection to that
+inbound link instead of calling `Device1.Disconnect`, which would end the
+phone's subscription and, for a non-trusted device connected over LE bearer,
+disable its incoming connections until `Connect` is called again
+(`org.bluez.Device(5)`, method `Disconnect`); the quarantine makes no such
+connect, so the writer records its own release as unconfirmed while the link
+stays up. A writer exiting during shutdown still disconnects, so the release
+evidence at exit is unchanged. A link entry that now belongs to a newer
+generation is left to that generation's writer. The quarantine is not lifted
+early: no backend in use reports whether a cancelled native operation actually
+settled — WinRT cancels a dropped write without acknowledgment and BlueZ may
+still be processing a write whose reply witchat discarded — so a later connect
+or disconnect on the same device proves only itself. A radio reset or app
+restart starts a fresh radio owner with an empty quarantine. Quarantine
+membership is per address: a full address history makes the shutdown census
+incomplete but never blocks addresses that produced no unsettled operation.
+A BlueZ notification socket send that times out is separate: the writer reports
+an uncertain handoff and keeps the socket for later frames.

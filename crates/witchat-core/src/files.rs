@@ -122,6 +122,8 @@ impl MeshRouter {
     /// Public live voice (`MessageType::VoiceFrame`, iOS `handleVoiceFrame`):
     /// broadcast only, fresh, and signed by the sender's announced key.
     /// Rejected frames are not relayed, so spoofed floods cannot amplify.
+    /// Peer liveness updates only after admission, so stale or repeated
+    /// frames never refresh an absent peer.
     pub(crate) fn handle_public_voice(&mut self, sender: &PeerId, packet: &Packet, out: &mut Ingest) {
         let broadcast = packet.recipient_id.is_none_or(|r| r == [0xFF; 8]);
         let age_ms = now_millis().abs_diff(packet.timestamp);
@@ -131,6 +133,11 @@ impl MeshRouter {
             self.drop_packet("voice frame rejected");
             return;
         }
+        if !self.mark_seen(packet, &mut out.duplicate) {
+            self.drop_packet("duplicate");
+            return;
+        }
+        self.peers.touch(sender);
         out.relay = self.maybe_relay(packet);
         self.track_burst(sender, &packet.payload, true, out);
     }

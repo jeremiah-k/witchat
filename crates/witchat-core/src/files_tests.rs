@@ -194,28 +194,69 @@ fn public_push_to_talk_needs_a_fresh_signature_and_relays() {
     let a = MeshRouter::new(Identity::generate("alice"));
     let mut b = MeshRouter::new(Identity::generate("bob"));
     b.ingest_packet(a.build_announce().unwrap());
-    let frame = |seq, kind, signed: bool, age_ms: u64| {
+    let frame = |seq, kind, age_ms: u64| {
         let body = VoiceBurst { burst_id: [9; 8], seq, kind }.encode();
         let mut p = Packet::new(MessageType::VoiceFrame as u8, a.identity.sender_id(), body);
         p.ttl = DEFAULT_TTL;
         p.timestamp -= age_ms;
-        if signed {
-            assert!(witchat_crypto::sign_packet(&mut p, a.identity.signing_key()));
-        }
+        assert!(witchat_crypto::sign_packet(&mut p, a.identity.signing_key()));
         p
     };
     let start = BurstKind::Start { codec: witchat_protocol::voice_burst::CODEC_AAC_LC_16K_MONO };
 
-    let forged = b.ingest_packet(frame(0, start.clone(), false, 0));
+    let live = frame(0, start.clone(), 0);
+    let mut forged = live.clone();
+    forged.signature = None;
+    let forged = b.ingest_packet(forged);
     assert!(forged.events.is_empty() && forged.relay.is_none(), "unsigned: dropped, not relayed");
-    let stale = b.ingest_packet(frame(0, start.clone(), true, 60_000));
+    let stale = b.ingest_packet(frame(0, start.clone(), 60_000));
     assert!(stale.events.is_empty() && stale.relay.is_none(), "stale: dropped");
 
-    let live = b.ingest_packet(frame(0, start, true, 0));
-    assert!(live.relay.is_some(), "valid frames flood like fragments");
-    assert!(matches!(&live.events[..], [MeshEvent::VoiceLive { live: true, public: true, .. }]));
-    let end = b.ingest_packet(frame(1, BurstKind::End { total_data_packets: 0, duration_ms: 0 }, true, 0));
+    let accepted = b.ingest_packet(live.clone());
+    assert!(accepted.relay.is_some(), "valid frames flood like fragments");
+    assert!(matches!(&accepted.events[..], [MeshEvent::VoiceLive { live: true, public: true, .. }]));
+    let repeat = b.ingest_packet(live);
+    assert!(repeat.duplicate.is_some() && repeat.relay.is_none() && repeat.events.is_empty());
+    let end = b.ingest_packet(frame(1, BurstKind::End { total_data_packets: 0, duration_ms: 0 }, 0));
     assert!(matches!(&end.events[..], [MeshEvent::VoiceLive { live: false, public: true, .. }]));
+}
+
+#[test]
+fn stale_or_repeated_public_voice_frames_do_not_refresh_liveness() {
+    let a = MeshRouter::new(Identity::generate("alice"));
+    let mut b = MeshRouter::new(Identity::generate("bob"));
+    // Known through a gossip-sync replay: identity learned, not live.
+    let announce = a.build_announce().unwrap();
+    let ann = witchat_protocol::Announcement::decode(&announce.payload).unwrap();
+    let alice = a.local_peer_id();
+    assert!(b.peers.learn_announce(alice.clone(), ann, true));
+    assert!(!b.peers.get(&alice).unwrap().connected, "a replayed announce is not liveness");
+
+    let frame = |seq, age_ms: u64| {
+        let body = VoiceBurst {
+            burst_id: [9; 8],
+            seq,
+            kind: BurstKind::Start { codec: witchat_protocol::voice_burst::CODEC_AAC_LC_16K_MONO },
+        }
+        .encode();
+        let mut p = Packet::new(MessageType::VoiceFrame as u8, a.identity.sender_id(), body);
+        p.ttl = DEFAULT_TTL;
+        p.timestamp -= age_ms;
+        assert!(witchat_crypto::sign_packet(&mut p, a.identity.signing_key()));
+        p
+    };
+
+    let stale = b.ingest_packet(frame(0, 60_000));
+    assert!(stale.events.is_empty() && stale.relay.is_none());
+    assert!(stale.duplicate.is_none(), "a stale frame is rejected before dedup evidence");
+    assert!(!b.peers.get(&alice).unwrap().connected, "a stale frame is not liveness evidence");
+    let repeat = b.ingest_packet(frame(0, 60_000));
+    assert!(repeat.events.is_empty() && repeat.relay.is_none() && repeat.duplicate.is_none());
+    assert!(!b.peers.get(&alice).unwrap().connected, "replayed stale traffic cannot hold a peer online");
+
+    let live = b.ingest_packet(frame(1, 0));
+    assert!(live.relay.is_some(), "an admitted frame still relays");
+    assert!(b.peers.get(&alice).unwrap().connected, "an admitted frame is liveness evidence");
 }
 
 #[test]

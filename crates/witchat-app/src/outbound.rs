@@ -649,6 +649,11 @@ fn plan_frames(
 async fn step<S: FrameSink>(sink: &S, t: &mut Transfer, evt_tx: &Sender<UiEvent>, stats: &Mutex<SendStats>) -> bool {
     if t.frames.is_none() {
         if t.job.retry_deadline.is_some_and(|at| Instant::now() > at) {
+            tracing::debug!(
+                type = MessageType::from_u8(t.job.packet.type_id).map_or("unknown", |t| t.as_str()),
+                recipient = ?fanout::recipient(&t.job.packet),
+                "directed retry expired; the spool window closed with no send attempt"
+            );
             return true;
         }
         let targets = sink.link_targets().await;
@@ -674,6 +679,11 @@ async fn step<S: FrameSink>(sink: &S, t: &mut Transfer, evt_tx: &Sender<UiEvent>
         t.frames = Some(frames);
     }
     if t.next == 0 && t.job.retry_deadline.is_some_and(|at| Instant::now() > at) {
+        tracing::debug!(
+            type = MessageType::from_u8(t.job.packet.type_id).map_or("unknown", |t| t.as_str()),
+            recipient = ?fanout::recipient(&t.job.packet),
+            "directed retry expired after planning; no frame was dispatched"
+        );
         return true;
     }
     let frames = t.frames.as_deref().unwrap_or_default();

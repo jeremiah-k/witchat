@@ -53,12 +53,8 @@ pub fn is_transient_write_error(err: &str) -> bool {
 /// `org.freedesktop.DBus.Error.UnknownObject`. The proxy is dead; the phone
 /// may be fine on a new object.
 ///
-/// Also stale: the writer's own verdict when rediscovery cannot find the
-/// characteristic in the rebuilt GATT tree (`characteristic <uuid> missing
-/// after rediscovery`), btleplug answering a write on a service the OS
-/// already tore down (`Service with UUID <uuid> not found.`), and
-/// [`crate::writer`]'s terminal verdict once its recovery budget is spent.
-/// All are matched on message shape so any UUID classifies.
+/// A stale characteristic or service cannot establish connection release.
+/// Retire its writer and let attachment own the next subscription.
 pub fn is_stale_object_error(err: &str) -> bool {
     let e = err.to_ascii_lowercase();
     if e.contains("unknownobject") || (e.contains("org.bluez") && e.contains("doesn't exist")) {

@@ -62,7 +62,7 @@ pub(crate) async fn prepare_attach(
         for attempt in 0..3 {
             match discover_once(link, native).await {
                 Err(err) => {
-                    if attempt == 2 {
+                    if attempt == 2 || native.load(Ordering::SeqCst) {
                         return Err(format!("discover {name}: {err}"));
                     }
                 }
@@ -156,10 +156,17 @@ async fn recheck_characteristic(
     }
     let exposed: Vec<String> = exposed.iter().map(|(service, count)| format!("{service}({count})")).collect();
     let mut probe = probe_within(id, SERVICE_UUID_MAINNET, native).await;
+    if native.load(Ordering::SeqCst) {
+        return Err(format!("{name}: native probe did not settle"));
+    }
     if matches!(&probe, Probe::Missing(d) if d == gatt_probe::NO_SERVICE || d == gatt_probe::NO_CHARACTERISTIC) {
         let testnet = probe_within(id, SERVICE_UUID_TESTNET, native).await;
         // Keep the mainnet diagnostic unless testnet supplies better evidence.
-        if !matches!(testnet, Probe::Unknown | Probe::Missing(_))
+        if native.load(Ordering::SeqCst) {
+            return Err(format!("{name}: native probe did not settle"));
+        }
+        if (!matches!(&testnet, Probe::Unknown)
+            && !matches!(&testnet, Probe::Missing(d) if d == gatt_probe::NO_SERVICE || d == gatt_probe::NO_CHARACTERISTIC))
             || matches!(&probe, Probe::Missing(d) if d == gatt_probe::NO_SERVICE)
         {
             probe = testnet;

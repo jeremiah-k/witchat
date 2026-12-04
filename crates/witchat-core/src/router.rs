@@ -210,6 +210,10 @@ impl MeshRouter {
         }
 
         if packet.type_id == MessageType::Fragment as u8 {
+            if packet.sender_id == self.identity.sender_id() {
+                self.drop_packet("own fragment echoed");
+                return out;
+            }
             self.assembler.gc(crate::gossip::FRAGMENT_LIFETIME);
             match Fragment::decode(&packet.payload) {
                 Some(frag) => {
@@ -228,17 +232,19 @@ impl MeshRouter {
                     let broadcast = crate::gossip::Gossip::broadcast(&packet);
                     let original_type = frag.original_type;
                     if let Some((mut reassembled, history)) =
-                        self.assembler.ingest_observed(frag, broadcast, self.public_only && packet.is_rsr)
+                        self.assembler.ingest_observed_from(packet.sender_id, frag, broadcast, packet.is_rsr)
                     {
-                        if self.public_only
-                            && (reassembled.type_id != original_type
-                                || reassembled.sender_id != packet.sender_id
-                                || !self.allows_public_packet(&reassembled))
+                        if reassembled.type_id != original_type
+                            || reassembled.sender_id != packet.sender_id
+                            || (self.public_only && !self.allows_public_packet(&reassembled))
                         {
                             self.drop_packet("public fragment envelope mismatch");
                             return out;
                         }
                         reassembled.is_rsr |= history;
+                        if history {
+                            reassembled.ttl = 0;
+                        }
                         if packet.sender_id == reassembled.sender_id {
                             if self.completed_streams.len() == COMPLETED_STREAM_CAP {
                                 self.completed_streams.pop_front();

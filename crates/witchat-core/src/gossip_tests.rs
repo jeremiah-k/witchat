@@ -342,7 +342,7 @@ fn a_repair_can_rebuild_an_expired_fragment_assembly() {
             .any(|event| matches!(event, crate::events::MeshEvent::PublicMessage(_))));
     }
     let duplicate = Fragment::decode(&pieces[0].payload).unwrap();
-    assert!(!receiver.assembler.holds(&duplicate), "completed streams cannot reopen an assembly");
+    assert!(!receiver.assembler.holds_from(pieces[0].sender_id, &duplicate), "completed streams cannot reopen an assembly");
 }
 
 #[test]

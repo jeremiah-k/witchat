@@ -46,8 +46,18 @@ impl RelaySpool {
         ingress: Option<RelayIngress>,
     ) -> bool {
         let key = (recipient, message_id);
-        if self.keys.contains(&key) || packet.payload.len() > BYTE_BUDGET {
+        if packet.payload.len() > BYTE_BUDGET {
             return false;
+        }
+        let duplicate = self.held.iter().position(|held| held.key == key);
+        if let Some(index) = duplicate {
+            if self.held[index].at <= now {
+                return false;
+            }
+            // Preserve the earlier admission and its ingress, not a newer duplicate.
+            let replaced = self.held.remove(index).expect("held index exists");
+            self.keys.remove(&replaced.key);
+            self.bytes -= replaced.packet.payload.len();
         }
         self.keys.insert(key.clone());
         self.bytes += packet.payload.len();
@@ -56,7 +66,7 @@ impl RelaySpool {
         while self.held.len() > CAPACITY || self.bytes > BYTE_BUDGET {
             self.pop_oldest();
         }
-        self.keys.contains(&key)
+        duplicate.is_none() && self.keys.contains(&key)
     }
 
     pub fn contains(&self, recipient: &str, message_id: &str) -> bool {
@@ -122,6 +132,15 @@ mod tests {
         assert_eq!(held.len(), 1);
         assert_eq!(held[0].0.payload.len(), BYTE_BUDGET);
         assert_eq!(held[0].1, t0 + Duration::from_secs(1));
+    }
+
+    #[test]
+    fn earlier_retry_preserves_original_expiry_when_duplicate_is_held() {
+        let t0 = Instant::now();
+        let mut spool = RelaySpool::default();
+        spool.hold(&packet(10), "p".into(), "same".into(), t0 + Duration::from_secs(9), None);
+        spool.hold(&packet(10), "p".into(), "same".into(), t0, None);
+        assert!(spool.drain(t0 + Duration::from_secs(65)).is_empty());
     }
 
     #[test]

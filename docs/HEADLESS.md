@@ -8,7 +8,8 @@ link — `--relay` is deliberately not reused because its setup loads relay
 settings and dials Nostr relays.
 
 The node identity is dedicated: files live in the `headless` profile folder
-(`~/.local/share/witchat/headless/identity.json`), never the user's chat
+(under the platform data directory: `$XDG_DATA_HOME` or `~/.local/share` on Linux,
+roaming application data on Windows; see `hello.identity` for the actual path), never the user's chat
 identity. Console logs go to stderr and the rotating file log; **stdout
 carries protocol lines only**.
 
@@ -31,7 +32,7 @@ bad input.
 | recent public message keys | 4096 | oldest evicted |
 | shutdown | 3 s shutdown plus 1 s process slack | exit code 3 if exceeded |
 
-Router-level dedup and fragment tables keep their existing caps.
+Router-level dedup and fragment tables keep their existing caps. Clients must fit the encoded JSON line as well as the decoded body; escaping can exceed the line limit.
 
 ## Events (stdout)
 
@@ -69,6 +70,7 @@ Router-level dedup and fragment tables keep their existing caps.
   A missing `goodbye` means radio release cannot be established. Pending sends get a terminal `uncertain` result
   before `goodbye` if they cannot finish within the drain budget.
 - `error` — refused input: `reason`, `request_id` when one was supplied.
+  Oversized or invalid UTF-8 lines cannot preserve a request ID and may report null.
   A fatal startup error can instead be the first and only line, followed by
   a failing exit. In that case `request_id` is null.
 
@@ -86,7 +88,9 @@ regard their outcome as uncertain. Interrupt and input failure also fence new
 send admission; EOF and requested shutdown may drain already admitted
 commands. After a shutdown command the parent
 can keep stdin open while waiting for the child to exit. Keep draining stdout
-through `goodbye`.
+through `goodbye`. Wait for `hello` and the radio state before sending work that requires
+a live radio. Closing stdin before discovery finishes can cancel discovery; buffered
+commands are still classified but may return `no_radio`.
 
 ## `message`
 

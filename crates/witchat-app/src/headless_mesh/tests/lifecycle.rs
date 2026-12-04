@@ -415,15 +415,20 @@ async fn fake_writer_keeps_its_generation_across_a_gated_write() {
 
 #[tokio::test]
 async fn a_buffered_announce_binds_without_reingesting_the_frame() {
-    let mut h = harness(&[LINK_IN]).await;
+    let mut h = harness(&[LINK_IN, LINK_OUT]).await;
     h.wait_for("radio_state").await;
     let announce = h.node.announce_frame();
-    h.radio.send_event(BleEvent::Frame { from: LINK_IN.into(), generation: None, data: announce.clone() });
-    h.radio.send_event(BleEvent::Connected { id: LINK_IN.into(), name: "phone".into(), generation: 1 });
-    h.radio.send_event(BleEvent::BindAnnounce { link: LinkKey { id: LINK_IN.into(), generation: 1 }, data: announce });
+    h.radio.send_event(BleEvent::Connected { id: LINK_OUT.into(), name: "phone".into(), generation: 1 });
+    h.radio.send_event(BleEvent::Frame { from: LINK_OUT.into(), generation: Some(1), data: announce.clone() });
+    h.radio.send_event(BleEvent::Connected { id: LINK_IN.into(), name: "phone".into(), generation: 2 });
+    h.radio.send_event(BleEvent::Error("before buffered bind".into()));
+    let before = h.wait_for_matching("radio_state", |state| state["reason"] == "before buffered bind").await;
+    assert_eq!(before["neighbors"], 2);
+    h.radio.send_event(BleEvent::BindAnnounce { link: LinkKey { id: LINK_IN.into(), generation: 2 }, data: announce });
     h.radio.send_event(BleEvent::Error("snapshot checkpoint".into()));
     let result = h.wait_for_matching("radio_state", |state| state["reason"] == "snapshot checkpoint").await;
-    assert_eq!(result["links"], 1);
+    assert_eq!(result["links"], 2);
+    assert_eq!(result["neighbors"], 1);
     assert_eq!(result["stats"]["dedup_drops"], 0);
     h.stop().await;
 }

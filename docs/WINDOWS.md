@@ -23,6 +23,12 @@ path. With advertising enabled, a `sent_local` result listing an `in:` writer
 in its common `links` field confirms local handoff of every frame on that
 writer. A `partial` result's `links_per_frame` does not establish this.
 
+A stale GATT object retires the whole writer generation; a replacement must
+connect, discover and subscribe again. A timed-out native operation does not
+establish that Windows cancelled it. An incomplete shutdown census preserves
+previously recorded connection evidence. After an identity wipe, reconnect
+BLE peers before relying on new directed bindings.
+
 ## cargo not recognized
 
 A PowerShell session opened before rustup was installed, or without `%USERPROFILE%\.cargo\bin` on PATH, throws `CommandNotFoundException`. The portable `dist\windows\witchat.exe` does not need cargo.

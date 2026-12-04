@@ -544,17 +544,17 @@ mod server {
                     if !retained {
                         let _ = ctx.events.send(BleEvent::Error("incoming BLE stream capacity exhausted".into()));
                     }
+                    // Subscription changes are normally reported separately.
+                    // Defer a fresh snapshot rather than blocking the write reply.
+                    if !known && sender.as_ref().is_some() {
+                        ctx.refresh_needed.store(true, Ordering::Release);
+                    }
                     if with_response {
                         if retained {
                             request.Respond()?;
                         } else {
                             request.RespondWithProtocolError(0x11)?; // Insufficient Resources
                         }
-                    }
-                    // Subscription changes are normally reported separately.
-                    // Defer a fresh snapshot rather than blocking the write reply.
-                    if !known && sender.as_ref().is_some() {
-                        ctx.refresh_needed.store(true, Ordering::Release);
                     }
                     Ok(())
                 })();

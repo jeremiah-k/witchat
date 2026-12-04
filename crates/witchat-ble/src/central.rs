@@ -253,6 +253,8 @@ pub struct LinkHandoff {
 /// An incomplete census does not itself imply that local release failed.
 #[derive(Debug)]
 pub struct ShutdownReport {
+    /// Local native owners settled; BlueR requests daemon unregistration on drop
+    /// without exposing the acknowledgement.
     pub radio_released: bool,
     pub os_held_links: Vec<String>,
     pub os_held_links_known: bool,
@@ -322,6 +324,8 @@ pub struct BleCentral {
     peripheral_shutdown: Mutex<Option<watch::Receiver<Option<bool>>>>,
     #[cfg(target_os = "linux")]
     peripheral_shutdown: Mutex<Option<watch::Receiver<Option<BlueZShutdownOutcome>>>>,
+    #[cfg(target_os = "linux")]
+    notification_adapter: std::sync::Mutex<Option<bluer::Adapter>>,
     #[cfg(any(windows, target_os = "linux"))]
     pub(crate) peripheral_gate: Mutex<()>,
 }
@@ -380,6 +384,8 @@ impl BleCentral {
             peripheral_shutdown: Mutex::new(None),
             #[cfg(target_os = "linux")]
             peripheral_shutdown: Mutex::new(None),
+            #[cfg(target_os = "linux")]
+            notification_adapter: std::sync::Mutex::new(None),
             #[cfg(any(windows, target_os = "linux"))]
             peripheral_gate: Mutex::new(()),
         })
@@ -576,7 +582,7 @@ impl BleCentral {
                 Err(err) => {
                     scanning = false;
                     self.scan_alive.store(false, Ordering::SeqCst);
-                    self.drop_all_links().await;
+                    // Scan failure alone does not end an established GATT connection.
                     self.publish_scan_status(false, explain_scan_error(&err));
                     if !is_retryable_scan_error(&err) {
                         tokio::time::sleep(Duration::from_secs(5)).await;
@@ -740,6 +746,7 @@ impl BleCentral {
             let inflight = self.inflight.clone();
             let failed = self.shutdown_cleanup_failed.clone();
             let cleanup_id = id.clone();
+            let unknown = self.native_operation_unknown.clone();
             failed.lock().await.observe(&id);
             tokio::spawn(async move {
                 let result = tokio::time::timeout(SHUTDOWN_DISCONNECT, peripheral.disconnect()).await;
@@ -748,6 +755,9 @@ impl BleCentral {
                         failed.lock().await.forget(&cleanup_id);
                     }
                     result => {
+                        if result.is_err() {
+                            unknown.store(true, Ordering::SeqCst);
+                        }
                         warn!(id = %cleanup_id, ?result, "attach disconnect did not complete successfully");
                     }
                 }
@@ -767,7 +777,6 @@ impl BleCentral {
     fn note_cancelled_attach(&self) {
         // btleplug can drop a WinRT async operation without acknowledging
         // native cancellation. A later snapshot cannot settle that operation.
-        #[cfg(windows)]
         self.native_operation_unknown.store(true, Ordering::SeqCst);
     }
 
@@ -779,6 +788,7 @@ impl BleCentral {
         // OS census cannot settle it.
         if native.load(Ordering::SeqCst) {
             self.note_cancelled_attach();
+            return Err(format!("{name}: native attach did not settle"));
         }
         let (characteristic, notifications) = match prepared {
             Some(found) => found?,
@@ -1050,6 +1060,7 @@ impl BleCentral {
         match tokio::time::timeout(DESKTOP_SHUTDOWN_TIMEOUT, async {
             let mut observed_ids = self.begin_shutdown().await;
             observed_ids.extend(saved_peers.into_iter().map(|id| format!("in:{id}")));
+            self.write_fence.wait_settled().await;
             self.shutdown_report(false, observed_ids).await
         })
         .await
@@ -1078,7 +1089,13 @@ impl BleCentral {
         #[cfg(any(windows, target_os = "linux"))]
         let advertised = server.is_some();
         #[cfg(target_os = "linux")]
-        let notification_adapter = server.as_ref().map(|server| server.adapter());
+        let notification_adapter = {
+            let mut adapter = self.notification_adapter.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(server) = server.as_ref() {
+                *adapter = Some(server.adapter());
+            }
+            adapter.clone()
+        };
         #[cfg(target_os = "linux")]
         let (peripheral_released, subscribers, subscribers_known) = {
             let mut cleanup = self.peripheral_shutdown.lock().await;
@@ -1116,14 +1133,19 @@ impl BleCentral {
         // before draining the published links. Advertising and scanning do
         // not have to wait for that phone's native disconnect.
         let _attach = self.attach_gate.lock().await;
-        let history_incomplete = {
-            let history = self.observed_addresses.lock().await;
+        // Record candidates before removing their only live registry entry.
+        // No await separates publication of the history from the drain.
+        let (ids, history_incomplete) = {
+            let mut links = self.links.lock().await;
+            let mut history = self.observed_addresses.lock().await;
+            let ids: Vec<String> = links.keys().cloned().collect();
+            for id in &ids {
+                history.observe(id);
+            }
             observed_ids.extend(history.addresses.iter().cloned());
-            history.incomplete
+            links.clear();
+            (ids, history.incomplete)
         };
-        let links: Vec<(String, Link)> = self.links.lock().await.drain().collect();
-        let ids: Vec<String> = links.iter().map(|(id, _)| id.clone()).collect();
-        drop(links);
         // Only the writer owns disconnect, even for a retired link. Do not
         // issue a second native disconnect from the desktop reset path.
         let wait = async {
@@ -1148,14 +1170,25 @@ impl BleCentral {
         }
         let links = ids.len();
         #[cfg(target_os = "linux")]
+        {
+            let mut history = self.observed_addresses.lock().await;
+            for id in &subscribers {
+                history.observe(id);
+            }
+
+        }
+        #[cfg(target_os = "linux")]
+        let history_incomplete = history_incomplete || self.observed_addresses.lock().await.incomplete;
+        #[cfg(target_os = "linux")]
         observed_ids.extend(ids.into_iter().chain(subscribers));
         #[cfg(target_os = "linux")]
         let (held, held_known) = {
+            let has_notification_adapter = notification_adapter.is_some();
             let (mut held, inbound_known) = match notification_adapter {
                 Some(adapter) => crate::bluez_server::connected_subscribers(&adapter, &observed_ids).await,
-                None => (Vec::new(), observed_ids.iter().all(|id| !id.starts_with("in:"))),
+                None => (Vec::new(), true),
             };
-            let (outbound_held, outbound_known) = linux_held_outbound(&self.adapter, &observed_ids).await;
+            let (outbound_held, outbound_known) = linux_held_outbound(&self.adapter, &observed_ids, !has_notification_adapter).await;
             held.extend(outbound_held);
             held.sort_unstable();
             held.dedup();
@@ -1217,6 +1250,12 @@ impl BleCentral {
         ids.extend(self.shutdown_cleanup_failed.lock().await.addresses.iter().cloned());
         ids.sort_unstable();
         ids.dedup();
+        {
+            let mut history = self.observed_addresses.lock().await;
+            for id in &ids {
+                history.observe(id);
+            }
+        }
         ids
     }
 
@@ -1291,9 +1330,9 @@ fn held_by_os(ids: &[String]) -> (Vec<String>, bool) {
 }
 
 #[cfg(target_os = "linux")]
-async fn linux_held_outbound(adapter: &Adapter, ids: &[String]) -> (Vec<String>, bool) {
+async fn linux_held_outbound(adapter: &Adapter, ids: &[String], include_inbound: bool) -> (Vec<String>, bool) {
     const QUERY: Duration = Duration::from_millis(200);
-    let wanted: HashSet<_> = ids.iter().filter(|id| !id.starts_with("in:")).collect();
+    let wanted: HashSet<_> = ids.iter().filter(|id| include_inbound || !id.starts_with("in:")).collect();
     if wanted.is_empty() {
         return (Vec::new(), true);
     }
@@ -1302,7 +1341,11 @@ async fn linux_held_outbound(adapter: &Adapter, ids: &[String]) -> (Vec<String>,
     };
     let by_id: HashMap<_, _> = peripherals.iter().map(|peripheral| (peripheral.id().to_string(), peripheral)).collect();
     let observations = futures::future::join_all(wanted.into_iter().map(|id| {
-        let peripheral = by_id.get(id);
+        let peripheral = if let Some(address) = id.strip_prefix("in:bluez:").or_else(|| id.strip_prefix("in:")) {
+            peripherals.iter().find(|p| p.address().to_string().eq_ignore_ascii_case(address))
+        } else {
+            by_id.get(id).copied()
+        };
         async move {
             let address = peripheral.map_or_else(|| id.clone(), |p| p.address().to_string());
             let connected = match peripheral {

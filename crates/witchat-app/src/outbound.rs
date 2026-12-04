@@ -179,7 +179,7 @@ pub struct SendStats {
     pub no_link: u64,
     /// Directed packets held for a link (see `relay_spool`).
     pub spooled: u64,
-    /// Held packets with every frame admitted to at least one local queue.
+    /// Held packets handed off in full by one or more writer generations.
     pub spool_sent: u64,
 }
 
@@ -515,9 +515,10 @@ async fn step<S: FrameSink>(sink: &S, t: &mut Transfer, evt_tx: &Sender<UiEvent>
     }
     let frames = t.frames.as_deref().unwrap_or_default();
     let total = frames.len();
+    let tracked = t.job.report || t.job.progress.is_some() || t.job.retry_deadline.is_some();
     if let Some(frame) = frames.get(t.next).filter(|_| !t.targets.as_ref().is_some_and(Vec::is_empty)) {
         let skip = if t.targets.is_some() { Vec::new() } else { t.job.skip(total) };
-        let count = if t.job.report || t.job.progress.is_some() {
+        let count = if tracked {
             let receipts = sink.broadcast_tracked(frame, &skip, t.targets.as_deref()).await;
             t.uncertain |= receipts.iter().any(|receipt| !receipt.handed_off);
             retain_successful_writers(&mut t.targets, &receipts);
@@ -525,7 +526,7 @@ async fn step<S: FrameSink>(sink: &S, t: &mut Transfer, evt_tx: &Sender<UiEvent>
         } else {
             sink.broadcast(frame, &skip, t.targets.as_deref()).await
         };
-        t.delivered = if t.job.report || t.job.progress.is_some() { count } else { t.delivered.max(count) };
+        t.delivered = if tracked { count } else { t.delivered.max(count) };
         t.accepted_frames += usize::from(count > 0);
         t.next += 1;
     }
@@ -920,6 +921,36 @@ mod tests {
         let held = spool.lock().unwrap().drain(Instant::now());
         assert_eq!(held.len(), 1);
         assert_eq!(held[0].1, since);
+    }
+
+    #[tokio::test]
+    async fn a_held_packet_is_not_sent_if_its_only_remaining_writer_is_lost() {
+        let target = |id: &str| LinkTarget {
+            key: LinkKey { id: id.into(), generation: 1 },
+            write_limit: Some(64),
+            packet_capacity: Some(64),
+        };
+        let sink = ChangingSink { targets: Mutex::new(vec![target("first"), target("second")]), ..Default::default() };
+        let mut transfer = Transfer::new(Job {
+            packet: packet(MessageType::NoiseEncrypted, 200),
+            plan: Plan::default(),
+            routing: None,
+            spool: None,
+            retry_deadline: Some(Instant::now() + Duration::from_secs(5)),
+            report: false,
+            progress: None,
+        });
+        let (tx, _) = std::sync::mpsc::channel();
+        let stats = Mutex::new(SendStats::default());
+        assert!(!step(&sink, &mut transfer, &tx, &stats).await);
+        sink.targets.lock().unwrap().retain(|link| link.key.id == "first");
+        assert!(!step(&sink, &mut transfer, &tx, &stats).await);
+        sink.targets.lock().unwrap().push(target("second"));
+        sink.targets.lock().unwrap().retain(|link| link.key.id == "second");
+        assert!(step(&sink, &mut transfer, &tx, &stats).await);
+
+        assert_eq!(stats.lock().unwrap().spool_sent, 0);
+        assert_eq!(sink.seen.lock().unwrap().last().unwrap(), &[target("first").key]);
     }
 
     #[tokio::test]

@@ -95,9 +95,7 @@ commands are still classified but may return `no_radio`.
 ## `message`
 
 ```json
-{"v":1,"type":"message","key":"bitchat.pub.v1:<sender_hex>:<timestamp_ms>:<sha256-of-body>",
- "peer_id":"<sender_hex>","display_name":"<nick>","timestamp_ms":1700000000000,
- "text":"hello","provenance":"live","verified":true,"ingress":"in:AA","hops_left":7}
+{"v":1,"type":"message","key":"bitchat.pub.v1:<sender_hex>:<timestamp_ms>:<sha256-of-body>","peer_id":"<sender_hex>","display_name":"<nick>","timestamp_ms":1700000000000,"text":"hello","provenance":"live","verified":true,"ingress":"in:AA","hops_left":7}
 ```
 
 - **`key`** is the stable native key: `bitchat.pub.v1:` + sender id hex +
@@ -202,3 +200,8 @@ handoff evidence, admission limits, and shutdown. The Unix process test
 keeps stdin open past the former lifetime limit, sends a shutdown command,
 and checks that the process supervisor exits with the pipe still open.
 The process tests also exercise bounded input and blocked stdout.
+
+Sync replies use a bounded continuation (512 packets, 4 MiB of retained payload,
+one tracked replay at a time). Refused queue admission is retried until the
+original 60-second allowance expires. `sync_reply_drops` counts overflow and
+expired or otherwise refused entries; peer repair remains best-effort.

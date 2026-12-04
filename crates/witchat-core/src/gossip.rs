@@ -19,7 +19,7 @@ const MAX_AGE_MS: u64 = 900_000;
 /// iOS `stalePeerTimeoutSeconds`: older announces are not offered.
 const ANNOUNCE_FRESH_MS: u64 = 60_000;
 /// iOS `bleMaxTimestampSkewMs`-style bound on future-dated packets.
-const MAX_FUTURE_MS: u64 = 120_000;
+pub const MAX_FUTURE_MS: u64 = 120_000;
 const GCS_MAX_BYTES: usize = 400;
 const GCS_FPR: f64 = 0.01;
 const ASK_EVERY: Duration = Duration::from_secs(15);
@@ -32,6 +32,9 @@ const BUNDLE_MAX_AGE_MS: u64 = 24 * 60 * 60 * 1000;
 const ASK_BUNDLES_EVERY: Duration = Duration::from_secs(60);
 /// iOS `fragmentCapacity`, `maxFragmentBytes`, `fragmentSyncIntervalSeconds`.
 const FRAGMENT_CAP: usize = 600;
+/// Cap on fragment packets in one sync reply, so a repair burst cannot
+/// exceed the bounded outbound queue and drop its own tail.
+const FRAGMENTS_PER_ANSWER: usize = 32;
 const FRAGMENT_BYTES: usize = 1024 * 1024;
 const ASK_FRAGMENTS_EVERY: Duration = Duration::from_secs(30);
 /// iOS BLE cleanup: a broadcast reassembly quiet this long is asked for
@@ -241,9 +244,14 @@ impl Gossip {
                 Some(ids) => p.payload.get(..8).is_some_and(|stream| ids.iter().any(|id| id[..] == *stream)),
                 None => req.since.is_none_or(|s| p.timestamp >= s),
             };
-            out.extend(
-                self.fragments.iter().filter(|(id, p)| wanted(p) && !have.might_contain(id)).map(|(_, p)| p.clone()),
-            );
+            let mut held: Vec<&Packet> = self.fragments.iter().map(|(_, p)| p).filter(|p| wanted(p)).collect();
+            // A repair reply must fit the bounded outbound queue. Prefer
+            // the newest pieces; a requester that still misses older ones
+            // asks again, and its filter advances as pieces land, so no
+            // missing piece is starved by a reply the queue would drop.
+            held.sort_by_key(|p| (std::cmp::Reverse(p.timestamp), gcs::packet_id(p)));
+            held.retain(|p| !have.might_contain(&gcs::packet_id(p)));
+            out.extend(held.into_iter().take(FRAGMENTS_PER_ANSWER).cloned());
         }
         for packet in &mut out {
             packet.ttl = 0;
@@ -290,6 +298,9 @@ fn clean(packet: &Packet) -> Packet {
 impl MeshRouter {
     /// Keep a public message or our own announce for gossip sync.
     pub fn remember_public(&mut self, packet: &Packet) {
+        if self.public_only && !self.allows_public_packet(packet) {
+            return;
+        }
         self.gossip.seen(packet, witchat_protocol::packet::now_millis());
     }
 
@@ -375,13 +386,19 @@ impl MeshRouter {
     }
 
     pub(crate) fn handle_request_sync(&mut self, sender: &PeerId, packet: &Packet, out: &mut Ingest) {
-        if packet.recipient_id.is_some() && !self.is_for_us(packet) {
+        // The all-ones recipient is a broadcast request; answer it like an
+        // unaddressed one. A request addressed to another peer is not ours.
+        if !Gossip::broadcast(packet) && packet.recipient_id.is_some() && !self.is_for_us(packet) {
             return;
         }
         let Some(req) = RequestSync::decode(&packet.payload) else {
             self.drop_packet("sync request undecodable");
             return;
         };
+        if self.public_only && req.types.is_some_and(|types| types & !(PUBLIC_MESSAGES | fragment_types()) != 0) {
+            self.drop_packet("sync selector outside public mesh scope");
+            return;
+        }
         if !self.gossip.may_answer(&sender.hex, Instant::now()) {
             self.stats.sync.rate_limited += 1;
             tracing::debug!(peer = %sender.hex, "sync: request rate-limited");

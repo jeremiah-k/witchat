@@ -9,15 +9,24 @@ use witchat_protocol::{split_packet, Announcement, ChatMessage, Fragment, Messag
 
 const DEDUP_CAP: usize = 4096;
 const RELAYED_FOR_CAP: usize = 4096;
+const COMPLETED_STREAM_CAP: usize = 256;
 
-/// BLE frames for `packet`, fragmented so each fits one write of
-/// `link_limit` bytes when the link's MTU is known.
+/// BLE frames for `packet`, sized to fit a known link limit when
+/// the resulting fragment count is within the wire limit.
 pub fn frames_for_link(packet: &Packet, link_limit: Option<usize>) -> Vec<Vec<u8>> {
-    let len = packet.encode(false).map_or(0, |b| b.len());
-    let chunk = witchat_protocol::fragment::chunk_for_link(link_limit, len);
+    let Some(encoded) = packet.encode(false) else { return Vec::new() };
+    // Repair pieces already belong to a wire stream. A nested Fragment is
+    // not a valid public repair and would also change the requested stream ID.
+    if packet.type_id == MessageType::Fragment as u8 {
+        return vec![encoded];
+    }
+    if link_limit.is_some_and(|limit| encoded.len() <= limit) {
+        return vec![encoded];
+    }
+    let chunk = witchat_protocol::fragment::chunk_for_link(link_limit, encoded.len(), packet.recipient_id.is_some());
     match split_packet(packet, Some(chunk)) {
-        Some(parts) => parts.into_iter().filter_map(|p| p.encode(false)).collect(),
-        None => packet.encode(false).into_iter().collect(),
+        Some(parts) => parts.into_iter().map(|p| p.encode(false)).collect::<Option<Vec<_>>>().unwrap_or_default(),
+        None => Vec::new(),
     }
 }
 
@@ -26,6 +35,7 @@ pub struct MeshRouter {
     pub peers: PeerTable,
     pub sessions: SessionTable,
     pub(crate) assembler: FragmentAssembler,
+    pub(crate) completed_streams: VecDeque<([u8; 8], [u8; 8])>,
     seen: HashSet<String>,
     seen_order: VecDeque<String>,
     pub(crate) gossip: crate::gossip::Gossip,
@@ -49,6 +59,7 @@ impl MeshRouter {
             peers: PeerTable::default(),
             sessions: SessionTable::default(),
             assembler: FragmentAssembler::new(),
+            completed_streams: VecDeque::new(),
             seen: HashSet::new(),
             seen_order: VecDeque::new(),
             gossip: Default::default(),
@@ -124,7 +135,7 @@ impl MeshRouter {
             return None;
         }
         let packet = Packet::decode(raw)?;
-        if packet.is_rsr || packet.ttl < DEFAULT_TTL {
+        if !packet.is_direct_announce() {
             return None;
         }
         let sender = PeerId::from_routing_bytes(&packet.sender_id)?;
@@ -146,15 +157,28 @@ impl MeshRouter {
             ttl = packet.ttl,
             "ingest packet"
         );
-        if !self.mark_seen(&packet, &mut out.duplicate) {
+        // Fragment retention belongs to the assembler. A repair piece may
+        // have been observed before its assembly was evicted or expired.
+        if !matches!(MessageType::from_u8(packet.type_id), Some(MessageType::Fragment | MessageType::VoiceFrame))
+            && !self.mark_seen(&packet, &mut out.duplicate)
+        {
             tracing::trace!(ty = type_name, "drop: duplicate");
             self.drop_packet("duplicate");
             return out;
         }
 
         if packet.type_id == MessageType::Fragment as u8 {
+            if packet.sender_id == self.identity.sender_id() {
+                self.drop_packet("own fragment echoed");
+                return out;
+            }
+            self.assembler.gc(crate::gossip::FRAGMENT_LIFETIME);
             match Fragment::decode(&packet.payload) {
                 Some(frag) => {
+                    let stream = (packet.sender_id, frag.id);
+                    if self.completed_streams.contains(&stream) {
+                        return out;
+                    }
                     tracing::debug!(
                         index = frag.index,
                         total = frag.total,
@@ -164,8 +188,26 @@ impl MeshRouter {
                     );
                     self.remember_public(&packet);
                     let broadcast = crate::gossip::Gossip::broadcast(&packet);
-                    if let Some(reassembled) = self.assembler.ingest_from(frag, broadcast) {
-                        return self.ingest_packet(reassembled);
+                    let original_type = frag.original_type;
+                    if let Some((mut reassembled, history)) =
+                        self.assembler.ingest_observed_from(packet.sender_id, frag, broadcast, packet.is_rsr)
+                    {
+                        if reassembled.sender_id != packet.sender_id || reassembled.type_id != original_type {
+                            self.drop_packet("fragment envelope mismatch");
+                            return out;
+                        }
+                        reassembled.is_rsr |= history;
+                        if history {
+                            reassembled.ttl = 0;
+                        }
+                        let accepted = self.ingest_packet(reassembled);
+                        if !accepted.events.is_empty() || !accepted.outbox.is_empty() || accepted.relay.is_some() {
+                            if self.completed_streams.len() == COMPLETED_STREAM_CAP {
+                                self.completed_streams.pop_front();
+                            }
+                            self.completed_streams.push_back(stream);
+                        }
+                        return accepted;
                     }
                 }
                 None => {
@@ -267,6 +309,7 @@ impl MeshRouter {
                         "drop: announce TLV decode failed"
                     );
                     self.drop_packet("announce undecodable");
+                    return;
                 }
                 out.relay = self.maybe_relay(&packet);
             }
@@ -300,6 +343,7 @@ impl MeshRouter {
                             "drop: public payload is not UTF-8 or legacy ChatMessage"
                         );
                         self.drop_packet("public payload undecodable");
+                        return;
                     }
                 }
                 out.relay = self.maybe_relay(&packet);
@@ -350,7 +394,7 @@ impl MeshRouter {
     }
 
     /// False for a duplicate, whose key is then left in `duplicate`.
-    fn mark_seen(&mut self, packet: &Packet, duplicate: &mut Option<String>) -> bool {
+    pub(crate) fn mark_seen(&mut self, packet: &Packet, duplicate: &mut Option<String>) -> bool {
         let key = Self::dedup_key(packet);
         if !self.seen.insert(key.clone()) {
             *duplicate = Some(key);
@@ -398,6 +442,51 @@ fn decode_public_content(payload: &[u8]) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn repair_fragment_is_never_nested_for_a_smaller_link() {
+        let message = Packet::new(MessageType::Message as u8, [1; 8], (0..200).map(|n| n as u8).collect());
+        let first = frames_for_link(&message, Some(100)).remove(0);
+        let fragment = Packet::decode(&first).unwrap();
+        assert!(first.len() > 64);
+        assert_eq!(frames_for_link(&fragment, Some(64)), vec![first]);
+    }
+
+    #[test]
+    fn broadcast_fragments_use_the_full_capacity_of_a_small_packet_writer() {
+        let packet = Packet::new(MessageType::Message as u8, [1; 8], (0..60).collect());
+        let frames = frames_for_link(&packet, Some(40));
+        assert!(frames.len() > 1);
+        assert!(frames.iter().all(|frame| frame.len() <= 40 && Packet::decode(frame).is_some()));
+    }
+
+    #[test]
+    fn oversized_packet_is_not_submitted_as_one_native_write() {
+        let mut packet =
+            Packet::new(MessageType::NoiseEncrypted as u8, [1; 8], (0..400_000).map(|n| n as u8).collect());
+        packet.version = 2;
+        let frames = frames_for_link(&packet, Some(64));
+        assert!(packet.encode(false).unwrap().len() > 256 * 1267);
+        assert!(frames.is_empty());
+    }
+
+    #[test]
+    fn negotiated_limit_keeps_complete_packets_and_fits_small_fragments() {
+        let short = Packet::new(MessageType::Message as u8, [1; 8], vec![b'x'; 26]);
+        let whole = short.encode(false).unwrap();
+        assert_eq!(frames_for_link(&short, Some(whole.len())), vec![whole]);
+
+        let long = Packet::new(MessageType::Message as u8, [1; 8], (0..200).map(|byte| byte as u8).collect());
+        let frames = frames_for_link(&long, Some(64));
+        assert!(frames.len() > 1);
+        assert!(frames.iter().all(|frame| frame.len() <= 64));
+        let mut assembler = FragmentAssembler::new();
+        let completed = frames.into_iter().find_map(|frame| {
+            let packet = Packet::decode(&frame).unwrap();
+            assembler.ingest(Fragment::decode(&packet.payload).unwrap())
+        });
+        assert_eq!(completed.unwrap().payload, long.payload);
+    }
+
     use super::*;
     use witchat_crypto::Identity;
     use witchat_protocol::RequestSync;

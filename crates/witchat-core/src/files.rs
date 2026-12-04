@@ -131,6 +131,10 @@ impl MeshRouter {
             self.drop_packet("voice frame rejected");
             return;
         }
+        if !self.mark_seen(packet, &mut out.duplicate) {
+            self.drop_packet("duplicate");
+            return;
+        }
         out.relay = self.maybe_relay(packet);
         self.track_burst(sender, &packet.payload, true, out);
     }

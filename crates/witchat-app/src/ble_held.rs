@@ -4,6 +4,7 @@
 //! instead of after attach timeouts.
 
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 const FILE: &str = "ble-held.txt";
@@ -33,7 +34,18 @@ fn save_to(path: &Path, phones: &[String]) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
     }
-    fs::write(path, phones.join("\n"))
+    let tmp = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
+    let result = (|| {
+        let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        file.write_all(phones.join("\n").as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp, path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
 }
 
 /// Include persisted peers in the same scoped census used for this run.
@@ -62,7 +74,15 @@ fn save_report_to(path: &Path, report: &witchat_ble::ShutdownReport) -> std::io:
     if report.os_held_links_known {
         return save_to(path, &report.os_held_links);
     }
-    let mut phones = load_from(path)?;
+    let mut phones = match load_from(path) {
+        Ok(phones) => phones,
+        Err(err) if err.kind() == std::io::ErrorKind::InvalidData => {
+            // Preserve the damaged evidence before replacing the active record.
+            fs::copy(path, path.with_extension(format!("{}.damaged", uuid::Uuid::new_v4())))?;
+            Vec::new()
+        }
+        Err(err) => return Err(err),
+    };
     phones.extend(report.os_held_links.iter().cloned());
     phones.sort_unstable();
     phones.dedup();
@@ -94,6 +114,7 @@ pub async fn still_held() -> Vec<String> {
     tokio::task::spawn_blocking(move || {
         let mut held = Vec::new();
         let mut retained = Vec::new();
+        let original_count = phones.len();
         for phone in phones {
             match witchat_ble::radio::os_connected(&phone) {
                 Some(true) => {
@@ -104,8 +125,10 @@ pub async fn still_held() -> Vec<String> {
                 None => retained.push(phone),
             }
         }
-        if let Err(err) = save_to(&path, &retained) {
-            tracing::warn!(%err, "could not update recorded Bluetooth connections");
+        if retained.len() != original_count {
+            if let Err(err) = save_to(&path, &retained) {
+                tracing::warn!(%err, "could not update recorded Bluetooth connections");
+            }
         }
         held
     })

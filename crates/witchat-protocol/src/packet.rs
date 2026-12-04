@@ -1,5 +1,6 @@
 use crate::binary;
 use crate::constants::{RECIPIENT_ID_SIZE, SENDER_ID_SIZE};
+use crate::message_type::MessageType;
 
 /// Payload bytes as the originator put them on the wire, set by
 /// [`Packet::decode`] so re-encodes reuse them (Android `WirePayload`).
@@ -63,6 +64,11 @@ pub struct Packet {
 }
 
 impl Packet {
+    /// A live announce that may identify a link, subject to signature verification.
+    pub fn is_direct_announce(&self) -> bool {
+        self.type_id == MessageType::Announce as u8 && !self.is_rsr && self.ttl >= crate::constants::DEFAULT_TTL
+    }
+
     pub fn new(type_id: u8, sender_id: [u8; SENDER_ID_SIZE], payload: Vec<u8>) -> Self {
         Self {
             version: 1,

@@ -12,13 +12,13 @@
 //! would churn link-up/link-closed every cooldown.
 
 use crate::gatt_probe::{self, Probe};
-use crate::native::NativeGatt;
+use crate::native::{supports_duplex, NativeGatt, Notifications};
 use crate::scan_error::is_object_closed_error;
-use btleplug::api::{CharPropFlags, Characteristic};
+use btleplug::api::Characteristic;
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
-use tracing::{info, warn};
+use tracing::info;
 use uuid::Uuid;
 use witchat_protocol::constants::{CHARACTERISTIC_UUID, SERVICE_UUID_MAINNET, SERVICE_UUID_TESTNET};
 
@@ -47,7 +47,7 @@ pub(crate) async fn prepare_attach(
     id: &str,
     name: &str,
     native: &AtomicBool,
-) -> Result<Characteristic, String> {
+) -> Result<(Characteristic, Notifications), String> {
     let mut recreates = 0;
     loop {
         info!(%id, %name, "GATT connect");
@@ -62,13 +62,13 @@ pub(crate) async fn prepare_attach(
         for attempt in 0..3 {
             match discover_once(link, native).await {
                 Err(err) => {
-                    if attempt == 2 {
+                    if attempt == 2 || native.load(Ordering::SeqCst) {
                         return Err(format!("discover {name}: {err}"));
                     }
                 }
                 Ok(chars) => {
                     seen = chars;
-                    if let Some(found) = seen.iter().find(|c| c.uuid == CHARACTERISTIC_UUID).cloned() {
+                    if let Some(found) = select_characteristic(&seen, name)? {
                         characteristic = Some(found);
                         break;
                     }
@@ -80,34 +80,61 @@ pub(crate) async fn prepare_attach(
             Some(found) => found,
             None => recheck_characteristic(link, id, name, native, &seen).await?,
         };
-        if characteristic.properties.contains(CharPropFlags::NOTIFY)
-            || characteristic.properties.contains(CharPropFlags::INDICATE)
-        {
-            match attach_operation(native, tokio::time::timeout(SUBSCRIBE_TIMEOUT, link.subscribe(&characteristic)))
-                .await
-            {
-                Ok(Ok(())) => {
-                    info!(%name, "subscribed to notifications");
-                    return Ok(characteristic);
-                }
-                // The objects behind this device are closed; the same call on
-                // the same objects fails the same way, so rebuild the device
-                // instead of tolerating a dead subscribe.
-                Ok(Err(err)) if is_object_closed_error(&err) => {
-                    if recreates >= SUBSCRIBE_RECREATES {
-                        return Err(format!("subscribe {name}: {err}"));
-                    }
-                    recreates += 1;
-                    info!(%name, recreation = recreates, "the GATT objects closed under the subscribe; rebuilding the device");
-                    let _ = tokio::time::timeout(crate::central::SHUTDOWN_DISCONNECT, link.disconnect()).await;
-                    continue;
-                }
-                Ok(Err(err)) => warn!(%name, "subscribe failed: {err}"),
-                Err(_) => return Err(format!("subscribe {name}: timed out")),
+        // Capture the receive stream before the peer can send its first value.
+        // Each object rebuild drops this attempt's stream with the subscription.
+        let subscribe = async {
+            let notifications = link.notifications().await?;
+            link.subscribe(&characteristic).await?;
+            Ok::<_, String>(notifications)
+        };
+        match attach_operation(native, tokio::time::timeout(SUBSCRIBE_TIMEOUT, subscribe)).await {
+            Ok(Ok(notifications)) => {
+                info!(%name, "subscribed to notifications");
+                return Ok((characteristic, notifications));
             }
+            // The objects behind this device are closed; the same call on
+            // the same objects fails the same way, so rebuild the device
+            // instead of tolerating a dead subscribe.
+            Ok(Err(err)) if is_object_closed_error(&err) => {
+                if recreates >= SUBSCRIBE_RECREATES {
+                    return Err(format!("subscribe {name}: {err}"));
+                }
+                recreates += 1;
+                info!(%name, recreation = recreates, "the GATT objects closed under the subscribe; rebuilding the device");
+                match attach_operation(
+                    native,
+                    tokio::time::timeout(crate::central::SHUTDOWN_DISCONNECT, link.disconnect()),
+                )
+                .await
+                {
+                    Ok(Ok(())) => {}
+                    Ok(Err(err)) => return Err(format!("rebuild {name}: {err}")),
+                    Err(_) => return Err(format!("rebuild {name}: disconnect timed out")),
+                }
+                continue;
+            }
+            Ok(Err(err)) => return Err(format!("subscribe {name}: {err}")),
+            Err(_) => return Err(format!("subscribe {name}: timed out")),
         }
-        return Ok(characteristic);
     }
+}
+
+/// Select a complete mesh characteristic, ignoring UUID matches outside either mesh service.
+fn select_characteristic(chars: &[Characteristic], name: &str) -> Result<Option<Characteristic>, String> {
+    let mut mesh = chars
+        .iter()
+        .filter(|characteristic| {
+            characteristic.uuid == CHARACTERISTIC_UUID
+                && [SERVICE_UUID_MAINNET, SERVICE_UUID_TESTNET].contains(&characteristic.service_uuid)
+        })
+        .peekable();
+    if mesh.peek().is_none() {
+        return Ok(None);
+    }
+    mesh.find(|characteristic| supports_duplex(characteristic))
+        .cloned()
+        .map(Some)
+        .ok_or_else(|| format!("{name}: mesh characteristic requires write and notify or indicate support"))
 }
 
 /// Discovery came back without our characteristic. Ask the phone why (see
@@ -129,14 +156,27 @@ async fn recheck_characteristic(
     }
     let exposed: Vec<String> = exposed.iter().map(|(service, count)| format!("{service}({count})")).collect();
     let mut probe = probe_within(id, SERVICE_UUID_MAINNET, native).await;
-    if matches!(&probe, Probe::Missing(d) if d == gatt_probe::NO_SERVICE) {
-        probe = probe_within(id, SERVICE_UUID_TESTNET, native).await;
+    if native.load(Ordering::SeqCst) {
+        return Err(format!("{name}: native probe did not settle"));
+    }
+    if matches!(&probe, Probe::Missing(d) if d == gatt_probe::NO_SERVICE || d == gatt_probe::NO_CHARACTERISTIC) {
+        let testnet = probe_within(id, SERVICE_UUID_TESTNET, native).await;
+        // Keep the mainnet diagnostic unless testnet supplies better evidence.
+        if native.load(Ordering::SeqCst) {
+            return Err(format!("{name}: native probe did not settle"));
+        }
+        if (!matches!(&testnet, Probe::Unknown)
+            && !matches!(&testnet, Probe::Missing(d) if d == gatt_probe::NO_SERVICE || d == gatt_probe::NO_CHARACTERISTIC))
+            || matches!(&probe, Probe::Missing(d) if d == gatt_probe::NO_SERVICE)
+        {
+            probe = testnet;
+        }
     }
     info!(%id, ?exposed, probe = probe.detail(), "bitchat characteristic not found; GATT probe");
     if matches!(probe, Probe::Ready | Probe::Unreachable(_)) {
         tokio::time::sleep(LATE_DISCOVERY).await;
         if let Ok(chars) = discover_once(link, native).await {
-            if let Some(found) = chars.into_iter().find(|c| c.uuid == CHARACTERISTIC_UUID) {
+            if let Some(found) = select_characteristic(&chars, name)? {
                 info!(%id, "bitchat characteristic found on late retry");
                 return Ok(found);
             }
@@ -164,10 +204,17 @@ async fn probe_within(id: &str, service: Uuid, native: &AtomicBool) -> Probe {
     .unwrap_or_else(|_| Probe::Unreachable("service query: timed out".into()))
 }
 
-async fn attach_operation<T>(active: &AtomicBool, work: impl Future<Output = T>) -> T {
-    active.store(true, Ordering::SeqCst);
+async fn attach_operation<T>(
+    active: &AtomicBool,
+    work: impl Future<Output = Result<T, tokio::time::error::Elapsed>>,
+) -> Result<T, tokio::time::error::Elapsed> {
+    // A timed-out or dropped native future may still be running. A later
+    // successful operation cannot establish settlement of the earlier one.
+    let unsettled = active.swap(true, Ordering::SeqCst);
     let result = work.await;
-    active.store(false, Ordering::SeqCst);
+    if result.is_ok() && !unsettled {
+        active.store(false, Ordering::SeqCst);
+    }
     result
 }
 
@@ -198,7 +245,10 @@ mod tests {
         connect_calls: Arc<AtomicU32>,
         discover_calls: Arc<AtomicU32>,
         subscribe_calls: Arc<AtomicU32>,
+        notification_streams: Arc<AtomicU32>,
         disconnect_calls: Arc<AtomicU32>,
+        properties: CharPropFlags,
+        disconnect_result: Result<(), String>,
     }
 
     impl FakeAttach {
@@ -208,7 +258,10 @@ mod tests {
                 connect_calls: Arc::new(AtomicU32::new(0)),
                 discover_calls: Arc::new(AtomicU32::new(0)),
                 subscribe_calls: Arc::new(AtomicU32::new(0)),
+                notification_streams: Arc::new(AtomicU32::new(0)),
                 disconnect_calls: Arc::new(AtomicU32::new(0)),
+                properties: characteristic().properties,
+                disconnect_result: Ok(()),
             }
         }
 
@@ -240,11 +293,19 @@ mod tests {
 
         async fn discover(&self) -> Result<Vec<Characteristic>, String> {
             self.discover_calls.fetch_add(1, AtomicOrdering::SeqCst);
-            Ok(vec![characteristic()])
+            let mut found = characteristic();
+            found.properties = self.properties;
+            Ok(vec![found])
+        }
+
+        async fn notifications(&self) -> Result<Notifications, String> {
+            self.notification_streams.fetch_add(1, AtomicOrdering::SeqCst);
+            Ok(Box::pin(futures::stream::empty()))
         }
 
         async fn subscribe(&self, _characteristic: &Characteristic) -> Result<(), String> {
-            self.subscribe_calls.fetch_add(1, AtomicOrdering::SeqCst);
+            let prior = self.subscribe_calls.fetch_add(1, AtomicOrdering::SeqCst);
+            assert_eq!(self.notification_streams.load(AtomicOrdering::SeqCst), prior + 1);
             pop(&self.subscribe_results)
         }
 
@@ -254,7 +315,7 @@ mod tests {
 
         async fn disconnect(&self) -> Result<(), String> {
             self.disconnect_calls.fetch_add(1, AtomicOrdering::SeqCst);
-            Ok(())
+            self.disconnect_result.clone()
         }
     }
 
@@ -266,7 +327,7 @@ mod tests {
         let result = prepare_attach(&link, "AA:BB", "TCL", &native).await;
         // Still closed after the rebuilds: the attach fails with the surfaced
         // error instead of publishing a link that cannot carry traffic.
-        assert!(result.unwrap_err().contains("subscribe TCL"));
+        assert!(result.err().expect("attach should fail").contains("subscribe TCL"));
         assert_eq!(link.calls(), (3, 3, 3, 2), "two rebuilds between the three subscribes");
     }
 
@@ -275,16 +336,53 @@ mod tests {
         let link = FakeAttach::new(vec![Err(OBJECT_CLOSED.into()), Ok(())]);
         let native = AtomicBool::new(false);
         let found = prepare_attach(&link, "AA:BB", "TCL", &native).await.unwrap();
-        assert_eq!(found.uuid, CHARACTERISTIC_UUID);
+        assert_eq!(found.0.uuid, CHARACTERISTIC_UUID);
         assert_eq!(link.calls(), (2, 2, 2, 1), "one rebuild, then the subscribe succeeds");
     }
 
     #[tokio::test]
-    async fn subscribe_failures_that_are_not_object_closed_keep_the_attach_tolerant() {
+    async fn failed_rebuild_does_not_reuse_unsettled_objects() {
+        let mut link = FakeAttach::new(vec![Err(OBJECT_CLOSED.into())]);
+        link.disconnect_result = Err("disconnect failed".into());
+        let native = AtomicBool::new(false);
+        let err = prepare_attach(&link, "AA:BB", "TCL", &native).await.err().expect("attach should fail");
+        assert!(err.contains("disconnect failed"));
+        assert_eq!(link.calls(), (1, 1, 1, 1));
+    }
+
+    #[tokio::test]
+    async fn attach_requires_a_duplex_characteristic() {
+        for (properties, duplex) in [
+            (CharPropFlags::WRITE, false),
+            (CharPropFlags::NOTIFY, false),
+            (CharPropFlags::WRITE | CharPropFlags::INDICATE, true),
+        ] {
+            let mut link = FakeAttach::new(vec![Ok(())]);
+            link.properties = properties;
+            let native = AtomicBool::new(false);
+            let result = prepare_attach(&link, "AA:BB", "TCL", &native).await;
+            assert_eq!(result.is_ok(), duplex);
+            assert_eq!(link.calls().2, u32::from(result.is_ok()));
+        }
+    }
+
+    #[test]
+    fn selection_ignores_unrelated_services_and_incomplete_characteristics() {
+        let mut unrelated = characteristic();
+        unrelated.service_uuid = Uuid::nil();
+        let mut receive_only = characteristic();
+        receive_only.properties = CharPropFlags::NOTIFY;
+        let mut usable = characteristic();
+        usable.service_uuid = SERVICE_UUID_TESTNET;
+        assert_eq!(select_characteristic(&[unrelated, receive_only, usable.clone()], "test").unwrap(), Some(usable));
+    }
+
+    #[tokio::test]
+    async fn subscribe_failures_that_are_not_object_closed_refuse_the_attach() {
         let link = FakeAttach::new(vec![Err(LINK_UNREACHABLE.into())]);
         let native = AtomicBool::new(false);
-        let found = prepare_attach(&link, "AA:BB", "TCL", &native).await.unwrap();
-        assert_eq!(found.uuid, CHARACTERISTIC_UUID);
+        let err = prepare_attach(&link, "AA:BB", "TCL", &native).await.err().expect("attach should fail");
+        assert!(err.contains(LINK_UNREACHABLE));
         assert_eq!(link.calls(), (1, 1, 1, 0), "no rebuild and no dispose for a non-closed failure");
     }
 }

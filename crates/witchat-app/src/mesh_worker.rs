@@ -500,23 +500,25 @@ impl Worker {
             }
             BleEvent::Connected { id, name, generation } => {
                 tracing::info!(%name, "BLE link up");
-                self.out
-                    .links()
-                    .observe(&witchat_ble::LinkKey { id: id.clone(), generation }, std::time::Instant::now());
-                send(evt_tx, UiEvent::LinkLost(id));
-                // Phones list us as soon as they hear an announce; do not
-                // make a returning peer wait for the 15 s timer.
-                if let Some(announce) = self.announce_packet() {
-                    self.out.send(&announce);
-                }
-                self.out.flush_spool();
+                // Use the native attachment clock for both observations
+                // and lag recovery, and ignore superseded generations.
+                self.reconcile_ble_links().await;
+                tracing::debug!(%id, generation, "reconciled link observation");
+                send(&self.evt_tx, UiEvent::LinkLost(id));
             }
             BleEvent::Disconnected(id) => {
-                self.out.links().down(&id);
-                send(evt_tx, UiEvent::LinkLost(id));
+                // An address-only departure can arrive after a replacement
+                // is already writable. The live snapshot decides ownership.
+                self.reconcile_ble_links().await;
+                send(&self.evt_tx, UiEvent::LinkLost(id));
             }
             BleEvent::Error(err) => send(evt_tx, UiEvent::Error(err)),
             BleEvent::NeedsReset(hint) => send(evt_tx, UiEvent::NeedsReset(hint)),
+            BleEvent::BindAnnounce { link, data } => {
+                if let Some(peer) = self.router.direct_announcer(&data) {
+                    self.bind_link(&link.id, Some(link.generation), &peer.hex).await;
+                }
+            }
             BleEvent::Frame { from, generation, data } => {
                 self.diag.frame_in(&from, data.len());
                 if let Some(peer) = self.router.direct_announcer(&data) {
@@ -533,11 +535,13 @@ impl Worker {
     async fn reconcile_ble_links(&mut self) {
         let Some(central) = self.out.central() else { return };
         let known = central.writable_link_snapshot().await;
-        let (added, _) = self.out.links().reconcile(&known);
+        let (added, removed) = self.out.links().reconcile(&known);
         if added {
             if let Some(announce) = self.announce_packet() {
                 self.out.send(&announce);
             }
+        }
+        if added || removed {
             self.out.flush_spool();
         }
     }
@@ -545,23 +549,29 @@ impl Worker {
     async fn bind_link(&mut self, link: &str, generation: Option<u64>, peer: &str) {
         let Some(generation) = generation else { return };
         let Some(central) = self.out.central().cloned() else { return };
-        let current = self.out.links().key(link).is_some_and(|key| key.generation == generation);
-        if !current {
-            let known = central.writable_link_snapshot().await;
-            let Some((key, since)) = known.iter().find(|(key, _)| key.id == link && key.generation == generation)
-            else {
-                return;
-            };
-            self.out.links().observe(key, *since);
-        }
-        let (first, retire, bound) = {
-            let mut links = self.out.links();
-            let first = links.peer_of(link).is_none();
-            let retire = links.bind_current(link, generation, peer);
-            (first, retire, links.peer_of(link).is_some())
+        let known = central.writable_link_snapshot().await;
+        let Some((key, since)) = known.iter().find(|(key, _)| key.id == link && key.generation == generation) else {
+            return;
         };
-        if first && bound {
+        let added = self.out.links().observe(key, *since);
+        let (changed, retire) = {
+            let mut links = self.out.links();
+            let previous = links.peer_of(link).map(str::to_owned);
+            let retire = links.bind_current(link, generation, peer);
+            (previous.as_deref() != links.peer_of(link), retire)
+        };
+        if added {
+            if let Some(announce) = self.announce_packet() {
+                self.out.send(&announce);
+            }
+        }
+        if changed {
             tracing::info!(link = %link, peer = %peer, "BLE link bound to peer");
+        }
+        // Reconciliation may not see an addition if an announce arrived
+        // first. Binding a known writer may also make directed work viable.
+        if added || changed {
+            self.out.flush_spool();
         }
         for (old, replacement) in retire {
             if central.retire_duplicate_if_current(&old, &replacement).await {
@@ -680,6 +690,8 @@ async fn mesh_loop(
                 tick.outbox.extend(w.router.resync_fragments());
                 w.router.courier.store.prune(witchat_protocol::packet::now_millis());
                 w.out.prune_spool();
+                // Cover a route change that arrived before the worker could hold the packet.
+                w.out.flush_spool();
                 w.apply_ingest(tick);
                 w.expire_outbox();
             }
@@ -700,6 +712,12 @@ async fn mesh_loop(
                 match event {
                     Ok(event) => {
                         if reconciling && matches!(&event, BleEvent::Connected { .. } | BleEvent::Disconnected(_)) {
+                            match &event {
+                                BleEvent::Connected { id, .. } | BleEvent::Disconnected(id) => {
+                                    send(&w.evt_tx, UiEvent::LinkLost(id.clone()));
+                                }
+                                _ => {}
+                            }
                             w.reconcile_ble_links().await;
                         } else {
                             w.handle_ble(event).await;

@@ -49,11 +49,14 @@ impl BleCentral {
                 events: self.events.clone(),
                 assemblers: Default::default(),
                 subscriber_sessions: Default::default(),
+                observed_addresses: self.observed_addresses.clone(),
+                resumed_sessions: Default::default(),
                 subscriber_refresh: Default::default(),
                 failed_notifiers: Default::default(),
                 pending_announces: Default::default(),
                 refresh_needed: Default::default(),
                 refresh_ready: Default::default(),
+                stopping: tokio::sync::watch::channel(false).0,
                 notifiers: Default::default(),
                 write_fence: self.write_fence.clone(),
             };
@@ -108,7 +111,7 @@ pub(crate) use server::Server;
 #[cfg(windows)]
 mod server {
     use super::{adapter_peripheral_support, inbound_link_id, PeripheralError};
-    use crate::central::{BleEvent, Link};
+    use crate::central::{AddressHistory, BleEvent, Link};
     use crate::link_limit::LinkLimit;
     use crate::write_frame::WriteFrame;
     use crate::writer::LINK_QUEUE;
@@ -131,7 +134,7 @@ mod server {
     use windows::Foundation::TypedEventHandler;
     use windows::Storage::Streams::{DataReader, DataWriter, IBuffer};
     use witchat_protocol::constants::CHARACTERISTIC_UUID;
-    use witchat_protocol::{MessageType, NotificationStreamAssembler, Packet};
+    use witchat_protocol::{NotificationStreamAssembler, Packet};
 
     const STREAM_TIMEOUT: Duration = Duration::from_secs(30);
     const STREAM_CAPACITY: usize = 16;
@@ -151,10 +154,15 @@ mod server {
         pub assemblers: StdMutex<Vec<(String, GattSession, Instant, NotificationStreamAssembler)>>,
         pub subscriber_sessions: StdMutex<HashMap<String, GattSession>>,
         pub subscriber_refresh: StdMutex<()>,
-        pub failed_notifiers: StdMutex<HashMap<String, Instant>>,
+        // None means unreachable until the native subscription changes.
+        pub failed_notifiers: StdMutex<HashMap<String, Option<Instant>>>,
+        pub observed_addresses: Arc<Mutex<AddressHistory>>,
+        // A write on a silently retired session permits writer recreation.
+        pub resumed_sessions: StdMutex<HashMap<String, GattSession>>,
         pub(super) pending_announces: StdMutex<Vec<PendingAnnounce>>,
         pub refresh_needed: AtomicBool,
         pub refresh_ready: AtomicBool,
+        pub stopping: tokio::sync::watch::Sender<bool>,
         pub notifiers: StdMutex<Vec<tokio::sync::oneshot::Receiver<()>>>,
         pub write_fence: Arc<crate::write_frame::WriteFence>,
     }
@@ -355,12 +363,45 @@ mod server {
         }
 
         pub(crate) async fn shutdown(mut self) -> bool {
+            self.ctx.stopping.send_replace(true);
             let _ = self.refresh_stop.send(());
             let stopped = self.stop_advertising();
             let refresh_joined = match self.refresh_done.take() {
                 Some(done) => done.await.is_ok(),
                 None => true,
             };
+            // The refresh thread stops at the fence and the subscription
+            // handler refuses work once stopping is set, so a phone that
+            // subscribed late would otherwise never reach the census.
+            // Enumerate once more and observe every client; a failed
+            // enumeration leaves the census incomplete instead of complete.
+            // The subscriber array holds WinRT objects, so it is flattened
+            // into owned ids before the census lock is awaited.
+            let enumerated: windows::core::Result<Vec<windows::core::Result<String>>> =
+                self.characteristic.SubscribedClients().map(|clients| {
+                    clients
+                        .into_iter()
+                        .map(|client| match client.Session() {
+                            Ok(session) => session_link_id(&session),
+                            Err(err) => Err(err),
+                        })
+                        .collect()
+                });
+            if enumerated.is_err() {
+                self.ctx.observed_addresses.lock().await.mark_incomplete();
+            } else if let Ok(ids) = enumerated {
+                let mut failed = false;
+                let mut observed = self.ctx.observed_addresses.lock().await;
+                for id in ids {
+                    match id {
+                        Ok(id) => observed.observe(&id),
+                        Err(_) => failed = true,
+                    }
+                }
+                if failed {
+                    observed.mark_incomplete();
+                }
+            }
             self.ctx.links.lock().await.retain(|id, _| !id.starts_with("in:"));
             let notifiers = std::mem::take(&mut *self.ctx.notifiers.lock().unwrap_or_else(|p| p.into_inner()));
             let joined = futures::future::join_all(notifiers).await.into_iter().all(|result| result.is_ok());
@@ -389,6 +430,7 @@ mod server {
 
     impl Drop for Server {
         fn drop(&mut self) {
+            self.ctx.stopping.send_replace(true);
             let _ = self.refresh_stop.send(());
             let _ = self.characteristic.RemoveWriteRequested(self.tokens[0]);
             let _ = self.characteristic.RemoveReadRequested(self.tokens[1]);
@@ -410,7 +452,7 @@ mod server {
                 let result = (|| -> windows::core::Result<()> {
                     let request = args.GetRequestAsync()?.get()?;
                     let with_response = request.Option()? == GattWriteOption::WriteWithResponse;
-                    if permit.is_none() || ctx.write_fence.is_closed() {
+                    if permit.is_none() || *ctx.stopping.borrow() || ctx.write_fence.is_closed() {
                         if with_response {
                             request.RespondWithProtocolError(0x03)?; // Write Not Permitted
                         }
@@ -427,13 +469,14 @@ mod server {
                     let from = session_link_id(&session)?;
                     let (retained, known) = {
                         let links = ctx.links.blocking_lock();
-                        if ctx.write_fence.is_closed() {
+                        if *ctx.stopping.borrow() || ctx.write_fence.is_closed() {
                             drop(links);
                             if with_response {
                                 request.RespondWithProtocolError(0x03)?;
                             }
                             return Ok(());
                         }
+                        ctx.observed_addresses.blocking_lock().observe(&from);
                         let sessions = ctx.subscriber_sessions.lock().unwrap_or_else(|p| p.into_inner());
                         let generation =
                             sessions.get(&from).filter(|owner| **owner == session).and_then(|_| links.get(&from)).map(
@@ -469,10 +512,16 @@ mod server {
                         };
                         // Publish under the links lock shared by begin_shutdown.
                         if retained {
+                            if !frames.is_empty() && generation.is_none() && sessions.get(&from) == Some(&session) {
+                                ctx.resumed_sessions
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner())
+                                    .insert(from.clone(), session.clone());
+                            }
                             for data in frames {
                                 if generation.is_none()
                                     && Packet::decode(&data)
-                                        .is_some_and(|packet| packet.type_id == MessageType::Announce as u8)
+                                        .is_some_and(|packet| packet.is_direct_announce() && packet.signature.is_some())
                                 {
                                     let mut pending = ctx.pending_announces.lock().unwrap_or_else(|p| p.into_inner());
                                     pending.retain(|announce| announce.id != from || announce.session != session);
@@ -495,17 +544,17 @@ mod server {
                     if !retained {
                         let _ = ctx.events.send(BleEvent::Error("incoming BLE stream capacity exhausted".into()));
                     }
+                    // Subscription changes are normally reported separately.
+                    // Defer a fresh snapshot rather than blocking the write reply.
+                    if !known && sender.as_ref().is_some() {
+                        ctx.refresh_needed.store(true, Ordering::Release);
+                    }
                     if with_response {
                         if retained {
                             request.Respond()?;
                         } else {
                             request.RespondWithProtocolError(0x11)?; // Insufficient Resources
                         }
-                    }
-                    // Subscription changes are normally reported separately.
-                    // Defer a fresh snapshot rather than blocking the write reply.
-                    if !known && sender.as_ref().is_some() {
-                        ctx.refresh_needed.store(true, Ordering::Release);
                     }
                     Ok(())
                 })();
@@ -542,47 +591,75 @@ mod server {
     fn sync_subscribers(characteristic: &GattLocalCharacteristic, ctx: &Arc<Ctx>) -> windows::core::Result<()> {
         let Some(_permit) = ctx.write_fence.enter() else { return Ok(()) };
         let _refresh = ctx.subscriber_refresh.lock().unwrap_or_else(|p| p.into_inner());
-        if ctx.write_fence.is_closed() || !ctx.refresh_ready.load(Ordering::Acquire) {
+        if *ctx.stopping.borrow() || ctx.write_fence.is_closed() || !ctx.refresh_ready.load(Ordering::Acquire) {
             return Ok(());
         }
-        let mut current = HashMap::new();
-        for client in characteristic.SubscribedClients()? {
-            let session = client.Session()?;
-            current.insert(session_link_id(&session)?, (session, client));
-        }
+        let current = (|| -> windows::core::Result<_> {
+            let mut current = HashMap::new();
+            for client in characteristic.SubscribedClients()? {
+                let session = client.Session()?;
+                let id = session_link_id(&session)?;
+                ctx.observed_addresses.blocking_lock().observe(&id);
+                current.insert(id, (session, client));
+            }
+            Ok(current)
+        })();
+        let current = match current {
+            Ok(current) => current,
+            Err(err) => {
+                ctx.observed_addresses.blocking_lock().mark_incomplete();
+                return Err(err);
+            }
+        };
         let mut links = ctx.links.blocking_lock();
-        if ctx.write_fence.is_closed() {
+        if *ctx.stopping.borrow() || ctx.write_fence.is_closed() {
             return Ok(());
         }
         let mut sessions = ctx.subscriber_sessions.lock().unwrap_or_else(|p| p.into_inner());
         let mut failed = ctx.failed_notifiers.lock().unwrap_or_else(|p| p.into_inner());
+        let mut resumed = ctx.resumed_sessions.lock().unwrap_or_else(|p| p.into_inner());
         let same_session = |id: &str| current.get(id).is_some_and(|(session, _)| sessions.get(id) == Some(session));
         failed.retain(|id, _| same_session(id));
         let gone: Vec<String> = links.keys().filter(|id| id.starts_with("in:") && !same_session(id)).cloned().collect();
         for id in gone {
+            ctx.observed_addresses.blocking_lock().observe(&id);
             links.remove(&id);
             info!(%id, "phone unsubscribed from our GATT server");
             let _ = ctx.events.send(BleEvent::Disconnected(id));
         }
-        let departed = |id: &String, session: &GattSession| sessions.get(id) == Some(session) && !same_session(id);
-        ctx.assemblers.lock().unwrap_or_else(|p| p.into_inner()).retain(|(id, session, _, _)| !departed(id, session));
+        // Subscription changes are not write-session boundaries. Keep
+        // session-scoped prefixes until the idle sweep; an old session can
+        // never supply a prefix to a different session.
+        resumed.retain(|id, session| current.get(id).is_some_and(|(known, _)| known == session));
         let mut pending = ctx.pending_announces.lock().unwrap_or_else(|p| p.into_inner());
-        pending.retain(|announce| !departed(&announce.id, &announce.session));
+        pending.retain(|announce| announce.seen.elapsed() < STREAM_TIMEOUT);
         sessions.retain(|id, session| current.get(id).is_some_and(|(known, _)| known == session));
         for (id, (session, client)) in current {
             if links.contains_key(&id) {
                 continue;
             }
-            if failed.get(&id).is_some_and(|retry| Instant::now() < *retry) {
-                ctx.refresh_needed.store(true, Ordering::Release);
-                continue;
+            match failed.get(&id) {
+                Some(None) if resumed.get(&id) != Some(&session) => continue,
+                Some(None) => {}
+                Some(Some(retry)) if Instant::now() < *retry => {
+                    ctx.refresh_needed.store(true, Ordering::Release);
+                    continue;
+                }
+                Some(Some(_)) => {}
+                None if sessions.get(&id) == Some(&session) && resumed.get(&id) != Some(&session) => {
+                    // A silent sweep removed this writer. Unrelated refreshes
+                    // must not block the outbound attach it was retired for.
+                    continue;
+                }
+                None => {}
             }
-            failed.remove(&id);
             let limit = Arc::new(LinkLimit::for_client(client.clone()));
             let Some(tx) = spawn_notifier(id.clone(), characteristic.clone(), client, ctx.clone()) else {
                 ctx.refresh_needed.store(true, Ordering::Release);
                 continue;
             };
+            failed.remove(&id);
+            resumed.remove(&id);
             sessions.insert(id.clone(), session.clone());
             let link = Link::inbound(tx, limit);
             let generation = link.generation();
@@ -591,8 +668,9 @@ mod server {
             let _ = ctx.events.send(BleEvent::Connected { name: id.clone(), id: id.clone(), generation });
             if let Some(index) = pending.iter().position(|announce| announce.id == id && announce.session == session) {
                 let announce = pending.remove(index);
-                let _ =
-                    ctx.events.send(BleEvent::Frame { from: id, generation: Some(generation), data: announce.data });
+                let _ = ctx
+                    .events
+                    .send(BleEvent::BindAnnounce { link: crate::LinkKey { id, generation }, data: announce.data });
             }
         }
         Ok(())
@@ -617,7 +695,18 @@ mod server {
         let current = tx.downgrade();
         let ctx = ctx.clone();
         let spawned = std::thread::Builder::new().name(format!("witchat-notify-{id}")).spawn(move || {
-            while let Some(frame) = rx.blocking_recv() {
+            // The server can be dropped without an async shutdown. A local
+            // stop flag breaks the ctx -> link sender -> worker ownership cycle.
+            let mut stop = ctx.stopping.subscribe();
+            while !*stop.borrow() {
+                let frame = futures::executor::block_on(async {
+                    tokio::select! {
+                        biased;
+                        _ = stop.changed() => None,
+                        frame = rx.recv() => frame,
+                    }
+                });
+                let Some(frame) = frame else { break };
                 if frame.abandoned() {
                     continue;
                 }
@@ -639,15 +728,15 @@ mod server {
                     frame.complete(false);
                     continue;
                 }
-                let handed_off = match notify(&characteristic, &client, &frame.data) {
-                    Ok(GattCommunicationStatus::Success) => true,
+                let (handed_off, unreachable) = match notify(&characteristic, &client, &frame.data) {
+                    Ok(GattCommunicationStatus::Success) => (true, false),
                     Ok(status) => {
                         warn!(%id, status = status.0, "notification refused; retiring writer");
-                        false
+                        (false, status == GattCommunicationStatus::Unreachable)
                     }
                     Err(err) => {
                         warn!(%id, %err, "notification failed; retiring writer");
-                        false
+                        (false, false)
                     }
                 };
                 frame.complete(handed_off);
@@ -660,13 +749,23 @@ mod server {
                         ctx.failed_notifiers
                             .lock()
                             .unwrap_or_else(|p| p.into_inner())
-                            .insert(id.clone(), Instant::now() + REFRESH_INTERVAL);
-                        ctx.refresh_needed.store(true, Ordering::Release);
+                            .insert(id.clone(), (!unreachable).then(|| Instant::now() + REFRESH_INTERVAL));
+                        if !unreachable {
+                            ctx.refresh_needed.store(true, Ordering::Release);
+                        }
                         let _ = ctx.events.send(BleEvent::Disconnected(id.clone()));
                     }
                     break;
                 }
             }
+            {
+                let mut links = ctx.links.blocking_lock();
+                if links.get(&id).is_some_and(|link| link.is_writer(&current)) {
+                    links.remove(&id);
+                    let _ = ctx.events.send(BleEvent::Disconnected(id.clone()));
+                }
+            }
+            drop(rx);
             drop(characteristic);
             drop(client);
             drop(ctx);
@@ -722,11 +821,14 @@ mod tests {
             events: tokio::sync::broadcast::channel(8).0,
             assemblers: Default::default(),
             subscriber_sessions: Default::default(),
+            observed_addresses: Default::default(),
+            resumed_sessions: Default::default(),
             subscriber_refresh: Default::default(),
             failed_notifiers: Default::default(),
             pending_announces: Default::default(),
             refresh_needed: Default::default(),
             refresh_ready: Default::default(),
+            stopping: tokio::sync::watch::channel(false).0,
             notifiers: Default::default(),
             write_fence: Default::default(),
         };

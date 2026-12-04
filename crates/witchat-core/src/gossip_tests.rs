@@ -125,6 +125,35 @@ fn fragments_of(packet: &Packet) -> Vec<Packet> {
 }
 
 #[test]
+fn rejected_reconstruction_does_not_reserve_the_stream() {
+    let mut receiver = MeshRouter::new(Identity::generate("receiver"));
+    let sender = MeshRouter::new(Identity::generate("sender"));
+    let piece = |inner: Packet| {
+        let fragment = Fragment {
+            id: [7; 8],
+            index: 0,
+            total: 1,
+            original_type: inner.type_id,
+            data: inner.encode(false).unwrap(),
+        };
+        Packet::new(MessageType::Fragment as u8, inner.sender_id, fragment.encode())
+    };
+    let now = now_millis();
+    let rejected = receiver.ingest_packet(piece(message(&sender, "", now)));
+    assert!(rejected.events.is_empty());
+    assert!(rejected.relay.is_none());
+    assert!(receiver.completed_streams.is_empty());
+
+    let valid = piece(message(&sender, "restored", now));
+    let accepted = receiver.ingest_packet(valid.clone());
+    assert!(
+        matches!(accepted.events.as_slice(), [crate::events::MeshEvent::PublicMessage(line)] if line.content == "restored")
+    );
+    assert_eq!(receiver.completed_streams.len(), 1);
+    assert!(receiver.ingest_packet(valid).events.is_empty());
+}
+
+#[test]
 fn holds_broadcast_fragments_within_budget() {
     let mut holder = MeshRouter::new(Identity::generate("holder"));
     let alice = MeshRouter::new(Identity::generate("alice"));

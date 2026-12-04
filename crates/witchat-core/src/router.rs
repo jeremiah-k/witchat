@@ -135,7 +135,7 @@ impl MeshRouter {
             return None;
         }
         let packet = Packet::decode(raw)?;
-        if packet.is_rsr || packet.ttl < DEFAULT_TTL {
+        if !packet.is_direct_announce() {
             return None;
         }
         let sender = PeerId::from_routing_bytes(&packet.sender_id)?;
@@ -198,13 +198,14 @@ impl MeshRouter {
                         if history {
                             reassembled.ttl = 0;
                         }
-                        if packet.sender_id == reassembled.sender_id {
+                        let accepted = self.ingest_packet(reassembled);
+                        if !accepted.events.is_empty() || !accepted.outbox.is_empty() || accepted.relay.is_some() {
                             if self.completed_streams.len() == COMPLETED_STREAM_CAP {
                                 self.completed_streams.pop_front();
                             }
                             self.completed_streams.push_back(stream);
                         }
-                        return self.ingest_packet(reassembled);
+                        return accepted;
                     }
                 }
                 None => {
@@ -306,6 +307,7 @@ impl MeshRouter {
                         "drop: announce TLV decode failed"
                     );
                     self.drop_packet("announce undecodable");
+                    return;
                 }
                 out.relay = self.maybe_relay(&packet);
             }
@@ -339,6 +341,7 @@ impl MeshRouter {
                             "drop: public payload is not UTF-8 or legacy ChatMessage"
                         );
                         self.drop_packet("public payload undecodable");
+                        return;
                     }
                 }
                 out.relay = self.maybe_relay(&packet);

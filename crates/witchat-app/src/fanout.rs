@@ -58,8 +58,11 @@ pub fn plan_from(
         } else {
             collapse(&allowed)
         };
-        let noise = [MessageType::NoiseEncrypted as u8, MessageType::NoiseHandshake as u8].contains(&packet.type_id);
-        return Plan { skip: others(links, &chosen), skip_single: Vec::new(), spool: chosen.is_empty() && noise };
+        return Plan {
+            skip: others(links, &chosen),
+            skip_single: Vec::new(),
+            spool: chosen.is_empty() && can_hold_directed(packet),
+        };
     }
 
     // Announces bind links to peers, so every duplicate link needs one.
@@ -74,6 +77,11 @@ pub fn plan_from(
         plan.skip_single = chosen.iter().map(|l| l.id).filter(|id| !keep.contains(id)).map(str::to_string).collect();
     }
     plan
+}
+
+pub(crate) fn can_hold_directed(packet: &Packet) -> bool {
+    matches!(MessageType::from_u8(packet.type_id), Some(MessageType::NoiseEncrypted | MessageType::NoiseHandshake))
+        && recipient(packet).is_some()
 }
 
 /// The recipient's peer id, for a packet addressed to one peer.

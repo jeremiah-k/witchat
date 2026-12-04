@@ -66,6 +66,7 @@ impl LinkBindings {
         Some(witchat_ble::LinkKey { id: id.to_string(), generation: self.links.get(id)?.generation? })
     }
 
+    #[cfg(test)]
     pub fn down(&mut self, link: &str) {
         self.links.remove(link);
     }

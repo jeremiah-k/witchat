@@ -3,22 +3,31 @@
 //! Pinned to `NotificationStreamAssembler.swift`. Windows (and many
 //! phones) deliver a 256-byte padded packet as several ATT notifications;
 //! `Packet::decode` on a partial chunk silently drops the message.
+//!
+//! An ATT byte stream does not identify packet boundaries after an abandoned
+//! prefix. Do not guess from a version byte in arbitrary payload data. The
+//! idle deadline and transport-session replacement delimit recovery. A
+//! header whose declared payload exceeds the gate its decoder applies
+//! (the wire cap for a compressed frame, the type's payload maximum for an
+//! uncompressed one) can never decode, so it resets the stream at once
+//! instead of absorbing bytes toward a frame no decoder would accept.
 
 use crate::constants::{
     FLAGS_OFFSET, FLAG_HAS_RECIPIENT, FLAG_HAS_ROUTE, FLAG_HAS_SIGNATURE, FLAG_IS_COMPRESSED, RECIPIENT_ID_SIZE,
     SENDER_ID_SIZE, SIGNATURE_SIZE, V1_HEADER_SIZE, V2_HEADER_SIZE,
 };
+use crate::payload_limits::{max_payload_bytes, MAX_FRAMED_FILE_BYTES};
 use std::time::{Duration, Instant};
 
 const HARD_CAP: usize = 8 * 1024 * 1024;
-const STALL_RESET: Duration = Duration::from_millis(500);
+// Slow ATT links can make progress for seconds; only idle time counts.
+const STALL_RESET: Duration = Duration::from_secs(30);
 const LENGTH_OFFSET: usize = 12;
 
 #[derive(Debug, Default)]
 pub struct NotificationStreamAssembler {
     buffer: Vec<u8>,
-    pending_started: Option<Instant>,
-    pending_expected: usize,
+    last_chunk: Option<Instant>,
 }
 
 #[derive(Debug, Default)]
@@ -35,8 +44,7 @@ impl NotificationStreamAssembler {
 
     fn reset_state(&mut self) {
         self.buffer.clear();
-        self.pending_started = None;
-        self.pending_expected = 0;
+        self.last_chunk = None;
     }
 
     fn discard_leading_padding(&mut self) -> bool {
@@ -55,23 +63,35 @@ impl NotificationStreamAssembler {
             return false;
         }
         self.buffer.drain(..padding_length);
-        self.pending_started = None;
-        self.pending_expected = 0;
+        self.last_chunk = None;
         true
     }
 
+    /// Whether a stream needs to retain any incomplete bytes between writes.
+    pub fn is_pending(&self) -> bool {
+        !self.buffer.is_empty()
+    }
+
     pub fn append(&mut self, chunk: &[u8]) -> AssembleResult {
+        self.append_at(chunk, Instant::now())
+    }
+
+    fn append_at(&mut self, chunk: &[u8], now: Instant) -> AssembleResult {
         if chunk.is_empty() {
             return AssembleResult::default();
         }
+        let mut did_reset = self.last_chunk.is_some_and(|last| now.saturating_duration_since(last) >= STALL_RESET);
+        if did_reset {
+            self.reset_state();
+        }
         self.buffer.extend_from_slice(chunk);
-
         let mut frames = Vec::new();
         let mut dropped = Vec::new();
-        let mut did_reset = false;
         let min_prefix = V1_HEADER_SIZE + SENDER_ID_SIZE;
 
         if self.buffer.len() > HARD_CAP {
+            // Unreachable for parseable headers (their claims reset above);
+            // kept as the memory invariant for bytes no header has claimed.
             self.reset_state();
             return AssembleResult { reset: true, ..AssembleResult::default() };
         }
@@ -83,8 +103,6 @@ impl NotificationStreamAssembler {
                     continue;
                 }
                 dropped.push(self.buffer.remove(0));
-                self.pending_started = None;
-                self.pending_expected = 0;
                 continue;
             }
             let header_size = match version {
@@ -92,8 +110,6 @@ impl NotificationStreamAssembler {
                 2 => V2_HEADER_SIZE,
                 _ => {
                     dropped.push(self.buffer.remove(0));
-                    self.pending_started = None;
-                    self.pending_expected = 0;
                     continue;
                 }
             };
@@ -152,40 +168,32 @@ impl NotificationStreamAssembler {
                 }
             }
 
-            if frame_length == 0 || frame_length > HARD_CAP {
+            // Mirror `Packet::decode`'s payload gates: anything past them is
+            // rejected on arrival, so absorbing bytes toward such a claim only
+            // parks memory a decoder can never release as a frame.
+            let payload_cap = if is_compressed { MAX_FRAMED_FILE_BYTES } else { max_payload_bytes(self.buffer[1]) };
+            if payload_length > payload_cap {
                 self.reset_state();
                 did_reset = true;
                 break;
             }
 
             if self.buffer.len() < frame_length {
-                if self.pending_started.is_none() || self.pending_expected != frame_length {
-                    self.pending_started = Some(Instant::now());
-                    self.pending_expected = frame_length;
-                } else if let Some(started) = self.pending_started {
-                    if started.elapsed() >= STALL_RESET {
-                        self.reset_state();
-                        did_reset = true;
-                    }
-                }
                 break;
             }
 
-            self.pending_started = None;
-            self.pending_expected = 0;
             frames.push(self.buffer[..frame_length].to_vec());
             self.buffer.drain(..frame_length);
             let _ = self.discard_leading_padding();
         }
 
-        if self.discard_leading_padding() {
-            return AssembleResult { frames, dropped_prefixes: dropped, reset: did_reset };
-        }
+        self.discard_leading_padding();
 
         if !self.buffer.is_empty() && self.buffer.iter().all(|b| *b == 0) {
             self.reset_state();
         }
 
+        self.last_chunk = self.is_pending().then_some(now);
         AssembleResult { frames, dropped_prefixes: dropped, reset: did_reset }
     }
 }
@@ -216,6 +224,33 @@ mod tests {
         assert_eq!(second.frames.len(), 1);
         assert_eq!(second.frames[0], frame);
         assert!(Packet::decode(&second.frames[0]).is_some());
+    }
+
+    #[test]
+    fn progress_across_slow_att_chunks_does_not_expire() {
+        let body: Vec<u8> = (0..500).map(|i| (i % 251) as u8).collect();
+        let frame = Packet::new(MessageType::Message as u8, [1; 8], body).encode(false).unwrap();
+        let mut asm = NotificationStreamAssembler::new();
+        let start = Instant::now();
+        let mut frames = Vec::new();
+        for (i, chunk) in frame.chunks(20).enumerate() {
+            let result = asm.append_at(chunk, start + Duration::from_secs(i as u64 * 20));
+            assert!(!result.reset);
+            frames.extend(result.frames);
+        }
+        assert_eq!(frames, vec![frame]);
+        assert!(!asm.is_pending());
+    }
+
+    #[test]
+    fn idle_partial_frame_is_cleared_before_next_frame() {
+        let frame = sample();
+        let mut asm = NotificationStreamAssembler::new();
+        let start = Instant::now();
+        assert!(asm.append_at(&frame[..20], start).frames.is_empty());
+        let result = asm.append_at(&frame, start + STALL_RESET);
+        assert!(result.reset);
+        assert_eq!(result.frames, vec![frame]);
     }
 
     #[test]
@@ -250,5 +285,125 @@ mod tests {
         let result = asm.append(&noisy);
         assert_eq!(result.dropped_prefixes, vec![0x00]);
         assert_eq!(result.frames.len(), 1);
+    }
+
+    const ALL_TYPES: &[MessageType] = &[
+        MessageType::Announce,
+        MessageType::Message,
+        MessageType::Leave,
+        MessageType::CourierEnvelope,
+        MessageType::NoiseHandshake,
+        MessageType::NoiseEncrypted,
+        MessageType::Fragment,
+        MessageType::RequestSync,
+        MessageType::FileTransfer,
+        MessageType::BoardPost,
+        MessageType::PrekeyBundle,
+        MessageType::GroupMessage,
+        MessageType::Ping,
+        MessageType::Pong,
+        MessageType::NostrCarrier,
+        MessageType::VoiceFrame,
+        MessageType::AnnounceV2,
+    ];
+
+    fn v2_wire(type_id: u8, flags: u8, payload_length: usize) -> Vec<u8> {
+        let mut wire = Vec::new();
+        wire.push(2u8);
+        wire.push(type_id);
+        wire.push(8); // ttl
+        wire.extend_from_slice(&0u64.to_be_bytes()); // timestamp
+        wire.push(flags);
+        wire.extend_from_slice(&(payload_length as u32).to_be_bytes());
+        wire.extend_from_slice(&[0x11u8; 8]); // sender
+        wire
+    }
+
+    /// Raw-DEFLATE stored blocks: five header bytes per block plus the data
+    /// verbatim, so the stream spans a chosen wire size while decoding to
+    /// `data`.
+    fn stored_deflate(data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut rest = data;
+        while rest.len() > u16::MAX as usize {
+            let (head, tail) = rest.split_at(u16::MAX as usize);
+            out.push(0u8); // not final, stored
+            out.extend_from_slice(&(head.len() as u16).to_le_bytes());
+            out.extend_from_slice(&(!(head.len() as u16)).to_le_bytes());
+            out.extend_from_slice(head);
+            rest = tail;
+        }
+        out.push(1u8); // final stored block
+        out.extend_from_slice(&(rest.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(!(rest.len() as u16)).to_le_bytes());
+        out.extend_from_slice(rest);
+        out
+    }
+
+    #[test]
+    fn the_largest_legitimate_frame_of_every_header_type_survives_the_stream() {
+        for ty in ALL_TYPES {
+            let cap = crate::payload_limits::max_payload_bytes(*ty as u8);
+            // A 256-byte-cycled pattern stays uncompressed by the local policy,
+            // so the wire frame lands exactly at the type's payload maximum.
+            let body: Vec<u8> = (0..cap).map(|i| (i as u8) ^ 0xA5).collect();
+            let mut pkt = Packet::new(*ty as u8, [0x11; 8], body);
+            pkt.version = 2;
+            let frame = pkt.encode(false).unwrap();
+            let mut asm = NotificationStreamAssembler::new();
+            let mut frames = Vec::new();
+            for chunk in frame.chunks(997) {
+                let result = asm.append(chunk);
+                assert!(!result.reset, "{ty:?} must not reset at its largest legitimate frame");
+                frames.extend(result.frames);
+            }
+            assert_eq!(frames.len(), 1, "{ty:?}");
+            assert_eq!(frames[0], frame, "{ty:?}");
+            assert!(Packet::decode(&frames[0]).is_some(), "{ty:?}");
+            assert!(!asm.is_pending());
+        }
+    }
+
+    #[test]
+    fn a_compressed_frame_at_the_wire_cap_assembles_across_chunks() {
+        let original = vec![0xa5u8; 1_100_000];
+        let deflate = stored_deflate(&original);
+        let mut wire = v2_wire(MessageType::FileTransfer as u8, FLAG_IS_COMPRESSED, deflate.len() + 4);
+        wire.extend_from_slice(&(original.len() as u32).to_be_bytes()); // original size
+        wire.extend_from_slice(&deflate);
+        assert!(wire.len() <= crate::payload_limits::MAX_FRAMED_FILE_BYTES + 24);
+        let mut asm = NotificationStreamAssembler::new();
+        let mut frames = Vec::new();
+        for chunk in wire.chunks(64 * 1024) {
+            let result = asm.append(chunk);
+            assert!(!result.reset);
+            frames.extend(result.frames);
+        }
+        assert_eq!(frames.len(), 1);
+        assert_eq!(Packet::decode(&frames[0]).unwrap().payload, original);
+        assert!(!asm.is_pending());
+    }
+
+    #[test]
+    fn a_claim_past_its_decoder_gate_resets_the_stream_at_once() {
+        // An uncompressed ping claiming 100 KiB: the type's payload cap is 4 KiB,
+        // and no decoder would ever accept the frame, so the bytes are not held.
+        let mut oversized = v2_wire(MessageType::Ping as u8, 0, 100_000);
+        oversized.extend_from_slice(&[0u8; 64]);
+        let mut asm = NotificationStreamAssembler::new();
+        let result = asm.append(&oversized);
+        assert!(result.reset);
+        assert!(result.frames.is_empty() && !asm.is_pending(), "the impossible claim is not retained");
+        // The stream recovers on the next clean frame.
+        let frame = sample();
+        assert_eq!(asm.append(&frame).frames, vec![frame]);
+        // A compressed claim past the wire cap resets the same way.
+        let mut compressed = v2_wire(MessageType::FileTransfer as u8, FLAG_IS_COMPRESSED, MAX_FRAMED_FILE_BYTES + 1);
+        compressed.extend_from_slice(&[0u8; 64]);
+        let result = asm.append(&compressed);
+        assert!(result.reset);
+        assert!(result.frames.is_empty() && !asm.is_pending());
+        let frame = sample();
+        assert_eq!(asm.append(&frame).frames, vec![frame]);
     }
 }

@@ -17,7 +17,7 @@ Add your user to the `bluetooth` group, then log out and back in:
 sudo usermod -aG bluetooth "$USER"
 ```
 
-Witchat scans for phones and publishes the Bitchat GATT service through BlueZ (`GattManager1` and `LEAdvertisingManager1`) so phones can connect to the PC. The status line reads `advertising bitchat service via BlueZ…` or `central-only: <reason>` if peripheral setup fails. The debug log records `accepted GATT write` for complete packets and partial writes. BlueZ notification sockets acquired through AcquireNotify log `phone subscribed to our GATT server` and appear as `in:bluez:<acquisition-address>` links, distinct from `in:<address>` write ingress. A socket can serve multiple subscribers; relay selection does not exclude the socket solely because its acquisition address matches ingress. Each notification carries one complete packet or fragment within that socket’s capacity. `--no-advertise` turns off the peripheral role.
+Witchat scans for phones and publishes the Bitchat GATT service through BlueZ (`GattManager1` and `LEAdvertisingManager1`) so phones can connect to the PC. The status line reads `advertising bitchat service via BlueZ…` or `central-only: <reason>` if peripheral setup fails. The debug log records `accepted GATT write` for complete packets and partial writes. BlueZ notification sockets acquired through AcquireNotify log `phone subscribed to our GATT server` and appear as `in:bluez:<acquisition-address>` links, distinct from `in:<address>` write ingress. A socket can serve multiple subscribers; relay selection does not exclude the socket solely because its acquisition address matches ingress. Each successful local socket write hands BlueZ one complete packet or fragment within the socket’s capacity. `--no-advertise` turns off the peripheral role.
 
 Packet-oriented notification writers require at least the minimum mesh packet size. Do not split a packet into arbitrary 20-byte notifications: peers that decode each notification independently cannot reconstruct that stream. BlueZ versions differ in socket fanout and can share a socket across subscribers; its capacity and successful send describe the socket, not every phone's MTU or receipt. Qualify concurrent subscribers and mixed MTUs separately. A daemon that does not support notification acquisition may leave the peripheral receive-only; use the central path in that case.
 
@@ -71,3 +71,15 @@ Check the receiving phone to establish delivery. Multi-phone delivery with
 mixed MTUs requires native qualification. The peripheral notification path
 requires an AcquireNotify socket. A phone that negotiates a capacity smaller than a complete packet or fragment needs an outbound central path. While the daemon can share sockets, the acquisition size applies to the local socket and does not establish the capacity of other recipients. The subscription log records acquisition,
 which can occur before the phone sends a write.
+
+During shutdown Witchat joins its notification tasks and drops the
+advertisement and GATT handles. The BlueZ library requests unregistration
+asynchronously. A run that advertised reports unconfirmed radio release
+and incomplete held-link evidence, while preserving any connections the
+OS census did observe.
+
+Incoming write prefixes expire after inactivity or an observed
+disconnect. BlueZ does not supply a connection generation with these
+callbacks. A same-address reconnect can race disconnect observation, and
+an abandoned prefix followed by more bytes is indistinguishable from a
+slow transfer. A native disconnect or an idle gap clears it.

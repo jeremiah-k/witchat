@@ -73,15 +73,12 @@ mod server {
     #[derive(Default)]
     struct PeerCensus {
         addresses: HashSet<Address>,
-        incomplete: bool,
     }
 
     impl PeerCensus {
         fn observe(&mut self, address: Address) {
             if self.addresses.len() < MAX_CENSUS_PEERS {
                 self.addresses.insert(address);
-            } else if !self.addresses.contains(&address) {
-                self.incomplete = true;
             }
         }
     }
@@ -97,14 +94,14 @@ mod server {
 
         /// Wait for the notification owner and its socket tasks to exit
         /// before dropping the published application and advertisement.
-        pub(crate) async fn shutdown(mut self) -> (bool, Vec<String>, bool) {
-            let released = stop_notification_tasks(&self.stop_notifications, &mut self.notifications).await;
-            // BlueR drop requests unregistration. It does not return the daemon's replies.
+        pub(crate) async fn shutdown(mut self) -> Vec<String> {
+            stop_notification_tasks(&self.stop_notifications, &mut self.notifications).await;
+            // BlueR queues unregister on drop and discards the daemon's replies.
+            // Neither a joined socket task nor a connection query proves unregister.
             drop(self.advertisement);
             drop(self.application);
             let census = self.census.lock().unwrap_or_else(|p| p.into_inner());
-            let ids = census.addresses.iter().copied().map(inbound_id).collect();
-            (released, ids, released && !census.incomplete)
+            census.addresses.iter().copied().map(inbound_id).collect()
         }
     }
 
@@ -377,12 +374,18 @@ mod server {
                         // The control stream can already hold sockets we will
                         // discard without starting a writer for them. Drain
                         // every pending event so the census records each
-                        // subscriber before the receiver is dropped; events
-                        // that arrive later are refused acquisitions.
-                        while let Some(Some(CharacteristicControlEvent::Notify(writer))) = control.next().now_or_never() {
-                            let mut census = self.census.lock().unwrap_or_else(|p| p.into_inner());
-                            census.observe(writer.device_address());
-                            census.incomplete = true;
+                        // subscriber before the receiver is dropped. BlueR can
+                        // still acknowledge an acquisition after receiver closure.
+                        for _ in 0..MAX_CENSUS_PEERS {
+                            match control.next().now_or_never() {
+                                Some(Some(CharacteristicControlEvent::Notify(writer))) => {
+                                    self.census.lock().unwrap_or_else(|p| p.into_inner()).observe(writer.device_address());
+                                }
+                                Some(Some(CharacteristicControlEvent::Write(request))) => {
+                                    request.reject(ReqError::NotPermitted);
+                                }
+                                _ => break,
+                            }
                         }
                         break;
                     }
@@ -390,12 +393,7 @@ mod server {
                     event = control.next() => match event {
                         Some(CharacteristicControlEvent::Notify(writer)) => {
                             // Closing the notification socket does not necessarily close the ACL.
-                            {
-                                let mut census = self.census.lock().unwrap_or_else(|p| p.into_inner());
-                                census.observe(writer.device_address());
-                                // Shared AcquireNotify sockets can hide other subscribers.
-                                census.incomplete = true;
-                            }
+                            self.census.lock().unwrap_or_else(|p| p.into_inner()).observe(writer.device_address());
                             if serving.len() < MAX_NOTIFICATION_LINKS {
                                 self.start_writer(writer, &mut serving).await;
                             } else {
@@ -407,8 +405,6 @@ mod server {
                     },
                 }
             }
-            // Dropping the control receiver refuses future acquisitions while
-            // the socket owners finish teardown.
             drop(control);
             // The headless caller has already settled accepted native
             // writes. Join cancelled idle socket tasks instead of merely
@@ -542,9 +538,8 @@ mod server {
                 census.observe(address(suffix));
             }
             census.observe(address(0));
-            assert!(!census.incomplete);
             census.observe(address(MAX_CENSUS_PEERS as u8));
-            assert!(census.incomplete);
+            assert!(!census.addresses.contains(&address(MAX_CENSUS_PEERS as u8)));
             assert!(census.addresses.contains(&address(0)));
             assert_eq!(census.addresses.len(), MAX_CENSUS_PEERS);
         }

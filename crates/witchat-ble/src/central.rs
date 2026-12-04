@@ -344,19 +344,16 @@ pub struct BleCentral {
     #[cfg(any(windows, target_os = "linux"))]
     pub(crate) server: std::sync::Mutex<Option<crate::peripheral::Server>>,
     #[cfg(windows)]
+    pub(crate) peripheral_startup: Mutex<Option<crate::peripheral::Startup>>,
+    #[cfg(windows)]
     peripheral_shutdown: Mutex<Option<watch::Receiver<Option<bool>>>>,
     #[cfg(target_os = "linux")]
-    peripheral_shutdown: Mutex<Option<watch::Receiver<Option<BlueZShutdownOutcome>>>>,
+    peripheral_shutdown: Mutex<Option<watch::Receiver<Option<Vec<String>>>>>,
     #[cfg(target_os = "linux")]
     notification_adapter: std::sync::Mutex<Option<bluer::Adapter>>,
     #[cfg(any(windows, target_os = "linux"))]
     pub(crate) peripheral_gate: Mutex<()>,
 }
-
-/// Confirmed BlueZ peripheral stop outcome: release, the subscribers the
-/// server saw, and whether that census is complete.
-#[cfg(target_os = "linux")]
-type BlueZShutdownOutcome = (bool, Vec<String>, bool);
 
 /// Name and power state of the first adapter, without scanning.
 pub async fn probe_adapter() -> Result<String, String> {
@@ -404,6 +401,8 @@ impl BleCentral {
             include_testnet: false,
             #[cfg(any(windows, target_os = "linux"))]
             server: std::sync::Mutex::new(None),
+            #[cfg(windows)]
+            peripheral_startup: Mutex::new(None),
             #[cfg(windows)]
             peripheral_shutdown: Mutex::new(None),
             #[cfg(target_os = "linux")]
@@ -1105,23 +1104,30 @@ impl BleCentral {
     /// the log line counts those, since they jam the next run.
     /// Preserve the completeness of the OS census for desktop recovery.
     pub async fn shutdown(&self, saved_peers: Vec<String>) -> ShutdownReport {
+        let progress = Arc::new(std::sync::Mutex::new(Vec::new()));
         match tokio::time::timeout(DESKTOP_SHUTDOWN_TIMEOUT, async {
             let mut observed_ids = self.begin_shutdown().await;
             observed_ids.extend(saved_peers.into_iter().map(|id| format!("in:{id}")));
             self.write_fence.wait_settled().await;
-            self.shutdown_report(false, observed_ids).await
+            self.shutdown_report(false, observed_ids, progress.clone()).await
         })
         .await
         {
             Ok(report) => report,
             Err(_) => {
                 warn!("BLE desktop shutdown timed out without a complete OS census");
-                ShutdownReport { radio_released: false, os_held_links: Vec::new(), os_held_links_known: false }
+                let held = progress.lock().unwrap_or_else(|p| p.into_inner()).clone();
+                ShutdownReport { radio_released: false, os_held_links: held, os_held_links_known: false }
             }
         }
     }
 
-    async fn shutdown_report(&self, wait_for_writers: bool, observed_ids: Vec<String>) -> ShutdownReport {
+    async fn shutdown_report(
+        &self,
+        wait_for_writers: bool,
+        observed_ids: Vec<String>,
+        #[cfg_attr(not(windows), allow(unused_variables))] progress: Arc<std::sync::Mutex<Vec<String>>>,
+    ) -> ShutdownReport {
         self.scan_alive.store(false, Ordering::SeqCst);
         let scan_stopped = tokio::time::timeout(SHUTDOWN_DISCONNECT, async {
             let mut scan_owned = self.scan_owned.lock().await;
@@ -1131,6 +1137,14 @@ impl BleCentral {
         .unwrap_or(false);
         #[cfg(any(windows, target_os = "linux"))]
         let _startup = self.peripheral_gate.lock().await;
+        #[cfg(windows)]
+        let startup_settled = match self.finish_windows_startup().await {
+            Ok(()) => true,
+            Err(err) => {
+                warn!(%err, "could not confirm Windows peripheral startup settled");
+                false
+            }
+        };
         let mut observed_ids = observed_ids;
         #[cfg(any(windows, target_os = "linux"))]
         let server = self.server.lock().unwrap_or_else(|p| p.into_inner()).take();
@@ -1145,7 +1159,7 @@ impl BleCentral {
             adapter.clone()
         };
         #[cfg(target_os = "linux")]
-        let (peripheral_released, subscribers, subscribers_known) = {
+        let (peripheral_released, subscribers) = {
             let mut cleanup = self.peripheral_shutdown.lock().await;
             if let Some(server) = server {
                 let (finished, result) = watch::channel(None);
@@ -1153,11 +1167,10 @@ impl BleCentral {
                 tokio::spawn(async move { finished.send_replace(Some(server.shutdown().await)) });
             }
             match cleanup.as_mut() {
-                // A stop that has not settled stays unconfirmed. A later
-                // report reuses this record instead of claiming release
-                // without a stop that finished.
-                Some(result) => settle_shutdown(result, wait_for_writers).await.unwrap_or((false, Vec::new(), false)),
-                None => (true, Vec::new(), true),
+                // BlueR confirms local teardown only. Keep the observed
+                // addresses, including on repeated shutdown reports.
+                Some(result) => (false, settle_shutdown(result, wait_for_writers).await.unwrap_or_default()),
+                None => (true, Vec::new()),
             }
         };
         #[cfg(windows)]
@@ -1170,7 +1183,7 @@ impl BleCentral {
             }
             match cleanup.as_mut() {
                 Some(result) => settle_shutdown(result, wait_for_writers).await.unwrap_or(false),
-                None => true,
+                None => startup_settled,
             }
         };
         #[cfg(not(any(windows, target_os = "linux")))]
@@ -1240,14 +1253,16 @@ impl BleCentral {
             held.extend(outbound_held);
             held.sort_unstable();
             held.dedup();
-            (held, inbound_known && outbound_known && subscribers_known)
+            (held, inbound_known && outbound_known)
         };
         #[cfg(windows)]
         let (held, held_known) = {
             observed_ids.extend(ids);
             observed_ids.sort_unstable();
             observed_ids.dedup();
-            tokio::task::spawn_blocking(move || held_by_os(&observed_ids)).await.unwrap_or_else(|_| (Vec::new(), false))
+            tokio::task::spawn_blocking(move || held_by_os(&observed_ids, &progress))
+                .await
+                .unwrap_or_else(|_| (Vec::new(), false))
         };
         #[cfg(not(any(windows, target_os = "linux")))]
         let (held, held_known) = (Vec::<String>::new(), ids.is_empty() && observed_ids.is_empty());
@@ -1259,7 +1274,6 @@ impl BleCentral {
             && native_settled
             && !history_incomplete
             && !cleanup_incomplete;
-        #[cfg(target_os = "linux")]
         let held_known = held_known && disconnected;
         let released = scan_stopped && peripheral_released && disconnected && native_settled;
         info!(
@@ -1281,7 +1295,7 @@ impl BleCentral {
         self.write_fence.wait_settled().await;
         // Wait for native writer ownership to end before the OS census;
         // the caller owns the overall deadline, including this wait.
-        self.shutdown_report(true, observed_ids).await
+        self.shutdown_report(true, observed_ids, Default::default()).await
     }
 
     async fn begin_shutdown(&self) -> Vec<String> {
@@ -1370,11 +1384,17 @@ fn while_connected<E, F: Future<Output = Result<bool, E>> + Send>(
 /// The links' phones the OS still reports connected: a connection outliving
 /// witchat is what jams the next run.
 #[cfg(windows)]
-fn held_by_os(ids: &[String]) -> (Vec<String>, bool) {
+fn held_by_os(ids: &[String], progress: &std::sync::Mutex<Vec<String>>) -> (Vec<String>, bool) {
     let mut phones: Vec<&str> = ids.iter().map(|id| id.trim_start_matches("in:")).collect();
     phones.sort_unstable();
     phones.dedup();
-    summarize_held(phones.into_iter().map(|id| (id.to_string(), crate::radio::os_connected(id))))
+    summarize_held(phones.into_iter().map(|id| {
+        let connected = crate::radio::os_connected(id);
+        if connected == Some(true) {
+            progress.lock().unwrap_or_else(|p| p.into_inner()).push(id.to_owned());
+        }
+        (id.to_owned(), connected)
+    }))
 }
 
 #[cfg(target_os = "linux")]

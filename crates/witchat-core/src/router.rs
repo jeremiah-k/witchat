@@ -14,7 +14,7 @@ const RELAYED_FOR_CAP: usize = 4096;
 /// `link_limit` bytes when the link's MTU is known.
 pub fn frames_for_link(packet: &Packet, link_limit: Option<usize>) -> Vec<Vec<u8>> {
     let len = packet.encode(false).map_or(0, |b| b.len());
-    let chunk = witchat_protocol::fragment::chunk_for_link(link_limit, len);
+    let chunk = witchat_protocol::fragment::chunk_for_link(link_limit, len, packet.recipient_id.is_some());
     match split_packet(packet, Some(chunk)) {
         Some(parts) => parts.into_iter().filter_map(|p| p.encode(false)).collect(),
         None => packet.encode(false).into_iter().collect(),

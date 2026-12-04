@@ -3,6 +3,10 @@
 //! Pinned to `NotificationStreamAssembler.swift`. Windows (and many
 //! phones) deliver a 256-byte padded packet as several ATT notifications;
 //! `Packet::decode` on a partial chunk silently drops the message.
+//!
+//! An ATT byte stream does not identify packet boundaries after an abandoned
+//! prefix. Do not guess from a version byte in arbitrary payload data. The
+//! idle deadline and transport-session replacement delimit recovery.
 
 use crate::constants::{
     FLAGS_OFFSET, FLAG_HAS_RECIPIENT, FLAG_HAS_ROUTE, FLAG_HAS_SIGNATURE, FLAG_IS_COMPRESSED, RECIPIENT_ID_SIZE,
@@ -11,14 +15,14 @@ use crate::constants::{
 use std::time::{Duration, Instant};
 
 const HARD_CAP: usize = 8 * 1024 * 1024;
-const STALL_RESET: Duration = Duration::from_millis(500);
+// Slow ATT links can make progress for seconds; only idle time counts.
+const STALL_RESET: Duration = Duration::from_secs(30);
 const LENGTH_OFFSET: usize = 12;
 
 #[derive(Debug, Default)]
 pub struct NotificationStreamAssembler {
     buffer: Vec<u8>,
-    pending_started: Option<Instant>,
-    pending_expected: usize,
+    last_chunk: Option<Instant>,
 }
 
 #[derive(Debug, Default)]
@@ -35,8 +39,7 @@ impl NotificationStreamAssembler {
 
     fn reset_state(&mut self) {
         self.buffer.clear();
-        self.pending_started = None;
-        self.pending_expected = 0;
+        self.last_chunk = None;
     }
 
     fn discard_leading_padding(&mut self) -> bool {
@@ -55,20 +58,30 @@ impl NotificationStreamAssembler {
             return false;
         }
         self.buffer.drain(..padding_length);
-        self.pending_started = None;
-        self.pending_expected = 0;
+        self.last_chunk = None;
         true
     }
 
+    /// Whether a stream needs to retain any incomplete bytes between writes.
+    pub fn is_pending(&self) -> bool {
+        !self.buffer.is_empty()
+    }
+
     pub fn append(&mut self, chunk: &[u8]) -> AssembleResult {
+        self.append_at(chunk, Instant::now())
+    }
+
+    fn append_at(&mut self, chunk: &[u8], now: Instant) -> AssembleResult {
         if chunk.is_empty() {
             return AssembleResult::default();
         }
+        let mut did_reset = self.last_chunk.is_some_and(|last| now.saturating_duration_since(last) >= STALL_RESET);
+        if did_reset {
+            self.reset_state();
+        }
         self.buffer.extend_from_slice(chunk);
-
         let mut frames = Vec::new();
         let mut dropped = Vec::new();
-        let mut did_reset = false;
         let min_prefix = V1_HEADER_SIZE + SENDER_ID_SIZE;
 
         if self.buffer.len() > HARD_CAP {
@@ -83,8 +96,6 @@ impl NotificationStreamAssembler {
                     continue;
                 }
                 dropped.push(self.buffer.remove(0));
-                self.pending_started = None;
-                self.pending_expected = 0;
                 continue;
             }
             let header_size = match version {
@@ -92,8 +103,6 @@ impl NotificationStreamAssembler {
                 2 => V2_HEADER_SIZE,
                 _ => {
                     dropped.push(self.buffer.remove(0));
-                    self.pending_started = None;
-                    self.pending_expected = 0;
                     continue;
                 }
             };
@@ -159,33 +168,21 @@ impl NotificationStreamAssembler {
             }
 
             if self.buffer.len() < frame_length {
-                if self.pending_started.is_none() || self.pending_expected != frame_length {
-                    self.pending_started = Some(Instant::now());
-                    self.pending_expected = frame_length;
-                } else if let Some(started) = self.pending_started {
-                    if started.elapsed() >= STALL_RESET {
-                        self.reset_state();
-                        did_reset = true;
-                    }
-                }
                 break;
             }
 
-            self.pending_started = None;
-            self.pending_expected = 0;
             frames.push(self.buffer[..frame_length].to_vec());
             self.buffer.drain(..frame_length);
             let _ = self.discard_leading_padding();
         }
 
-        if self.discard_leading_padding() {
-            return AssembleResult { frames, dropped_prefixes: dropped, reset: did_reset };
-        }
+        self.discard_leading_padding();
 
         if !self.buffer.is_empty() && self.buffer.iter().all(|b| *b == 0) {
             self.reset_state();
         }
 
+        self.last_chunk = self.is_pending().then_some(now);
         AssembleResult { frames, dropped_prefixes: dropped, reset: did_reset }
     }
 }
@@ -216,6 +213,33 @@ mod tests {
         assert_eq!(second.frames.len(), 1);
         assert_eq!(second.frames[0], frame);
         assert!(Packet::decode(&second.frames[0]).is_some());
+    }
+
+    #[test]
+    fn progress_across_slow_att_chunks_does_not_expire() {
+        let body: Vec<u8> = (0..500).map(|i| (i % 251) as u8).collect();
+        let frame = Packet::new(MessageType::Message as u8, [1; 8], body).encode(false).unwrap();
+        let mut asm = NotificationStreamAssembler::new();
+        let start = Instant::now();
+        let mut frames = Vec::new();
+        for (i, chunk) in frame.chunks(20).enumerate() {
+            let result = asm.append_at(chunk, start + Duration::from_secs(i as u64 * 20));
+            assert!(!result.reset);
+            frames.extend(result.frames);
+        }
+        assert_eq!(frames, vec![frame]);
+        assert!(!asm.is_pending());
+    }
+
+    #[test]
+    fn idle_partial_frame_is_cleared_before_next_frame() {
+        let frame = sample();
+        let mut asm = NotificationStreamAssembler::new();
+        let start = Instant::now();
+        assert!(asm.append_at(&frame[..20], start).frames.is_empty());
+        let result = asm.append_at(&frame, start + STALL_RESET);
+        assert!(result.reset);
+        assert_eq!(result.frames, vec![frame]);
     }
 
     #[test]

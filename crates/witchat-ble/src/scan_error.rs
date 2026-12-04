@@ -25,13 +25,18 @@ pub fn explain_scan_error(err: &str) -> String {
     }
 }
 
+/// WinRT disposed the object behind an operation (`0x80000013`
+/// E_OBJECT_CLOSED, "The object has been closed"): the proxies we hold are
+/// dead until the device is rebuilt from the radio, which is different from
+/// the phone being gone.
+pub fn is_object_closed_error(err: &str) -> bool {
+    let e = err.to_ascii_lowercase();
+    e.contains("0x80000013") || e.contains("has been closed") || e.contains("object is closed")
+}
+
 pub fn is_closed_link_error(err: &str) -> bool {
     let e = err.to_ascii_lowercase();
-    e.contains("0x80000013")
-        || e.contains("has been closed")
-        || e.contains("object is closed")
-        || e.contains("gattcommunicationstatus(1)")
-        || e.contains("unreachable")
+    is_object_closed_error(err) || e.contains("gattcommunicationstatus(1)") || e.contains("unreachable")
 }
 
 /// WinRT cancels in-flight GATT operations when the link renegotiates or the
@@ -39,6 +44,29 @@ pub fn is_closed_link_error(err: &str) -> bool {
 pub fn is_transient_write_error(err: &str) -> bool {
     let e = err.to_ascii_lowercase();
     e.contains("0x800704c7") || e.contains("canceled") || e.contains("cancelled")
+}
+
+/// BlueZ retired the object behind a cached proxy: a reconnect (a MAC
+/// rotation moves the phone to a new device object) or a dropped link removes
+/// the GATT subtree, and the call answers `Method "WriteValue" ... on
+/// interface "org.bluez.GattCharacteristic1" doesn't exist` or
+/// `org.freedesktop.DBus.Error.UnknownObject`. The proxy is dead; the phone
+/// may be fine on a new object.
+///
+/// A stale characteristic or service cannot establish connection release.
+/// Retire its writer and let attachment own the next subscription.
+pub fn is_stale_object_error(err: &str) -> bool {
+    let e = err.to_ascii_lowercase();
+    if e.contains("unknownobject") || (e.contains("org.bluez") && e.contains("doesn't exist")) {
+        return true;
+    }
+    if e.contains("characteristic") && e.contains("missing after rediscovery") {
+        return true;
+    }
+    if (e.contains("service with uuid") || e.contains("characteristic with uuid")) && e.contains("not found") {
+        return true;
+    }
+    e.contains("the os retired the gatt objects behind this link")
 }
 
 pub fn is_expected_attach_error(err: &str) -> bool {
@@ -77,6 +105,48 @@ mod tests {
             "Error { code: HRESULT(0x800704C7), message: \"The operation was canceled by the user.\" }"
         ));
         assert!(!is_transient_write_error("Error { code: HRESULT(0x80650003) }"));
+    }
+
+    #[test]
+    fn retired_bluez_objects_are_stale_in_both_reported_shapes() {
+        // btleplug's Display of the D-Bus write error keeps only the message.
+        let write = r#"Method "WriteValue" with signature "aya{sv}" on interface "org.bluez.GattCharacteristic1" doesn't exist"#;
+        assert!(is_stale_object_error(write));
+        // The writer logs the disconnect result with Debug, which carries the
+        // D-Bus error name.
+        let disconnect = "D-Bus error: Method \"Disconnect\" with signature \"\" on interface \"org.bluez.Device1\" doesn't exist\n(org.freedesktop.DBus.Error.UnknownObject)";
+        assert!(is_stale_object_error(disconnect));
+        assert!(is_stale_object_error("org.freedesktop.DBus.Error.UnknownObject"));
+    }
+
+    #[test]
+    fn rediscovery_and_torn_down_service_verdicts_are_stale_for_any_uuid() {
+        // resolve_and_retry could not find the characteristic in the rebuilt
+        // GATT tree; the UUID is whatever the link negotiated.
+        assert!(is_stale_object_error("characteristic a1b2c3d4-e5f6-4a5b-8c9d-0e1f2a3b4c5d missing after rediscovery"));
+        // btleplug answering a write on a service the OS already tore down.
+        assert!(is_stale_object_error("Service with UUID f47b5e2d-4a9e-4c5a-9b3f-8e1d2c3a4b5c not found."));
+        assert!(is_stale_object_error("Characteristic with UUID f47b5e2d-4a9e-4c5a-9b3f-8e1d2c3a4b5c not found."));
+        // resolve_and_retry's terminal verdict after the recovery budget.
+        assert!(is_stale_object_error("the OS retired the GATT objects behind this link"));
+    }
+
+    #[test]
+    fn ordinary_bluez_and_other_errors_are_not_stale_objects() {
+        assert!(!is_stale_object_error("org.bluez.Error.NotConnected: Not Connected"));
+        assert!(!is_stale_object_error("permission denied"));
+        assert!(!is_stale_object_error(
+            "Error { code: HRESULT(0x80000013), message: \"The object has been closed.\" }"
+        ));
+    }
+
+    #[test]
+    fn winrt_disposed_objects_are_closed_but_unreachability_is_not() {
+        let closed = r#"Error { code: HRESULT(0x80000013), message: "The object has been closed." }"#;
+        assert!(is_object_closed_error(closed));
+        assert!(is_object_closed_error("GATT session: the object is closed"));
+        assert!(!is_object_closed_error("Windows UWP threw error on write: GattCommunicationStatus(1)"));
+        assert!(!is_object_closed_error("link unreachable"));
     }
 
     #[test]

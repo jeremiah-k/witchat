@@ -86,6 +86,21 @@ pub fn set_verbose(on: bool) {
 }
 
 pub fn init(verbose: bool) -> Result<PathBuf> {
+    init_with_console(verbose, Console::Stdout)
+}
+
+/// Headless processes keep the rotating file log but move the console layer
+/// to stderr, so stdout stays a pure protocol channel.
+pub fn init_headless(verbose: bool) -> Result<PathBuf> {
+    init_with_console(verbose, Console::Stderr)
+}
+
+enum Console {
+    Stdout,
+    Stderr,
+}
+
+fn init_with_console(verbose: bool, console: Console) -> Result<PathBuf> {
     let dir = app_dirs::data_local_dir().context("no per-user data folder")?.join("logs");
     fs::create_dir_all(&dir)?;
 
@@ -111,11 +126,25 @@ pub fn init(verbose: bool) -> Result<PathBuf> {
     let (filter, handle) = reload::Layer::new(filter);
     let _ = RELOAD.set(handle);
 
-    tracing_subscriber::registry()
-        .with(filter)
-        .with(fmt::layer().with_target(true))
-        .with(fmt::layer().with_ansi(false).with_target(true).with_writer(file_writer))
-        .init();
+    let registry = tracing_subscriber::registry().with(filter);
+    match console {
+        Console::Stdout => {
+            registry
+                .with(fmt::layer().with_target(true))
+                .with(fmt::layer().with_ansi(false).with_target(true).with_writer(file_writer))
+                .init();
+        }
+        Console::Stderr => {
+            let (stderr, guard) = tracing_appender::non_blocking(std::io::stderr());
+            registry
+                .with(fmt::layer().with_ansi(false).with_target(true).with_writer(stderr))
+                .with(fmt::layer().with_ansi(false).with_target(true).with_writer(file_writer))
+                .init();
+            // WorkerGuard::drop can print to stdout and wait on a blocked stderr.
+            // Headless diagnostics are lossy and process-owned, like the file sink.
+            std::mem::forget(guard);
+        }
+    };
 
     tracing::info!(path = %dir.display(), verbose, pinned = pinned(), "file logging started (daily rotate, 7 files)");
     Ok(dir)

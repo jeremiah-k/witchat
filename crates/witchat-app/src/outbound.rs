@@ -19,6 +19,7 @@ use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
+use tokio::sync::{oneshot, OwnedSemaphorePermit, Semaphore};
 use witchat_ble::{BleCentral, LinkHandoff, LinkKey, LinkTarget};
 use witchat_core::frames_for_link;
 use witchat_protocol::{MessageType, Packet};
@@ -41,6 +42,7 @@ pub(crate) trait FrameSink: Send + Sync + 'static {
         skip: &[String],
         targets: Option<&[LinkKey]>,
     ) -> impl Future<Output = usize> + Send;
+    /// Await the local result for every link whose writer took this frame.
     fn broadcast_tracked(
         &self,
         frame: &[u8],
@@ -73,6 +75,77 @@ impl FrameSink for BleCentral {
     }
 }
 
+/// What one queued packet did on the radio. `links_per_frame` names, for
+/// each frame in order, the links that accepted it; `consistent_links` is
+/// the intersection: a link that carried every frame of the packet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SendOutcome {
+    pub frames: usize,
+    pub links_per_frame: Vec<Vec<String>>,
+    pub consistent_links: Vec<String>,
+    pub uncertain: bool,
+    pub(crate) repair_frames: Vec<Vec<u8>>,
+}
+
+impl SendOutcome {
+    /// Every frame crossed at least one common link's write boundary.
+    pub fn handed_off(&self) -> bool {
+        self.frames > 0 && !self.consistent_links.is_empty()
+    }
+
+    /// Some frames went out but no single link carried them all.
+    pub fn partial(&self) -> bool {
+        !self.handed_off() && (self.uncertain || self.links_per_frame.iter().any(|links| !links.is_empty()))
+    }
+}
+
+#[derive(Debug)]
+pub(crate) enum QueueError {
+    NoRadio,
+    Full,
+    Closed,
+}
+
+#[derive(Default)]
+struct Handoffs {
+    links_per_frame: Vec<Vec<LinkKey>>,
+    uncertain: bool,
+}
+
+impl Handoffs {
+    fn observe(&mut self, results: Vec<LinkHandoff>) -> usize {
+        let mut links = Vec::new();
+        for result in results {
+            if result.handed_off {
+                links.push(result.link);
+            } else {
+                self.uncertain = true;
+            }
+        }
+        let count = links.len();
+        self.links_per_frame.push(links);
+        count
+    }
+
+    fn finish(self) -> SendOutcome {
+        let names = |mut links: Vec<LinkKey>| {
+            links.sort();
+            links.dedup_by(|a, b| a.id == b.id);
+            links.into_iter().map(|link| link.id).collect()
+        };
+        let common = self.links_per_frame.first().map_or_else(Vec::new, |first| {
+            first.iter().filter(|link| self.links_per_frame.iter().all(|frame| frame.contains(link))).cloned().collect()
+        });
+        SendOutcome {
+            frames: self.links_per_frame.len(),
+            links_per_frame: self.links_per_frame.into_iter().map(names).collect(),
+            consistent_links: names(common),
+            uncertain: self.uncertain,
+            repair_frames: Vec::new(),
+        }
+    }
+}
+
 struct Job {
     packet: Packet,
     plan: Plan,
@@ -83,6 +156,9 @@ struct Job {
     report: bool,
     /// Chat line whose send progress the UI shows.
     progress: Option<String>,
+    /// A caller waiting for the radio evidence of this packet.
+    result: Option<oneshot::Sender<SendOutcome>>,
+    slot: Option<OwnedSemaphorePermit>,
 }
 
 struct Routing {
@@ -181,6 +257,7 @@ pub struct SendStats {
     pub spooled: u64,
     /// Held packets handed off in full by one or more writer generations.
     pub spool_sent: u64,
+    pub queue_dropped: u64,
 }
 
 pub struct Outbound<S: FrameSink = BleCentral> {
@@ -190,6 +267,8 @@ pub struct Outbound<S: FrameSink = BleCentral> {
     stats: Arc<Mutex<SendStats>>,
     links: Arc<Mutex<LinkBindings>>,
     spool: Arc<Mutex<RelaySpool>>,
+    slots: Option<Arc<Semaphore>>,
+    worker: Option<Arc<tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>>,
 }
 
 impl<S: FrameSink> Clone for Outbound<S> {
@@ -201,21 +280,43 @@ impl<S: FrameSink> Clone for Outbound<S> {
             stats: self.stats.clone(),
             links: self.links.clone(),
             spool: self.spool.clone(),
+            slots: self.slots.clone(),
+            worker: self.worker.clone(),
         }
     }
 }
 
 impl<S: FrameSink> Outbound<S> {
     pub fn spawn(central: Option<Arc<S>>, evt_tx: Sender<UiEvent>) -> Self {
+        Self::with_capacity(central, evt_tx, None)
+    }
+
+    pub(crate) fn with_capacity(central: Option<Arc<S>>, evt_tx: Sender<UiEvent>, capacity: Option<usize>) -> Self {
+        let slots = capacity.map(|capacity| Arc::new(Semaphore::new(capacity)));
         let stats = Arc::new(Mutex::new(SendStats::default()));
         let (links, spool) = (Arc::default(), Arc::default());
         let Some(radio) = central.clone() else {
-            return Self { lanes: None, evt_tx, central, stats, links, spool };
+            return Self { lanes: None, evt_tx, central, stats, links, spool, slots, worker: None };
         };
         let (urgent_tx, urgent_rx) = unbounded_channel();
         let (bulk_tx, bulk_rx) = unbounded_channel();
-        tokio::spawn(run(radio, urgent_rx, bulk_rx, evt_tx.clone(), stats.clone()));
-        Self { lanes: Some((urgent_tx, bulk_tx)), evt_tx, central, stats, links, spool }
+        let worker = Arc::new(tokio::sync::Mutex::new(Some(tokio::spawn(run(
+            radio,
+            urgent_rx,
+            bulk_rx,
+            evt_tx.clone(),
+            stats.clone(),
+        )))));
+        Self { lanes: Some((urgent_tx, bulk_tx)), evt_tx, central, stats, links, spool, slots, worker: Some(worker) }
+    }
+
+    pub(crate) async fn stop(&self) {
+        if let Some(worker) = &self.worker {
+            if let Some(task) = worker.lock().await.take() {
+                task.abort();
+                let _ = task.await;
+            }
+        }
     }
 
     pub fn central(&self) -> Option<&Arc<S>> {
@@ -255,6 +356,15 @@ impl<S: FrameSink> Outbound<S> {
         self.enqueue(packet, None, true, None);
     }
 
+    /// Queue a packet and get a channel that delivers the radio evidence
+    /// after bounded local receipt collection for every frame. A timeout
+    /// leaves already-started native work uncertain, not settled.
+    pub(crate) fn send_tracked(&self, packet: &Packet) -> Result<oneshot::Receiver<SendOutcome>, QueueError> {
+        let (tx, rx) = oneshot::channel();
+        self.enqueue_full(packet, None, false, None, Some(tx), None)?;
+        Ok(rx)
+    }
+
     /// Queue a file; the UI shows progress on the chat line `line_id`.
     pub fn send_file(&self, packet: &Packet, line_id: &str) {
         self.enqueue(packet, None, true, Some(line_id.to_string()));
@@ -263,8 +373,22 @@ impl<S: FrameSink> Outbound<S> {
     /// A link came up: send what was held for one, if still fresh.
     pub fn flush_spool(&self) {
         let held = self.spool.lock().map(|mut s| s.drain(Instant::now())).unwrap_or_default();
+        if !held.is_empty() {
+            tracing::info!(packets = held.len(), "relay spool: retrying held directed packets");
+        }
         for (packet, since, ingress) in held {
-            self.enqueue_at(&packet, ingress, false, None, Some(since));
+            // The held entry owns its original admission time and ingress.
+            // A saturated scheduler has not accepted ownership of it.
+            if matches!(
+                self.enqueue_full(&packet, ingress.clone(), false, None, None, Some(since)),
+                Err(QueueError::Full)
+            ) {
+                if let Some(recipient) = fanout::recipient(&packet) {
+                    if let Ok(mut spool) = self.spool.lock() {
+                        spool.hold(&packet, recipient, fanout::message_id(&packet), since, ingress);
+                    }
+                }
+            }
         }
     }
 
@@ -286,9 +410,27 @@ impl<S: FrameSink> Outbound<S> {
         progress: Option<String>,
         since: Option<Instant>,
     ) {
+        if matches!(self.enqueue_full(packet, ingress, report, progress, None, since), Err(QueueError::Full)) {
+            if let Ok(mut stats) = self.stats.lock() {
+                stats.queue_dropped += 1;
+            }
+        }
+    }
+
+    fn enqueue_full(
+        &self,
+        packet: &Packet,
+        ingress: Option<RelayIngress>,
+        report: bool,
+        progress: Option<String>,
+        result: Option<oneshot::Sender<SendOutcome>>,
+        since: Option<Instant>,
+    ) -> Result<(), QueueError> {
         let type_name = MessageType::from_u8(packet.type_id).map_or("unknown", |t| t.as_str());
         let routing = Routing { links: self.links.clone(), ingress };
-        let spool = (progress.is_none() && fanout::can_hold_directed(packet))
+        // Tracked requests own their result. Desktop encrypted media has a
+        // separate receipt-driven retry owner and must retain its file line.
+        let spool = (result.is_none() && progress.is_none() && fanout::can_hold_directed(packet))
             .then(|| (self.spool.clone(), since.unwrap_or_else(Instant::now)));
         if let Ok(mut stats) = self.stats.lock() {
             *stats.queued.entry(type_name).or_default() += 1;
@@ -300,11 +442,17 @@ impl<S: FrameSink> Outbound<S> {
             if report {
                 report_undelivered(&self.evt_tx);
             }
-            return;
+            return Err(QueueError::NoRadio);
         };
+        let slot = self
+            .slots
+            .as_ref()
+            .map(|slots| slots.clone().try_acquire_owned())
+            .transpose()
+            .map_err(|_| QueueError::Full)?;
         let large = packet.encode(false).is_some_and(|b| b.len() > BULK_BYTES);
         let lane = if progress.is_some() || large { bulk } else { urgent };
-        let job = Job {
+        lane.send(Job {
             packet: packet.clone(),
             plan: Plan::default(),
             routing: Some(routing),
@@ -312,8 +460,10 @@ impl<S: FrameSink> Outbound<S> {
             retry_deadline: since.map(|at| at + crate::relay_spool::WINDOW),
             report,
             progress,
-        };
-        let _ = lane.send(job);
+            result,
+            slot,
+        })
+        .map_err(|_| QueueError::Closed)
     }
 }
 
@@ -347,9 +497,9 @@ struct Transfer {
     next: usize,
     delivered: usize,
     accepted_frames: usize,
-    uncertain: bool,
     reported_step: usize,
     started: Instant,
+    handoffs: Handoffs,
 }
 
 impl Transfer {
@@ -361,9 +511,9 @@ impl Transfer {
             next: 0,
             delivered: 0,
             accepted_frames: 0,
-            uncertain: false,
             reported_step: 0,
             started: Instant::now(),
+            handoffs: Handoffs::default(),
         }
     }
 }
@@ -474,15 +624,15 @@ fn plan_frames(
 
 /// Send one fragment of a transfer. Returns true when it is finished.
 async fn step<S: FrameSink>(sink: &S, t: &mut Transfer, evt_tx: &Sender<UiEvent>, stats: &Mutex<SendStats>) -> bool {
-    if t.job.retry_deadline.is_some_and(|at| Instant::now() > at) && t.next == 0 {
-        tracing::debug!(
-            type = MessageType::from_u8(t.job.packet.type_id).map_or("unknown", |t| t.as_str()),
-            recipient = ?fanout::recipient(&t.job.packet),
-            "directed retry expired; the spool window closed with no send attempt"
-        );
-        return true;
-    }
     if t.frames.is_none() {
+        if t.job.retry_deadline.is_some_and(|at| Instant::now() > at) {
+            tracing::debug!(
+                type = MessageType::from_u8(t.job.packet.type_id).map_or("unknown", |t| t.as_str()),
+                recipient = ?fanout::recipient(&t.job.packet),
+                "directed retry expired; the spool window closed with no send attempt"
+            );
+            return true;
+        }
         let targets = sink.link_targets().await;
         let frames = if let Some(targets) = targets {
             let (frames, selected, spool) = plan_frames(&t.job.packet, targets, &t.job.plan, t.job.routing.as_mut());
@@ -492,7 +642,7 @@ async fn step<S: FrameSink>(sink: &S, t: &mut Transfer, evt_tx: &Sender<UiEvent>
             t.targets = Some(selected);
             frames
         } else {
-            if let Some(routing) = &mut t.job.routing {
+            if let Some(routing) = t.job.routing.as_mut() {
                 t.job.plan = routing.plan(&t.job.packet, None, &[]);
             }
             if t.job.plan.spool && hold(&t.job, stats) {
@@ -515,14 +665,14 @@ async fn step<S: FrameSink>(sink: &S, t: &mut Transfer, evt_tx: &Sender<UiEvent>
     }
     let frames = t.frames.as_deref().unwrap_or_default();
     let total = frames.len();
-    let tracked = t.job.report || t.job.progress.is_some() || t.job.spool.is_some() || t.job.retry_deadline.is_some();
+    let tracked = t.job.result.is_some() || t.job.report || t.job.progress.is_some()
+        || t.job.spool.is_some() || t.job.retry_deadline.is_some();
     if let Some(frame) = frames.get(t.next).filter(|_| !t.targets.as_ref().is_some_and(Vec::is_empty)) {
         let skip = if t.targets.is_some() { Vec::new() } else { t.job.skip(total) };
         let count = if tracked {
             let receipts = sink.broadcast_tracked(frame, &skip, t.targets.as_deref()).await;
-            t.uncertain |= receipts.iter().any(|receipt| !receipt.handed_off);
             retain_successful_writers(&mut t.targets, &receipts);
-            receipts.iter().filter(|receipt| receipt.handed_off).count()
+            t.handoffs.observe(receipts)
         } else {
             sink.broadcast(frame, &skip, t.targets.as_deref()).await
         };
@@ -530,7 +680,7 @@ async fn step<S: FrameSink>(sink: &S, t: &mut Transfer, evt_tx: &Sender<UiEvent>
         t.accepted_frames += usize::from(count > 0);
         t.next += 1;
     }
-    let done = t.next >= total || t.targets.as_ref().is_some_and(Vec::is_empty) || (t.job.report && t.delivered == 0);
+    let done = t.next >= total || t.targets.as_ref().is_some_and(Vec::is_empty);
     let step_now = (t.next * PROGRESS_STEPS).checked_div(total).unwrap_or(PROGRESS_STEPS);
     if let Some(id) = &t.job.progress {
         if (!done && step_now > t.reported_step) || (done && t.next == total && t.delivered > 0) {
@@ -544,7 +694,9 @@ async fn step<S: FrameSink>(sink: &S, t: &mut Transfer, evt_tx: &Sender<UiEvent>
             let secs = t.started.elapsed().as_secs_f32();
             tracing::info!(frames = total, links = t.delivered, secs, "file: transfer finished");
         }
-        if t.accepted_frames == 0 && !t.uncertain {
+        if t.accepted_frames == 0 && !t.handoffs.uncertain {
+            // Work refused by every writer can retain its original spool
+            // window. Never replay a partially admitted transfer.
             if hold(&t.job, stats) {
                 return true;
             }
@@ -558,6 +710,20 @@ async fn step<S: FrameSink>(sink: &S, t: &mut Transfer, evt_tx: &Sender<UiEvent>
         }
         if t.job.report && (t.next != total || t.delivered == 0) {
             report_undelivered(evt_tx);
+        }
+        // A published completion means the slot is available to its caller.
+        drop(t.job.slot.take());
+        if let Some(result) = t.job.result.take() {
+            let mut outcome = std::mem::take(&mut t.handoffs).finish();
+            outcome.frames = total;
+            outcome.links_per_frame.resize_with(total, Vec::new);
+            if t.next != total {
+                outcome.consistent_links.clear();
+            }
+            if outcome.handed_off() && total > 1 {
+                outcome.repair_frames = t.frames.take().unwrap_or_default();
+            }
+            let _ = result.send(outcome);
         }
     }
     done
@@ -602,7 +768,7 @@ mod tests {
             targets: Option<&[LinkKey]>,
         ) -> Vec<LinkHandoff> {
             self.broadcast(frame, skip, targets).await;
-            vec![LinkHandoff { link: LinkKey { id: "recorded".into(), generation: 1 }, handed_off: true }]
+            vec![LinkHandoff { link: LinkKey { id: "test".into(), generation: 1 }, handed_off: true }]
         }
 
         async fn write_limit(&self) -> Option<usize> {
@@ -662,7 +828,7 @@ mod tests {
         let (frames, selected, _) = plan_frames(&packet, targets, &Plan::default(), None);
         assert_eq!(selected, [LinkKey { id: "central".into(), generation: 2 }]);
         assert!(frames.len() > 1);
-        let mut assembler = witchat_protocol::FragmentAssembler::new();
+        let mut assembler = witchat_protocol::FragmentAssembler::public_only();
         let rebuilt = frames.iter().find_map(|frame| {
             let part = Packet::decode(frame).unwrap();
             assembler.ingest(Fragment::decode(&part.payload).unwrap())
@@ -825,19 +991,14 @@ mod tests {
             self.targets.lock().unwrap().iter().filter(|target| targets.contains(&target.key)).count()
         }
 
-        async fn broadcast_tracked(
-            &self,
-            frame: &[u8],
-            skip: &[String],
-            targets: Option<&[LinkKey]>,
-        ) -> Vec<LinkHandoff> {
-            let keys = targets.expect("native writer targets");
-            self.broadcast(frame, skip, targets).await;
+        async fn broadcast_tracked(&self, _: &[u8], _: &[String], targets: Option<&[LinkKey]>) -> Vec<LinkHandoff> {
+            let targets = targets.expect("native generation plan");
+            self.seen.lock().unwrap().push(targets.to_vec());
             self.targets
                 .lock()
                 .unwrap()
                 .iter()
-                .filter(|target| keys.contains(&target.key))
+                .filter(|target| targets.contains(&target.key))
                 .map(|target| LinkHandoff { link: target.key.clone(), handed_off: true })
                 .collect()
         }
@@ -862,16 +1023,19 @@ mod tests {
             }]),
             ..Default::default()
         };
+        let (result, receipt) = oneshot::channel();
         let mut transfer = Transfer::new(Job {
             packet: packet(MessageType::Message, 2_000),
             plan: Plan::default(),
             routing: None,
             spool: None,
             retry_deadline: None,
-            report: true,
+            report: false,
             progress: None,
+            result: Some(result),
+            slot: None,
         });
-        let (evt_tx, events) = std::sync::mpsc::channel();
+        let (evt_tx, _) = std::sync::mpsc::channel();
         let stats = Mutex::default();
         assert!(!step(&sink, &mut transfer, &evt_tx, &stats).await);
         {
@@ -881,10 +1045,100 @@ mod tests {
             targets[0].packet_capacity = Some(44);
         }
         while !step(&sink, &mut transfer, &evt_tx, &stats).await {}
+        let outcome = receipt.await.unwrap();
+        assert!(outcome.partial());
+        assert!(!outcome.handed_off());
         let seen = sink.seen.lock().unwrap();
-        assert_eq!(seen.len(), 2);
-        assert!(events.try_iter().any(|event| matches!(event, UiEvent::Error(_))));
+        assert_eq!(seen[0].as_slice(), std::slice::from_ref(&key));
+        assert_eq!(seen[1], [key]);
+        assert!(seen[2..].iter().all(Vec::is_empty));
+    }
+
+    #[tokio::test]
+    async fn untracked_frames_also_keep_the_original_writer_generation() {
+        let key = LinkKey { id: "peer".into(), generation: 1 };
+        let sink = ChangingSink {
+            targets: Mutex::new(vec![LinkTarget {
+                key: key.clone(),
+                write_limit: Some(64),
+                packet_capacity: Some(64),
+            }]),
+            ..Default::default()
+        };
+        let mut transfer = Transfer::new(Job {
+            packet: packet(MessageType::Message, 2_000),
+            plan: Plan::default(),
+            routing: None,
+            spool: None,
+            retry_deadline: None,
+            report: false,
+            progress: None,
+            result: None,
+            slot: None,
+        });
+        let (evt_tx, _) = std::sync::mpsc::channel();
+        let stats = Mutex::default();
+        assert!(!step(&sink, &mut transfer, &evt_tx, &stats).await);
+        sink.targets.lock().unwrap()[0].key.generation = 2;
+        while !step(&sink, &mut transfer, &evt_tx, &stats).await {}
+        let seen = sink.seen.lock().unwrap();
+        assert!(seen.len() > 2);
         assert!(seen.iter().all(|targets| targets == std::slice::from_ref(&key)));
+    }
+
+    #[test]
+    fn a_taken_frame_without_a_positive_receipt_is_not_no_link() {
+        let mut handoffs = Handoffs::default();
+        handoffs.observe(vec![LinkHandoff { link: LinkKey { id: "peer".into(), generation: 1 }, handed_off: false }]);
+        let outcome = handoffs.finish();
+        assert!(outcome.partial());
+        assert!(!outcome.handed_off());
+        assert!(outcome.uncertain);
+    }
+
+    #[test]
+    fn identical_addresses_on_different_generations_do_not_complete_a_packet() {
+        let mut tracking = Handoffs::default();
+        for generation in [1, 2] {
+            tracking.observe(vec![LinkHandoff {
+                link: LinkKey { id: "same-address".into(), generation },
+                handed_off: true,
+            }]);
+        }
+        let result = tracking.finish();
+        assert!(!result.handed_off());
+        assert!(result.partial());
+    }
+
+    #[test]
+    fn complete_handoff_is_not_partial() {
+        let mut tracking = Handoffs::default();
+        tracking.observe(vec![LinkHandoff { link: LinkKey { id: "link".into(), generation: 1 }, handed_off: true }]);
+        let outcome = tracking.finish();
+        assert!(outcome.handed_off());
+        assert!(!outcome.partial());
+    }
+
+    #[tokio::test]
+    async fn terminal_result_releases_the_admission_slot() {
+        let sink = Recorder::default();
+        let slots = Arc::new(Semaphore::new(1));
+        let (result, mut receipt) = oneshot::channel();
+        let mut transfer = Transfer::new(Job {
+            packet: packet(MessageType::Message, 40),
+            plan: Plan::default(),
+            routing: None,
+            spool: None,
+            retry_deadline: None,
+            report: false,
+            progress: None,
+            result: Some(result),
+            slot: Some(slots.clone().try_acquire_owned().unwrap()),
+        });
+        let (evt_tx, _evt_rx) = std::sync::mpsc::channel();
+        assert!(step(&sink, &mut transfer, &evt_tx, &Mutex::default()).await);
+        assert!(receipt.try_recv().unwrap().handed_off());
+        assert!(slots.try_acquire_owned().is_ok());
     }
 
     #[tokio::test]
@@ -914,6 +1168,8 @@ mod tests {
             retry_deadline: None,
             report: false,
             progress: None,
+            result: None,
+            slot: None,
         });
         let (tx, _) = std::sync::mpsc::channel();
         assert!(step(&sink, &mut transfer, &tx, &Mutex::default()).await);
@@ -939,6 +1195,8 @@ mod tests {
             retry_deadline: Some(Instant::now() + Duration::from_secs(5)),
             report: false,
             progress: None,
+            result: None,
+            slot: None,
         });
         let (tx, _) = std::sync::mpsc::channel();
         let stats = Mutex::new(SendStats::default());
@@ -951,6 +1209,87 @@ mod tests {
 
         assert_eq!(stats.lock().unwrap().spool_sent, 0);
         assert_eq!(sink.seen.lock().unwrap().last().unwrap(), &[target("first").key]);
+    }
+
+    #[tokio::test]
+    async fn a_full_outbound_queue_preserves_held_relay_ownership() {
+        let (tx, _) = std::sync::mpsc::channel();
+        let out = Outbound::with_capacity(Some(Arc::new(ChangingSink::default())), tx, Some(1));
+        let slot = out.slots.as_ref().unwrap().clone().try_acquire_owned().unwrap();
+        let mut packet = packet(MessageType::NoiseEncrypted, 40);
+        packet.recipient_id = Some([2; 8]);
+        let since = Instant::now();
+        assert!(out.spool.lock().unwrap().hold(
+            &packet,
+            fanout::recipient(&packet).unwrap(),
+            fanout::message_id(&packet),
+            since,
+            None,
+        ));
+        out.flush_spool();
+        let held = out.spool.lock().unwrap().drain(Instant::now());
+        assert_eq!(held.len(), 1);
+        assert_eq!(held[0].1, since);
+        assert_eq!(out.stats.lock().unwrap().spool_sent, 0);
+        drop(slot);
+        out.stop().await;
+    }
+
+    #[tokio::test]
+    async fn a_directed_send_with_no_admitted_frames_keeps_its_spool_owner() {
+        for retry_deadline in [None, Some(Instant::now() + crate::relay_spool::WINDOW)] {
+            let mut packet = packet(MessageType::NoiseEncrypted, 40);
+            packet.recipient_id = Some([2; 8]);
+            let spool = Arc::new(Mutex::new(RelaySpool::default()));
+            let since = Instant::now() - std::time::Duration::from_secs(1);
+            let mut transfer = Transfer::new(Job {
+                packet: packet.clone(),
+                plan: Plan::default(),
+                routing: None,
+                spool: Some((spool.clone(), since)),
+                retry_deadline,
+                report: false,
+                progress: None,
+                result: None,
+                slot: None,
+            });
+            // The only planned writer disappeared before the first admission.
+            transfer.frames = Some(vec![packet.encode(false).unwrap()]);
+            transfer.targets = Some(vec![LinkKey { id: "retired".into(), generation: 1 }]);
+            let sink = ChangingSink::default();
+            let (tx, _) = std::sync::mpsc::channel();
+            let stats = Mutex::default();
+            assert!(step(&sink, &mut transfer, &tx, &stats).await);
+            let held = spool.lock().unwrap().drain(Instant::now());
+            assert_eq!(held.len(), 1);
+            assert_eq!(held[0].1, since);
+            assert_eq!(stats.lock().unwrap().spool_sent, 0);
+        }
+    }
+
+    #[test]
+    fn a_held_relay_remembers_the_peer_resolved_at_planning() {
+        let mut packet = packet(MessageType::NoiseEncrypted, 40);
+        packet.recipient_id = Some([2; 8]);
+        let mut bindings = LinkBindings::default();
+        let first = LinkKey { id: "first".into(), generation: 1 };
+        bindings.observe(&first, Instant::now());
+        let mut routing = Routing {
+            links: Arc::new(Mutex::new(bindings)),
+            ingress: Some(RelayIngress { link: first.id.clone(), generation: Some(1), peer: None }),
+        };
+        routing.links.lock().unwrap().bind(&first.id, "source");
+        let target = |key| LinkTarget { key, write_limit: None, packet_capacity: None };
+        assert!(routing.plan(&packet, Some(&[target(first.clone())]), &[]).spool);
+        assert_eq!(routing.ingress.as_ref().unwrap().peer.as_deref(), Some("source"));
+        let replacement = LinkKey { id: "replacement".into(), generation: 2 };
+        {
+            let mut links = routing.links.lock().unwrap();
+            links.down(&first.id);
+            links.observe(&replacement, Instant::now());
+            links.bind(&replacement.id, "source");
+        }
+        assert!(routing.plan(&packet, Some(&[target(replacement)]), &[]).spool);
     }
 
     #[tokio::test]
@@ -968,6 +1307,8 @@ mod tests {
             retry_deadline: None,
             report: true,
             progress: Some("file".into()),
+            result: None,
+            slot: None,
         });
         let (tx, events) = std::sync::mpsc::channel();
         let stats = Mutex::default();
@@ -977,6 +1318,7 @@ mod tests {
         let events: Vec<_> = events.try_iter().collect();
         assert!(events.iter().any(|event| matches!(event, UiEvent::Error(_))));
         assert!(!events.iter().any(|event| matches!(event, UiEvent::Progress { percent: 100, .. })));
+        assert_eq!(stats.lock().unwrap().no_link, 0, "a confirmed prefix is not a no-link result");
     }
 
     #[tokio::test]
@@ -993,6 +1335,8 @@ mod tests {
                 retry_deadline: None,
                 report: false,
                 progress: None,
+                result: None,
+                slot: None,
             };
             let mut transfer = Transfer::new(job);
             let stats = Mutex::default();
@@ -1018,6 +1362,8 @@ mod tests {
             retry_deadline: None,
             report: false,
             progress: None,
+            result: None,
+            slot: None,
         };
         for _ in 0..URGENT_BURST * 3 {
             urgent_tx.send(job(packet(MessageType::NoiseEncrypted, 2_000))).unwrap();
@@ -1076,6 +1422,8 @@ mod tests {
                 retry_deadline: None,
                 report: true,
                 progress: Some("f".into()),
+                result: None,
+                slot: None,
             })
             .unwrap();
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -1089,6 +1437,8 @@ mod tests {
                 retry_deadline: None,
                 report: false,
                 progress: None,
+                result: None,
+                slot: None,
             })
             .unwrap();
         let task_done = async {

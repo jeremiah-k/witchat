@@ -34,7 +34,10 @@ impl BleCentral {
         if let Some(task) = startup.as_mut() {
             let result = task.await;
             startup.take();
-            let started = result.map_err(|err| PeripheralError::Other(err.to_string()))??;
+            let started = result.map_err(|err| {
+                self.native_operation_unknown.store(true, std::sync::atomic::Ordering::SeqCst);
+                PeripheralError::Other(err.to_string())
+            })??;
             *self.server.lock().unwrap_or_else(|p| p.into_inner()) = Some(started);
         }
         Ok(())
@@ -78,6 +81,7 @@ impl BleCentral {
                     stopping: tokio::sync::watch::channel(false).0,
                     notifiers: Default::default(),
                     write_fence: self.write_fence.clone(),
+                    startup_uncertain: self.native_operation_unknown.clone(),
                 };
                 *startup = Some(tokio::task::spawn_blocking(move || server::Server::start(service, ctx)));
             }
@@ -187,6 +191,7 @@ mod server {
         pub stopping: tokio::sync::watch::Sender<bool>,
         pub notifiers: StdMutex<Vec<tokio::sync::oneshot::Receiver<()>>>,
         pub write_fence: Arc<crate::write_frame::WriteFence>,
+        pub startup_uncertain: Arc<AtomicBool>,
     }
 
     /// Keeps the WinRT objects alive; dropping it stops advertising.
@@ -240,7 +245,7 @@ mod server {
     /// error return stops the request before the failed startup is dropped,
     /// so a retry's shutdown report cannot claim the radio released while
     /// the failed request still holds it.
-    struct AdvertisingStop<'a>(&'a GattServiceProvider);
+    struct AdvertisingStop<'a>(&'a GattServiceProvider, &'a AtomicBool);
 
     impl AdvertisingStop<'_> {
         fn settle(self) {
@@ -252,6 +257,9 @@ mod server {
         fn drop(&mut self) {
             if let Err(err) = self.0.StopAdvertising() {
                 warn!(%err, "could not stop a failed Windows advertising request");
+                self.1.store(true, Ordering::SeqCst);
+            } else if self.0.AdvertisementStatus().ok() != Some(GattServiceProviderAdvertisementStatus::Stopped) {
+                self.1.store(true, Ordering::SeqCst);
             }
         }
     }
@@ -338,7 +346,7 @@ mod server {
                 ))
                 .map_err(win("advertising status handler"))?;
             provider.StartAdvertisingWithParameters(&adv).map_err(win("start advertising"))?;
-            let advertising = AdvertisingStop(&provider);
+            let advertising = AdvertisingStop(&provider, &ctx.startup_uncertain);
             let status = settle(&provider)?;
             let _ = provider.RemoveAdvertisementStatusChanged(status_token);
             info!(%service, status = status.0, "GATT server advertising status");
@@ -642,7 +650,14 @@ mod server {
             if !has_current {
                 break;
             }
-            let client = cursor.Current()?;
+            let client = match cursor.Current() {
+                Ok(client) => client,
+                Err(err) => {
+                    warn!(%err, "could not read the current Windows subscriber");
+                    complete = false;
+                    break;
+                }
+            };
             match client.Session().and_then(|session| session_link_id(&session).map(|id| (id, session))) {
                 Ok((id, session)) => {
                     known.insert(id, (session, client));
@@ -807,6 +822,10 @@ mod server {
                     frame.refuse();
                     continue;
                 }
+                if !frame.try_start() {
+                    frame.refuse();
+                    continue;
+                }
                 let (handed_off, unreachable) = match notify(&characteristic, &client, &frame.data) {
                     Ok(GattCommunicationStatus::Success) => (true, false),
                     Ok(status) => {
@@ -818,7 +837,6 @@ mod server {
                         (false, false)
                     }
                 };
-                frame.complete(handed_off);
                 if !handed_off {
                     // Never append later frames to a failed writer. Retry
                     // with a fresh generation after a bounded delay.
@@ -835,8 +853,10 @@ mod server {
                         }
                         let _ = ctx.events.send(BleEvent::Disconnected(id.clone()));
                     }
+                    frame.complete(false);
                     break;
                 }
+                frame.complete(true);
             }
             {
                 let mut links = ctx.links.blocking_lock();
@@ -911,6 +931,7 @@ mod tests {
             stopping: tokio::sync::watch::channel(false).0,
             notifiers: Default::default(),
             write_fence: Default::default(),
+            startup_uncertain: Default::default(),
         };
         match Server::start(witchat_protocol::constants::SERVICE_UUID_TESTNET, ctx) {
             Ok(server) => {

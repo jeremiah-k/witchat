@@ -1,4 +1,5 @@
-use std::sync::Mutex;
+use crate::admission::Admission;
+use std::sync::{Arc, Mutex};
 use tokio::sync::{oneshot, Notify};
 use tokio::time::Instant;
 
@@ -30,23 +31,48 @@ impl WriteReceipt {
 pub(crate) struct WriteFrame {
     pub data: Vec<u8>,
     result: Option<oneshot::Sender<WriteReceipt>>,
+    deadline: Option<Instant>,
+    admission: Option<Arc<Admission>>,
 }
 
 impl WriteFrame {
     pub fn untracked(data: Vec<u8>) -> Self {
-        Self { data, result: None }
+        Self { data, result: None, deadline: None, admission: None }
     }
 
+    #[cfg(test)]
     pub fn tracked(data: Vec<u8>) -> (Self, oneshot::Receiver<WriteReceipt>) {
+        let (frame, receipt, _) = Self::tracked_until(data, Instant::now() + std::time::Duration::from_secs(30));
+        (frame, receipt)
+    }
+
+    pub fn tracked_until(data: Vec<u8>, deadline: Instant) -> (Self, oneshot::Receiver<WriteReceipt>, Arc<Admission>) {
         let (tx, rx) = oneshot::channel();
-        (Self { data, result: Some(tx) }, rx)
+        let admission = Arc::new(Admission::default());
+        (Self { data, result: Some(tx), deadline: Some(deadline), admission: Some(admission.clone()) }, rx, admission)
+    }
+
+    pub fn deadline(&self) -> Option<Instant> {
+        self.deadline
+    }
+
+    /// The caller's cancellation and the first native attempt compete for
+    /// ownership. An expired queued frame cannot start after refusal.
+    pub fn try_start(&self) -> bool {
+        !self.abandoned() && self.admission.as_ref().is_none_or(|admission| admission.start())
+    }
+
+    pub fn fail(self) {
+        let started = self.admission.as_ref().is_some_and(|admission| admission.started());
+        self.finish(if started { WriteResult::Uncertain } else { WriteResult::Refused });
     }
 
     /// A timed-out or cancelled receipt no longer owns a queued attempt.
     /// Once the native operation starts, it may still complete; callers must
     /// continue treating a missing receipt as uncertain.
     pub fn abandoned(&self) -> bool {
-        self.result.as_ref().is_some_and(oneshot::Sender::is_closed)
+        self.deadline.is_some_and(|deadline| Instant::now() >= deadline)
+            || self.result.as_ref().is_some_and(oneshot::Sender::is_closed)
     }
 
     pub fn complete(self, handed_off: bool) {
@@ -88,6 +114,10 @@ impl WriteFence {
 
     pub fn close(&self) {
         self.state.lock().unwrap_or_else(|p| p.into_inner()).0 = true;
+    }
+
+    pub fn is_settled(&self) -> bool {
+        self.state.lock().unwrap_or_else(|p| p.into_inner()).1 == 0
     }
 
     /// The caller owns its shutdown deadline.

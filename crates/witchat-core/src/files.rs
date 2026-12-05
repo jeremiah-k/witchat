@@ -79,6 +79,9 @@ impl MeshRouter {
         let body = file.encode().ok_or("file is empty or over 1 MiB")?;
         if self.sessions.is_ready(peer) && self.supports_private_media(peer) {
             let packet = self.encrypt_typed(peer, NoisePayloadType::PrivateFile, &body)?;
+            if self.outbound_frames(&packet).is_empty() {
+                return Err("file exceeds the compatible mesh fragment budget".into());
+            }
             if let Some(id) = message_id.clone().filter(|_| self.dm.receipts_capable.contains(&peer.hex)) {
                 let session = self.dm.session_of.get(&peer.hex).copied().unwrap_or_default();
                 self.dm.media_retry.retain(id, peer.clone(), file.clone(), session, Instant::now());
@@ -122,15 +125,22 @@ impl MeshRouter {
     /// Public live voice (`MessageType::VoiceFrame`, iOS `handleVoiceFrame`):
     /// broadcast only, fresh, and signed by the sender's announced key.
     /// Rejected frames are not relayed, so spoofed floods cannot amplify.
+    /// Peer liveness updates only after admission, so stale or repeated
+    /// frames never refresh an absent peer.
     pub(crate) fn handle_public_voice(&mut self, sender: &PeerId, packet: &Packet, out: &mut Ingest) {
         let broadcast = packet.recipient_id.is_none_or(|r| r == [0xFF; 8]);
         let age_ms = now_millis().abs_diff(packet.timestamp);
         let signed = self.peers.get(sender).is_some_and(|p| verify_packet_with(packet, &p.signing_public_key));
-        if !broadcast || age_ms > PUBLIC_VOICE_MAX_AGE_MS || !signed {
+        if packet.is_rsr || !broadcast || age_ms > PUBLIC_VOICE_MAX_AGE_MS || !signed {
             tracing::debug!(sender = %sender.hex, broadcast, age_ms, signed, "voice: public frame rejected");
             self.drop_packet("voice frame rejected");
             return;
         }
+        if !self.mark_seen(packet, &mut out.duplicate) {
+            self.drop_packet("duplicate");
+            return;
+        }
+        self.peers.touch(sender);
         out.relay = self.maybe_relay(packet);
         self.track_burst(sender, &packet.payload, true, out);
     }

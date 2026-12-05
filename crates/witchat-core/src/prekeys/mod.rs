@@ -89,7 +89,7 @@ impl MeshRouter {
             return;
         }
         match self.bound_signing_key(sender, &bundle.noise_static) {
-            Some(key) => self.ingest_bundle(&bundle, packet, &key),
+            Some(key) => out.accepted = self.ingest_bundle(&bundle, packet, &key),
             None if self.prekeys.pending.contains_key(&sender.hex) || self.prekeys.pending.len() < PENDING_CAP => {
                 tracing::debug!(owner = %sender.hex, "prekeys: bundle waits for a verified announce");
                 self.prekeys.pending.insert(sender.hex.clone(), packet.clone());
@@ -115,10 +115,10 @@ impl MeshRouter {
 
     /// Both the bundle and the packet (which covers sender and timestamp)
     /// must verify, so a bundle cannot be replayed under a new timestamp.
-    fn ingest_bundle(&mut self, bundle: &PrekeyBundle, packet: &Packet, signing_key: &[u8]) {
+    fn ingest_bundle(&mut self, bundle: &PrekeyBundle, packet: &Packet, signing_key: &[u8]) -> bool {
         if !prekey::verify_bundle(bundle, signing_key) || !verify_packet_with(packet, signing_key) {
             self.drop_packet("prekey bundle bad signature");
-            return;
+            return false;
         }
         let now = now_millis();
         if self.prekeys.bundles.ingest(bundle, now) {
@@ -129,6 +129,7 @@ impl MeshRouter {
             );
         }
         self.gossip.seen(packet, now);
+        true
     }
 
     /// The prekey to seal `message_id` for `recipient` with. A peer we see

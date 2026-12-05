@@ -117,7 +117,17 @@ fn save_report_to(path: &Path, report: &witchat_ble::ShutdownReport) -> std::io:
                 return Ok(());
             }
             let damaged = fs::read(path)?;
-            fs::write(damaged_archive_path(path), &damaged)?;
+            let archive = damaged_archive_path(path);
+            let mut file = match fs::OpenOptions::new().write(true).create_new(true).open(&archive) {
+                Ok(file) => file,
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(path.with_extension(format!("damaged-{}", uuid::Uuid::new_v4())))?,
+                Err(err) => return Err(err),
+            };
+            file.write_all(&damaged)?;
+            file.sync_all()?;
             readable_addresses(&damaged)
         }
         Err(err) => return Err(err),
@@ -167,11 +177,7 @@ fn load_from(path: &Path) -> std::io::Result<Vec<String>> {
 /// replaced damaged record keeps its fixed-name archive, so its hidden line
 /// keeps every later census incomplete until a radio cycle clears it.
 fn load_candidates(path: &Path) -> std::io::Result<(Vec<String>, bool)> {
-    let archived = match fs::read(damaged_archive_path(path)) {
-        Ok(_) => true,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
-        Err(err) => return Err(err),
-    };
+    let archived = damaged_archive_path(path).try_exists().unwrap_or(true);
     let bytes = match fs::read(path) {
         Ok(bytes) => bytes,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok((Vec::new(), archived)),

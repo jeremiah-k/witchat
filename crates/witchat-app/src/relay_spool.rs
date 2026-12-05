@@ -16,11 +16,14 @@ pub const WINDOW: Duration = Duration::from_secs(60);
 const CAPACITY: usize = 512;
 const BYTE_BUDGET: usize = 2 * 1024 * 1024;
 
+pub(crate) type HeldPacket = (Packet, Instant, Option<RelayIngress>, bool);
+
 struct Held {
     key: (String, String),
     packet: Packet,
     at: Instant,
     ingress: Option<RelayIngress>,
+    report: bool,
 }
 
 #[derive(Default)]
@@ -41,27 +44,32 @@ impl RelaySpool {
         self.bytes
     }
 
-    /// Hold `packet` for `recipient` unless it is already held or larger
-    /// than the whole budget. Returns true when newly held and retained.
-    pub fn hold(
+    /// Hold a packet, retaining the earliest admission and any requested UI
+    /// report. A duplicate can replace an entry without counting as new.
+    /// Returns (newly retained, evicted reports), excluding a rejected input.
+    pub fn hold_reported(
         &mut self,
         packet: &Packet,
         recipient: String,
         message_id: String,
         now: Instant,
         ingress: Option<RelayIngress>,
-    ) -> bool {
+        mut report: bool,
+    ) -> (bool, usize) {
+        let report_requested = report;
         let key = (recipient, message_id);
         // A compressed packet retains its decoded payload and the compressed
         // stream it arrived with, so the budget charges both (`Packet::retained_payload_bytes`).
         let charge = packet.retained_payload_bytes();
         if charge > BYTE_BUDGET {
-            return false;
+            return (false, 0);
         }
         let duplicate = self.held.iter().position(|held| held.key == key);
         if let Some(index) = duplicate {
+            report |= self.held[index].report;
             if self.held[index].at <= now {
-                return false;
+                self.held[index].report = report;
+                return (false, 0);
             }
             // Preserve the earlier admission and its ingress, not a newer duplicate.
             let replaced = self.held.remove(index).expect("held index exists");
@@ -71,11 +79,26 @@ impl RelaySpool {
         self.keys.insert(key.clone());
         self.bytes += charge;
         let index = self.held.partition_point(|held| held.at <= now);
-        self.held.insert(index, Held { key: key.clone(), packet: packet.clone(), at: now, ingress });
+        self.held.insert(index, Held { key: key.clone(), packet: packet.clone(), at: now, ingress, report });
+        let mut evicted_reports = 0;
         while self.held.len() > CAPACITY || self.bytes > BYTE_BUDGET {
-            self.pop_oldest();
+            if let Some(held) = self.pop_oldest() {
+                evicted_reports += usize::from(held.report && (held.key != key || !report_requested));
+            }
         }
-        duplicate.is_none() && self.keys.contains(&key)
+        (duplicate.is_none() && self.keys.contains(&key), evicted_reports)
+    }
+
+    #[cfg(test)]
+    pub fn hold(
+        &mut self,
+        packet: &Packet,
+        recipient: String,
+        message_id: String,
+        now: Instant,
+        ingress: Option<RelayIngress>,
+    ) -> bool {
+        self.hold_reported(packet, recipient, message_id, now, ingress, false).0
     }
 
     pub fn contains(&self, recipient: &str, message_id: &str) -> bool {
@@ -84,29 +107,32 @@ impl RelaySpool {
 
     /// Everything still inside the window, oldest first; the spool empties.
     /// Preserve the admission time when a drained packet still needs holding.
-    pub fn drain(&mut self, now: Instant) -> Vec<(Packet, Instant, Option<RelayIngress>)> {
-        let out = self
-            .held
-            .drain(..)
-            .filter(|h| now.duration_since(h.at) <= WINDOW)
-            .map(|h| (h.packet, h.at, h.ingress))
-            .collect();
+    pub fn drain_reported(&mut self, now: Instant) -> (Vec<HeldPacket>, usize) {
+        let expired = self.prune(now);
+        let out = self.held.drain(..).map(|h| (h.packet, h.at, h.ingress, h.report)).collect();
         self.keys.clear();
         self.bytes = 0;
-        out
+        (out, expired)
     }
 
-    pub fn prune(&mut self, now: Instant) {
+    #[cfg(test)]
+    pub fn drain(&mut self, now: Instant) -> Vec<(Packet, Instant, Option<RelayIngress>)> {
+        self.drain_reported(now).0.into_iter().map(|(packet, at, ingress, _)| (packet, at, ingress)).collect()
+    }
+
+    pub fn prune(&mut self, now: Instant) -> usize {
+        let mut expired = 0;
         while self.held.front().is_some_and(|h| now.duration_since(h.at) > WINDOW) {
-            self.pop_oldest();
+            expired += usize::from(self.pop_oldest().is_some_and(|held| held.report));
         }
+        expired
     }
 
-    fn pop_oldest(&mut self) {
-        if let Some(h) = self.held.pop_front() {
-            self.keys.remove(&h.key);
-            self.bytes -= h.packet.retained_payload_bytes();
-        }
+    fn pop_oldest(&mut self) -> Option<Held> {
+        let held = self.held.pop_front()?;
+        self.keys.remove(&held.key);
+        self.bytes -= held.packet.retained_payload_bytes();
+        Some(held)
     }
 }
 
@@ -192,6 +218,19 @@ mod tests {
         let drained = spool.drain(t0 + Duration::from_secs(1));
         assert_eq!(drained.len(), survivors, "drain returns what survived");
         assert!(drained.iter().all(|(p, _, _)| p.retained_payload_bytes() > 64 * 1024));
+    }
+
+    #[test]
+    fn reported_duplicate_keeps_earliest_deadline_and_reports_expiry_once() {
+        let t0 = Instant::now();
+        let mut spool = RelaySpool::default();
+        assert!(spool.hold(&packet(10), "peer".into(), "msg".into(), t0, None));
+        assert_eq!(
+            spool.hold_reported(&packet(10), "peer".into(), "msg".into(), t0 + Duration::from_secs(9), None, true),
+            (false, 0)
+        );
+        assert_eq!(spool.prune(t0 + WINDOW + Duration::from_secs(1)), 1);
+        assert_eq!(spool.prune(t0 + WINDOW + Duration::from_secs(1)), 0);
     }
 
     #[test]

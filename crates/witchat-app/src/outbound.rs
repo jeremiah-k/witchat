@@ -140,15 +140,17 @@ impl Routing {
         };
         let (ingress_link, ingress_peer) = self.ingress.as_ref().map_or((None, None), |ingress| {
             let observed = links.key(&ingress.link);
-            let same_writer = ingress.generation.is_none()
-                || targets.map_or_else(
-                    || observed.as_ref().is_none_or(|key| Some(key.generation) == ingress.generation),
-                    |targets| {
-                        targets.iter().any(|target| {
-                            target.key.id == ingress.link && Some(target.key.generation) == ingress.generation
-                        })
-                    },
-                );
+            let same_writer = targets.map_or_else(
+                || {
+                    ingress.generation.is_none()
+                        || observed.as_ref().is_none_or(|key| Some(key.generation) == ingress.generation)
+                },
+                |targets| {
+                    targets.iter().any(|target| {
+                        target.key.id == ingress.link && Some(target.key.generation) == ingress.generation
+                    })
+                },
+            );
             (same_writer.then_some(ingress.link.as_str()), ingress.peer.as_deref())
         });
         let mut plan = fanout::plan_from(packet, &views, ingress_link, ingress_peer, excluded);
@@ -262,15 +264,16 @@ impl<S: FrameSink> Outbound<S> {
 
     /// A link came up: send what was held for one, if still fresh.
     pub fn flush_spool(&self) {
-        let held = self.spool.lock().map(|mut s| s.drain(Instant::now())).unwrap_or_default();
-        for (packet, since, ingress) in held {
-            self.enqueue_at(&packet, ingress, false, None, Some(since));
+        let (held, expired) = self.spool.lock().map(|mut s| s.drain_reported(Instant::now())).unwrap_or_default();
+        report_expired(&self.evt_tx, expired);
+        for (packet, since, ingress, report) in held {
+            self.enqueue_at(&packet, ingress, report, None, Some(since));
         }
     }
 
     pub fn prune_spool(&self) {
         if let Ok(mut spool) = self.spool.lock() {
-            spool.prune(Instant::now());
+            report_expired(&self.evt_tx, spool.prune(Instant::now()));
         }
     }
 
@@ -317,7 +320,7 @@ impl<S: FrameSink> Outbound<S> {
     }
 }
 
-fn hold(job: &Job, stats: &Mutex<SendStats>) -> bool {
+fn hold(job: &Job, stats: &Mutex<SendStats>, evt_tx: &Sender<UiEvent>) -> bool {
     let Some((spool, since)) = &job.spool else { return false };
     let Some(recipient) = fanout::recipient(&job.packet) else { return false };
     if since.elapsed() > crate::relay_spool::WINDOW {
@@ -325,13 +328,16 @@ fn hold(job: &Job, stats: &Mutex<SendStats>) -> bool {
     }
     let Ok(mut spool) = spool.lock() else { return false };
     let message_id = fanout::message_id(&job.packet);
-    if spool.hold(
+    let (new, evicted_reports) = spool.hold_reported(
         &job.packet,
         recipient.clone(),
         message_id.clone(),
         *since,
         job.routing.as_ref().and_then(|routing| routing.ingress.clone()),
-    ) {
+        job.report,
+    );
+    report_expired(evt_tx, evicted_reports);
+    if new {
         // Only a send's first admission counts. A re-hold after a fruitless
         // flush is the same packet requeued with its original admission, not
         // another packet held; only `flush_spool` re-enqueues with a deadline.
@@ -485,13 +491,14 @@ async fn step<S: FrameSink>(sink: &S, t: &mut Transfer, evt_tx: &Sender<UiEvent>
             recipient = ?fanout::recipient(&t.job.packet),
             "directed retry expired; the spool window closed with no send attempt"
         );
+        report_expired(evt_tx, usize::from(t.job.report));
         return true;
     }
     if t.frames.is_none() {
         let targets = sink.link_targets().await;
         let frames = if let Some(targets) = targets {
             let (frames, selected, spool) = plan_frames(&t.job.packet, targets, &t.job.plan, t.job.routing.as_mut());
-            if spool && hold(&t.job, stats) {
+            if spool && hold(&t.job, stats, evt_tx) {
                 return true;
             }
             t.targets = Some(selected);
@@ -500,7 +507,7 @@ async fn step<S: FrameSink>(sink: &S, t: &mut Transfer, evt_tx: &Sender<UiEvent>
             if let Some(routing) = &mut t.job.routing {
                 t.job.plan = routing.plan(&t.job.packet, None, &[]);
             }
-            if t.job.plan.spool && hold(&t.job, stats) {
+            if t.job.plan.spool && hold(&t.job, stats, evt_tx) {
                 return true;
             }
             frames_for_link(&t.job.packet, sink.write_limit().await)
@@ -516,6 +523,7 @@ async fn step<S: FrameSink>(sink: &S, t: &mut Transfer, evt_tx: &Sender<UiEvent>
             recipient = ?fanout::recipient(&t.job.packet),
             "directed retry expired after planning; no frame was dispatched"
         );
+        report_expired(evt_tx, usize::from(t.job.report));
         return true;
     }
     let frames = t.frames.as_deref().unwrap_or_default();
@@ -550,7 +558,7 @@ async fn step<S: FrameSink>(sink: &S, t: &mut Transfer, evt_tx: &Sender<UiEvent>
             tracing::info!(frames = total, links = t.delivered, secs, "file: transfer finished");
         }
         if t.accepted_frames == 0 && !t.uncertain {
-            if hold(&t.job, stats) {
+            if hold(&t.job, stats, evt_tx) {
                 return true;
             }
             if let Ok(mut stats) = stats.lock() {
@@ -575,6 +583,13 @@ fn retain_successful_writers(targets: &mut Option<Vec<LinkKey>>, receipts: &[Lin
     } else {
         *targets =
             Some(receipts.iter().filter(|receipt| receipt.handed_off).map(|receipt| receipt.link.clone()).collect());
+    }
+}
+
+fn report_expired(tx: &Sender<UiEvent>, count: usize) {
+    if count > 0 {
+        let _ =
+            tx.send(UiEvent::Error(format!("{count} held BLE transfer(s) expired or were evicted before delivery.")));
     }
 }
 
@@ -1072,12 +1087,12 @@ mod tests {
         let mut packet = packet(MessageType::NoiseEncrypted, 200);
         packet.recipient_id = Some([2; 8]);
         let since = Instant::now();
-        assert!(hold(&held_job(packet.clone(), &spool, since, false), &stats));
+        assert!(hold(&held_job(packet.clone(), &spool, since, false), &stats, &std::sync::mpsc::channel().0));
         assert_eq!(stats.lock().unwrap().spooled, 1);
         // A flush with no viable writer drains and re-enqueues the packet with
         // its original admission; it is not a second packet held.
         assert_eq!(spool.lock().unwrap().drain(since + Duration::from_secs(1)).len(), 1);
-        assert!(hold(&held_job(packet, &spool, since, true), &stats));
+        assert!(hold(&held_job(packet, &spool, since, true), &stats, &std::sync::mpsc::channel().0));
         assert_eq!(stats.lock().unwrap().spooled, 1, "the re-hold is the same packet");
     }
 

@@ -1,0 +1,498 @@
+use super::*;
+use rand::Rng;
+use witchat_core::router::PublicMessageEvidence;
+use witchat_core::{relay_policy, ChatLine, MeshEvent};
+
+impl<S: HeadlessRadio> Node<S> {
+    pub(super) fn emit(&self, mut value: Value) {
+        value["v"] = json!(PROTOCOL_VERSION);
+        if let Ok(line) = serde_json::to_string(&value) {
+            self.evt_tx.send(line);
+        }
+    }
+
+    pub(super) fn send_announce(&mut self) {
+        if self.evt_tx.stop.reason().is_some_and(|reason| !reason.drains_commands()) {
+            return;
+        }
+        if let Some(packet) = self.router.build_announce() {
+            self.router.remember_public(&packet);
+            self.out.send(&packet);
+        }
+    }
+
+    pub(super) fn radio_state(&self) {
+        let (link_ids, neighbors, link_count) = {
+            let guard = self.out.links();
+            (guard.views().iter().map(|l| l.id.to_string()).collect::<Vec<_>>(), guard.degree(), guard.views().len())
+        };
+        self.emit(json!({
+            "type": "radio_state",
+            "ready": self.ready,
+            "reason": self.reason.as_ref().or(self.advertising_error.as_ref()),
+            "advertising": self.advertising,
+            "advertising_error": self.advertising_error,
+            "links": link_count,
+            "link_ids": link_ids,
+            "neighbors": neighbors,
+            "stats": {
+                "frames_in": self.stats.frames_in,
+                "messages_in": self.stats.messages_in,
+                "relay_scheduled": self.stats.relay_scheduled,
+                "relay_cancelled": self.stats.relay_cancelled,
+                "dedup_drops": self.stats.dedup_drops,
+                "channel_lagged": self.stats.channel_lagged,
+                "sends_admitted": self.stats.sends_admitted,
+                "sends_sent_local": self.stats.sends_sent_local,
+                "sends_partial": self.stats.sends_partial,
+                "sends_uncertain": self.stats.sends_uncertain,
+                "outbound_drops": self.out.stats().queue_dropped,
+                "sends_no_link": self.stats.sends_no_link,
+                "sends_refused": self.stats.sends_refused,
+            },
+        }));
+    }
+
+    pub(super) fn error(&self, request_id: Option<&str>, reason: &str) {
+        self.emit(json!({
+            "type": "error",
+            "request_id": request_id,
+            "reason": reason,
+        }));
+    }
+
+    fn send_result(
+        &self,
+        request_id: &str,
+        state: &str,
+        key: Option<&str>,
+        outcome: Option<&SendOutcome>,
+        extra: Value,
+    ) {
+        let mut value = json!({
+            "type": "send_result",
+            "request_id": request_id,
+            "state": state,
+            "key": key,
+            "frames": outcome.map(|o| o.frames),
+            "links": outcome.map(|o| o.consistent_links.clone()),
+        });
+        if let (Some(object), Some(map)) = (value.as_object_mut(), extra.as_object()) {
+            for (k, v) in map {
+                object.insert(k.clone(), v.clone());
+            }
+        }
+        self.emit(value);
+    }
+
+    fn cancel_relay(&mut self, key: &str) {
+        if self.pending_relays.remove(key).is_some() {
+            self.relay_order.retain(|queued| queued != key);
+            self.stats.relay_cancelled += 1;
+        }
+    }
+
+    fn schedule_relay(&mut self, packet: Packet, link: &str, generation: Option<u64>) {
+        let range = relay_policy::relay_delay_ms(&packet, self.router.link_degree);
+        let delay = rand::thread_rng().gen_range(range);
+        let key = MeshRouter::dedup_key(&packet);
+        if self.pending_relays.contains_key(&key) {
+            return;
+        }
+        if self.pending_relays.len() >= MAX_PENDING_RELAYS {
+            if let Some(oldest) = self.relay_order.front().cloned() {
+                self.cancel_relay(&oldest);
+            }
+        }
+        self.relay_order.push_back(key.clone());
+        let due = tokio::time::Instant::now() + Duration::from_millis(delay);
+        self.pending_relays.insert(key, (packet, self.out.relay_ingress(link, generation), due));
+        self.stats.relay_scheduled += 1;
+    }
+
+    pub(super) fn send_due_relays(&mut self) {
+        let now = tokio::time::Instant::now();
+        self.pending_relays.retain(|_, (packet, ingress, due)| {
+            if *due > now {
+                return true;
+            }
+            self.out.relay_from(packet, ingress.clone());
+            false
+        });
+        self.relay_order.retain(|key| self.pending_relays.contains_key(key));
+    }
+
+    fn bind_link(&mut self, link: &str, generation: Option<u64>, peer: &str) {
+        let Some(generation) = generation else { return };
+        let (retire, changed) = {
+            let mut links = self.out.links();
+            let previous = links.peer_of(link).map(str::to_owned);
+            let retire = links.bind_current(link, generation, peer);
+            (retire, previous.as_deref() != links.peer_of(link))
+        };
+        if let Some(central) = self.out.central().cloned() {
+            for (old, replacement) in retire {
+                let central = central.clone();
+                tokio::spawn(async move {
+                    central.retire(&old, &replacement).await;
+                });
+            }
+        }
+        // The radio's successful retirement emits a disconnect; never remove
+        // the old link optimistically before checking both generations.
+        if changed {
+            self.out.flush_spool();
+            self.radio_state();
+        }
+    }
+
+    fn sync_links(&mut self, known: &[(LinkKey, Instant)]) -> bool {
+        let (settled, removed) = self.out.links().reconcile(known);
+        let added = !settled.is_empty();
+        if added {
+            self.send_announce();
+        }
+        if added || removed {
+            self.out.flush_spool();
+        }
+        added || removed
+    }
+
+    pub(super) async fn refresh_live_links(&mut self) {
+        if let Some(radio) = self.out.central() {
+            let snapshot = tokio::select! {
+                biased;
+                _ = self.evt_tx.stop.wait() => return,
+                snapshot = radio.snapshot() => snapshot,
+            };
+            if self.sync_links(&snapshot.writable) {
+                self.radio_state();
+            }
+        }
+    }
+
+    pub(super) async fn recover_lagged_state(&mut self) {
+        let snapshot = match self.out.central() {
+            Some(radio) => tokio::select! {
+                biased;
+                _ = self.evt_tx.stop.wait() => return,
+                snapshot = radio.snapshot() => snapshot,
+            },
+            None => RadioSnapshot::default(),
+        };
+        self.sync_links(&snapshot.writable);
+        let (ready, detail) = snapshot.scan_status.unwrap_or_else(|| (false, "BLE state unavailable".into()));
+        self.ready = ready;
+        self.reason = (!ready).then_some(detail);
+        self.radio_state();
+    }
+
+    pub(super) fn clear_links(&mut self) {
+        let ids: Vec<String> = self.out.links().views().iter().map(|l| l.id.to_string()).collect();
+        for id in ids {
+            self.out.links().down(&id);
+        }
+    }
+
+    pub(super) async fn on_ble(&mut self, event: BleEvent) {
+        match event {
+            BleEvent::Adapter(_) => {}
+            BleEvent::Radio { ready, detail } => {
+                self.ready = ready;
+                self.reason = (!ready).then_some(detail);
+                if !ready {
+                    self.refresh_live_links().await;
+                }
+                self.radio_state();
+            }
+            BleEvent::PeerFound { .. } => {}
+            BleEvent::Report(_) => {} // handled by a fresh snapshot in run_node
+            BleEvent::Connected { .. } | BleEvent::Disconnected(_) => {} // reconciled by run_node
+            BleEvent::Error(err) => {
+                self.reason = Some(err);
+                self.radio_state();
+            }
+            BleEvent::NeedsReset(hint) => {
+                self.reason = Some(hint);
+                self.radio_state();
+            }
+            BleEvent::BindAnnounce { link, data } => {
+                self.refresh_live_links().await;
+                if let Some(peer) = self.router.direct_announcer(&data) {
+                    self.bind_link(&link.id, Some(link.generation), &peer.hex);
+                }
+            }
+            BleEvent::Frame { from, generation, data } => {
+                if self.router.direct_announcer(&data).is_some() {
+                    self.refresh_live_links().await;
+                }
+                self.on_frame(&from, generation, &data);
+            }
+        }
+    }
+
+    fn on_frame(&mut self, from: &str, generation: Option<u64>, data: &[u8]) {
+        self.stats.frames_in += 1;
+        let Some(packet) = Packet::decode(data) else { return };
+        if let Some(peer) = self.router.direct_announcer_packet(&packet) {
+            self.bind_link(from, generation, &peer.hex);
+        }
+        self.router.link_degree = self.out.links().degree();
+        let mut ingest = self.router.ingest_packet(packet);
+        if let Some(key) = ingest.duplicate.take() {
+            self.stats.dedup_drops += 1;
+            if self.router.link_degree > relay_policy::CANCEL_ABOVE_DEGREE {
+                self.cancel_relay(&key);
+            }
+        }
+        for packet in ingest.outbox.drain(..) {
+            self.out.send(&packet);
+        }
+        if let Some(relay) = ingest.relay.take() {
+            self.schedule_relay(relay, from, generation);
+        }
+        for event in ingest.events {
+            if let MeshEvent::PublicMessage(line) = event {
+                if let Some(evidence) = ingest.public_message.take() {
+                    self.emit_message(line, evidence, from);
+                }
+            }
+        }
+    }
+
+    fn emit_message(&mut self, line: ChatLine, evidence: PublicMessageEvidence, ingress: &str) {
+        let Some(peer) = line.peer_id else { return };
+        let key = message_key(&peer.hex, line.timestamp_ms, &line.content);
+        if !self.seen_messages.insert(key.clone()) {
+            self.stats.dedup_drops += 1;
+            return;
+        }
+        self.message_order.push_back(key.clone());
+        if self.message_order.len() > MAX_MESSAGE_KEYS {
+            if let Some(oldest) = self.message_order.pop_front() {
+                self.seen_messages.remove(&oldest);
+            }
+        }
+        self.stats.messages_in += 1;
+        self.emit(json!({
+            "type": "message",
+            "key": key,
+            "peer_id": peer.hex,
+            "display_name": line.from,
+            "timestamp_ms": line.timestamp_ms,
+            "text": line.content,
+            "provenance": if evidence.gossip { "gossip" } else { "live" },
+            "verified": evidence.verified,
+            "ingress": ingress,
+            "hops_left": evidence.ttl,
+        }));
+    }
+
+    pub(super) fn handle_line(&mut self, raw: &str) {
+        if self.evt_tx.stop.output_failed() || self.evt_tx.stop.reason().is_some_and(|reason| !reason.drains_commands())
+        {
+            return;
+        }
+        if raw.len() > MAX_LINE_BYTES {
+            self.error(None, "line too long");
+            return;
+        }
+        let Ok(value) = serde_json::from_str::<Value>(raw) else {
+            self.error(None, "malformed json");
+            return;
+        };
+        let request_id = value.get("request_id").and_then(Value::as_str).map(str::to_string);
+        match value.get("v").and_then(Value::as_u64) {
+            Some(version) if version == PROTOCOL_VERSION as u64 => {}
+            _ => {
+                self.error(request_id.as_deref(), "unsupported protocol version (expected 1)");
+                return;
+            }
+        }
+        match value.get("type").and_then(Value::as_str).unwrap_or("") {
+            "send_public" => self.send_public(request_id, &value),
+            "radio_state" => self.radio_state(),
+            "shutdown" => self.shutdown = Some(ShutdownReason::Requested),
+            other => self.error(request_id.as_deref(), &format!("unknown type {other:?}")),
+        }
+    }
+
+    fn send_public(&mut self, request_id: Option<String>, value: &Value) {
+        let Some(request_id) = request_id else {
+            self.error(None, "send_public requires a string request_id");
+            return;
+        };
+        if self.pending_sends.contains_key(&request_id) {
+            self.stats.sends_refused += 1;
+            self.error(Some(&request_id), "request_id is already in flight");
+            return;
+        }
+        let Some(text) = value.get("text").and_then(Value::as_str) else {
+            self.error(Some(&request_id), "send_public requires a string text");
+            return;
+        };
+        if text.is_empty() {
+            self.stats.sends_refused += 1;
+            self.send_result(&request_id, "invalid", None, None, json!({"detail": "empty text"}));
+            return;
+        }
+        if text.len() > MAX_TEXT_BYTES {
+            self.stats.sends_refused += 1;
+            self.send_result(&request_id, "too_large", None, None, json!({"detail": "text too long"}));
+            return;
+        }
+        if self.pending_sends.len() >= MAX_INFLIGHT_SENDS {
+            self.stats.sends_refused += 1;
+            self.send_result(&request_id, "overflow", None, None, json!({"detail": "too many sends in flight"}));
+            return;
+        }
+        let Some(timestamp) = self.next_public_timestamp() else {
+            self.error(Some(&request_id), "no fresh send timestamp available");
+            return;
+        };
+        let Some(packet) = self.router.build_public_message_at(text, timestamp) else {
+            self.error(Some(&request_id), "could not build the public message packet");
+            return;
+        };
+        let key = message_key(&hexutil::encode(&packet.sender_id), packet.timestamp, text);
+        let admission = self.evt_tx.admit(|| {
+            let queued = self.out.send_tracked(&packet);
+            let line = match &queued {
+                Ok(_) => json!({"state": "queued", "key": key}),
+                Err(error) => {
+                    let (state, detail) = match error {
+                        QueueError::NoRadio => ("no_radio", "no radio attached"),
+                        QueueError::Full => ("overflow", "outbound queue is full"),
+                        QueueError::Closed => ("no_radio", "outbound worker has stopped"),
+                    };
+                    json!({"state": state, "key": null, "detail": detail})
+                }
+            };
+            let mut line = line;
+            line["v"] = json!(PROTOCOL_VERSION);
+            line["type"] = json!("send_result");
+            line["request_id"] = json!(request_id);
+            line["frames"] = Value::Null;
+            line["links"] = Value::Null;
+            (line.to_string(), queued)
+        });
+        let Some(admission) = admission else { return };
+        let Ok(rx) = admission else {
+            self.stats.sends_refused += 1;
+            return;
+        };
+        self.public_clock.record(timestamp);
+        self.stats.sends_admitted += 1;
+        self.pending_sends.insert(request_id.clone(), PendingSend { key: key.clone(), packet });
+        let results = self.results_tx.clone();
+        tokio::spawn(async move {
+            let outcome = rx.await.ok();
+            let _ = results.send((request_id, outcome));
+        });
+    }
+
+    fn next_public_timestamp(&self) -> Option<u64> {
+        self.public_clock.next(witchat_protocol::packet::now_millis())
+    }
+
+    pub(super) fn on_send_result(&mut self, request_id: String, outcome: Option<SendOutcome>) {
+        let Some(PendingSend { key, packet }) = self.pending_sends.remove(&request_id) else { return };
+        let Some(outcome) = outcome else {
+            self.stats.sends_uncertain += 1;
+            self.send_result(
+                &request_id,
+                "uncertain",
+                Some(&key),
+                None,
+                json!({"detail": "write outcome unavailable"}),
+            );
+            return;
+        };
+        if outcome.handed_off() {
+            // A failed or uncertain send remains the parent's decision. Do
+            // not publish it later in response to a sync request.
+            self.router.remember_public(&packet);
+            for frame in &outcome.repair_frames {
+                if let Some(fragment) = Packet::decode(frame) {
+                    self.router.remember_public(&fragment);
+                }
+            }
+            self.stats.sends_sent_local += 1;
+            self.send_result(&request_id, "sent_local", Some(&key), Some(&outcome), json!({}));
+        } else if outcome.partial() {
+            self.stats.sends_partial += 1;
+            let detail = if outcome.uncertain {
+                "no link confirmed all frames; handoff uncertain"
+            } else {
+                "no link confirmed all frames; every unconfirmed frame was refused"
+            };
+            self.send_result(
+                &request_id,
+                "partial",
+                Some(&key),
+                Some(&outcome),
+                json!({"detail": detail, "uncertain": outcome.uncertain, "links_per_frame": outcome.links_per_frame}),
+            );
+        } else {
+            self.stats.sends_no_link += 1;
+            self.send_result(
+                &request_id,
+                "no_link",
+                Some(&key),
+                Some(&outcome),
+                json!({
+                    "detail": "no eligible writer accepted a frame (connection, capacity, or generation changed)"
+                }),
+            );
+        }
+    }
+
+    pub(super) async fn goodbye(
+        &mut self,
+        reason: ShutdownReason,
+        results: &mut mpsc::UnboundedReceiver<(String, Option<SendOutcome>)>,
+    ) -> ShutdownReason {
+        self.stats.relay_cancelled += self.pending_relays.len();
+        self.pending_relays.clear();
+        self.relay_order.clear();
+        let started_at = self.evt_tx.stop.started_at().map_or_else(tokio::time::Instant::now, Into::into);
+        let deadline = started_at + STOP_WAIT;
+        // Retiring the scheduler must not consume the whole native cleanup budget.
+        let worker_deadline = deadline - Duration::from_millis(500);
+        let drain_deadline = (tokio::time::Instant::now() + SEND_DRAIN).min(worker_deadline);
+        let _ = tokio::time::timeout_at(drain_deadline, async {
+            while !self.pending_sends.is_empty() {
+                let Some((request_id, outcome)) = results.recv().await else { break };
+                self.on_send_result(request_id, outcome);
+            }
+        })
+        .await;
+        let mut pending: Vec<_> = self.pending_sends.keys().cloned().collect();
+        pending.sort();
+        for request_id in pending {
+            self.on_send_result(request_id, None);
+        }
+        let _ = tokio::time::timeout_at(worker_deadline, self.out.stop()).await;
+        let no_radio = self.out.central().is_none();
+        let mut report = ShutdownReport {
+            radio_released: no_radio,
+            os_held_links: Vec::new(),
+            os_held_links_known: false,
+            os_disconnected_links: Vec::new(),
+        };
+        if let Some(radio) = self.out.central().cloned() {
+            if let Ok(release) = tokio::time::timeout_at(deadline, radio.release()).await {
+                report = release;
+            }
+        }
+        let reason = self.evt_tx.stop.reason().unwrap_or(reason);
+        self.emit(json!({
+            "type": "goodbye",
+            "reason": reason.as_str(),
+            "radio_released": report.radio_released,
+            "os_held_links": report.os_held_links,
+            "os_held_links_known": report.os_held_links_known,
+        }));
+        reason
+    }
+}

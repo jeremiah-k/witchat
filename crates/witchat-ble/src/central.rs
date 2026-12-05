@@ -596,6 +596,13 @@ impl BleCentral {
         let _ = self.events.send(event);
     }
 
+    /// Latest scan readiness for callers that missed the matching radio
+    /// event: `Ready` reads as ready, every other state does not.
+    pub fn scan_status(&self) -> Option<(bool, String)> {
+        let (state, detail) = self.scan_status.lock().unwrap_or_else(|p| p.into_inner()).clone()?;
+        Some((matches!(state, ScanStatus::Ready), detail))
+    }
+
     /// Capture actual attachment age and writer generation under the same lock.
     pub async fn writable_link_snapshot(&self) -> Vec<(LinkKey, Instant)> {
         let mut links: Vec<_> = self

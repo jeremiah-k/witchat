@@ -1,0 +1,204 @@
+# Headless public-mesh interface
+
+`witchat --headless-mesh` runs the existing mesh worker with no window and
+speaks versioned newline-delimited JSON on stdin/stdout, so another process
+can own the node. It is opt-in, local to one machine, and Bluetooth-only:
+the mode never constructs the Nostr transport, a Tor proxy, or any other WAN
+link — `--relay` is deliberately not reused because its setup loads relay
+settings and dials Nostr relays.
+
+The node identity is dedicated: files live in the `headless` profile folder
+(under the platform data directory: `$XDG_DATA_HOME` or `~/.local/share` on Linux,
+roaming application data on Windows; see `hello.identity` for the actual path), never the user's chat
+identity. Console logs go to stderr and the rotating file log; **stdout
+carries protocol lines only**.
+
+Protocol version: `1`. Every line — both directions — is one JSON object
+with a `"v"` field. Unknown `type` values, missing/wrong `v`, malformed
+JSON, invalid UTF-8, and oversized lines get an `error` event; the process never crashes on
+bad input.
+
+## Bounds
+
+| Bound | Value | Behavior beyond it |
+| --- | --- | --- |
+| stdin line | 64 KiB | refused, `error`, then read the next line |
+| command backlog | 32 lines | up to 2 s admission wait, then input failure |
+| stdout backlog | 128 lines | stop with a failing exit status |
+| public text body | 32 KiB | `send_result` state `too_large` |
+| sends in flight | 16 | `send_result` state `overflow` |
+| shared outbound queue | 128 jobs | `overflow` for sends, counted drop for mesh traffic |
+| pending relay copies | 256 | oldest dropped |
+| recent public message keys | 4096 | oldest evicted |
+| shutdown | 3 s shutdown plus 1 s process slack | exit code 3 if exceeded |
+
+Router-level dedup and fragment tables keep their existing caps. Clients must fit the encoded JSON line as well as the decoded body; escaping can exceed the line limit.
+
+## Events (stdout)
+
+- `hello` — first line on successful startup. `protocol`, `app_version`, `node` (`peer_id`, `nickname`),
+  `identity` path, `advertise` (advertising confirmed at the time of the event).
+- `radio_state` — on adapter/role/link change, on demand, and every 30 s.
+  `ready` (scan startup confirmed), `reason` (current status or failure detail),
+  `advertising`, `advertising_error` (peripheral setup failure or null),
+  `links`, `link_ids`, `neighbors` (bound peers plus unbound writable links),
+  and `stats`: `frames_in`, `messages_in`, `relay_scheduled`,
+  `relay_cancelled`, `dedup_drops`, `channel_lagged`, `sends_admitted`,
+  `sends_sent_local`, `sends_partial`, `sends_uncertain`, `sends_no_link`,
+  `sends_refused`, `outbound_drops`.
+  A working idle radio and a controller or registration failure differ in
+  `ready`/`reason`. `hello` can arrive while peripheral setup is pending. A later
+  `radio_state` reports whether advertising started or failed.
+  After dropped observations, the node refreshes scan and writable-link data
+  and relearns peer bindings from signed announces.
+- `message` — one public text received.
+- `send_result` — an admitted send emits `queued` followed by a terminal result; an immediate refusal emits only its refusal, see below.
+- `goodbye` — last line: `reason` (`eof`, `requested`, `interrupt`, `input_failed`, `output_failed`),
+  `radio_released`, `os_held_links`, `os_held_links_known`. `radio_released: true`
+  confirms that Witchat settled its native I/O and released its radio owners.
+  On Linux, dropping the BlueR registration handles requests GATT and
+  advertisement unregistration. The locked BlueR API does not return the
+  daemon's replies, so the flag cannot confirm either unregistration.
+  `os_held_links` lists positively observed connections after release;
+  `os_held_links_known: false` means the scoped census was incomplete (for
+  example, a failed native query or timeout). An empty list alone is not
+  evidence of no held connections. On Linux the inbound census records addresses observed in
+  writes and socket acquisitions. It is incomplete when a notification socket
+  can hide subscribers. Outbound addresses are queried through the adapter.
+  Coverage is bounded to 64 observed addresses per role. The
+  scoped census can be incomplete even when local radio owners have settled.
+  A missing `goodbye` means radio release cannot be established. Pending sends get a terminal `uncertain` result
+  before `goodbye` if they cannot finish within the drain budget.
+- `error` — refused input: `reason`, `request_id` when one was supplied.
+  Oversized or invalid UTF-8 lines cannot preserve a request ID and may report null.
+  A fatal startup error can instead be the first and only line, followed by
+  a failing exit. In that case `request_id` is null.
+
+SIGINT (`Ctrl-C`) takes the `interrupt` path; SIGTERM is not caught and
+kills the process — a parent that owns the child should prefer stdin EOF or
+the `shutdown` command. The shutdown deadline starts on EOF, a shutdown
+command read from stdin, interrupt, or pipe failure. A shutdown command starts
+that deadline even if radio registration is still pending. A full command queue
+allows at most two seconds for admission. If admission expires, this wait
+counts toward the four-second process deadline. Adapter discovery has a
+five-second startup allowance, independently of shutdown. Once a stdout
+failure is recorded, the node stops admitting public sends. Commands admitted
+before that failure is recorded may lack a readable receipt; the parent must
+regard their outcome as uncertain. Interrupt and input failure also fence new
+send admission; EOF and requested shutdown may drain already admitted
+commands. After a shutdown command the parent
+can keep stdin open while waiting for the child to exit. Keep draining stdout
+through `goodbye`. Wait for `hello` and the radio state before sending work that requires
+a live radio. Closing stdin before discovery finishes can cancel discovery; buffered
+commands are still classified but may return `no_radio`.
+
+## `message`
+
+```json
+{"v":1,"type":"message","key":"bitchat.pub.v1:<sender_hex>:<timestamp_ms>:<sha256-of-body>",
+ "peer_id":"<sender_hex>","display_name":"<nick>","timestamp_ms":1700000000000,
+ "text":"hello","provenance":"live","verified":true,"ingress":"in:AA","hops_left":7}
+```
+
+- **`key`** is the stable native key: `bitchat.pub.v1:` + sender id hex +
+  the packet timestamp + the SHA-256 of the UTF-8 body. It survives relay
+  hops (the body, sender and timestamp do not change), reconnects, and
+  fragment reassembly (a reassembled message yields the same key as a whole
+  copy of the same body). It distinguishes two valid same-sender,
+  same-timestamp messages because the body digest differs. It is
+  deliberately not a Rust process hash and not the raw packet payload,
+  which compression, padding and legacy envelopes vary.
+  Newly compressed packets use raw DEFLATE. Re-encoding an unchanged packet
+  preserves the sender’s compressed bytes, including legacy zlib encoding.
+- **`provenance`** is `gossip` if the packet or any fragment used for
+  reassembly carried the replay marker (`is_rsr`). Otherwise it is
+  `live`. A mix of live and replayed fragments is treated as gossip.
+- **`verified`** is `true` when the signature of this exact public packet,
+  including after reassembly, verifies against the sender's verified announce.
+  It is `false` when the check ran and failed and `null` when the router has
+  no verified peer key.
+- `display_name` is the sender's announced nickname, or a short id when
+  unknown. `ingress` is the link the completing frame arrived on.
+
+## Sends
+
+BlueZ notification writers use `in:bluez:<acquisition-address>` identifiers.
+They may serve multiple phones; a successful local write to such a socket does
+not identify an exclusive recipient. Incoming writes retain the separate
+`in:<address>` ingress identity.
+
+Request on stdin:
+
+```json
+{"v":1,"type":"send_public","request_id":"r-7","text":"hello mesh"}
+{"v":1,"type":"radio_state"}
+```
+
+Results on stdout correlate by `request_id`. Use a unique ID for each
+in-flight request. Reusing an active ID returns an `error` and leaves the
+original request active. A send that entered the lane carries its message
+`key` through its terminal result.
+
+| State | Meaning |
+| --- | --- |
+| `queued` | admitted to the outbound lane; nothing proved yet |
+| `sent_local` | every frame completed a local write or notify on at least one common link generation; `links` gives the link IDs |
+| `partial` | some frames completed or may have been written, with no common link generation confirmed for all of them; `links_per_frame` shows confirmed local handoffs, and `uncertain` distinguishes frames whose write was left in flight from frames every writer refused |
+| `uncertain` | shutdown or writer failure prevented a terminal BLE result |
+| `no_link` | no link writer took any frame |
+| `no_radio` | no radio attached at all |
+| `overflow` | all 16 slots are in use or the outbound queue is full |
+| `too_large` | body over 32 KiB; not admitted |
+| `invalid` | empty body; not admitted |
+
+The evidence for `sent_local` comes from native write or notify completion
+on the same writer generation for every frame. A reconnect at the same address
+has a new generation. On Linux, each BlueZ notification socket reports its
+negotiated capacity. BlueZ can share a socket across subscribers and may
+expose only the initial subscriber's address. Each notification carries one
+complete encoded packet or protocol fragment within that socket's capacity.
+A successful write confirms handoff to that socket.
+Public broadcast has no acknowledgment of message reassembly. An expired
+native write deadline retires the central writer with delivery uncertainty.
+The operating system may still finish a write after its host future is
+dropped. Do not automatically resubmit `partial` or `uncertain` sends. An incomplete notification
+stream is retained only while progressing (30 s idle bound). A byte stream
+without an explicit packet boundary cannot reliably distinguish an abandoned
+prefix from the payload of a slowly arriving frame. A failed Windows
+notification retires its writer generation; transient failures may be
+reconciled after backoff, while unreachable sessions remain retired until
+the subscription changes.
+
+Wait for the terminal result for `r-7` before asking the node to stop.
+
+```json
+{"v":1,"type":"shutdown"}
+```
+
+Relaying follows the existing router policy (TTL caps, randomized delay,
+duplicate cancellation). Announces go out on start, on link-up, and every
+15 s. The router accepts broadcast text, announces, leaves, and eligible
+public sync traffic. Private handshakes, directed text, prekey bundles,
+files, and voice are discarded before dispatch. The node asks live neighbors
+for missing public fragments. It serves successfully handed-off local text
+to public sync requesters. Failed and uncertain local sends stay out of the
+sync cache, leaving the next send decision with the parent.
+
+## Running it
+
+```bash
+witchat --headless-mesh              # advertise + scan (both roles)
+witchat --headless-mesh --no-advertise   # central-only
+```
+
+`--testnet`, `--low-power` and `--nick` are shared with the other modes.
+The single-instance lock uses mode name `headless`.
+
+## Tests
+
+`crates/witchat-app/src/headless_mesh/tests.rs` and its child modules drive
+the node with a fake radio. They cover stable keys, packet provenance,
+handoff evidence, admission limits, and shutdown. The Unix process test
+keeps stdin open past the former lifetime limit, sends a shutdown command,
+and checks that the process supervisor exits with the pipe still open.
+The process tests also exercise bounded input and blocked stdout.

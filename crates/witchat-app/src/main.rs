@@ -119,6 +119,10 @@ struct Args {
     #[arg(long, conflicts_with_all = ["relay", "scan", "geohash", "geo_lab", "qr_lab", "diag", "ble_links", "background"])]
     headless_mesh: bool,
 
+    /// Enable bounded public BLE file transfers in headless mode.
+    #[arg(long, requires = "headless_mesh")]
+    headless_public_files: bool,
+
     /// With --relay: let the PC sleep as usual. By default a relay holds
     /// off idle sleep while on mains power.
     #[arg(long, requires = "relay")]
@@ -197,7 +201,7 @@ fn main() -> Result<()> {
         return relay_mode::run(radio, args.nick, !args.allow_sleep);
     }
     if args.headless_mesh {
-        return headless_mesh::run(radio, args.nick);
+        return headless_mesh::run(radio, args.nick, args.headless_public_files);
     }
     if args.scan {
         return cli::run_scan_cli(radio, args.nick);

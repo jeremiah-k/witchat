@@ -38,6 +38,26 @@ pub enum Delivery {
     },
 }
 
+/// Local BLE evidence for a file send. A handoff carries no recipient receipt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FileSendStatus {
+    Sending(u8),
+    HandedOff,
+    Unconfirmed,
+    NoHandoff,
+}
+
+impl std::fmt::Display for FileSendStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Sending(percent) => write!(f, "sending {percent}%"),
+            Self::HandedOff => f.write_str("handed to BLE"),
+            Self::Unconfirmed => f.write_str("BLE handoff unconfirmed"),
+            Self::NoHandoff => f.write_str("no BLE handoff"),
+        }
+    }
+}
+
 /// One sign of life in a location cell, for its people list and count.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GeoSighting {
@@ -133,10 +153,10 @@ pub enum UiEvent {
         message_id: String,
         state: Delivery,
     },
-    /// How much of a file we are sending has left (chat line id, 0-100).
-    Progress {
+    /// Progress or terminal local handoff evidence for an outgoing file.
+    FileSend {
         id: String,
-        percent: u8,
+        status: FileSendStatus,
     },
     /// A peer is (or stopped) talking live (push-to-talk), to us or in `#mesh`.
     Talking {

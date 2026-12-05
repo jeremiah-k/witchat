@@ -5,7 +5,7 @@ use super::markup;
 use super::view::{BOLD, ITALIC, SYMBOL};
 use super::{App, Message};
 use crate::inbox::{Conversation, Entry, Media};
-use crate::mesh_worker::Delivery;
+use crate::mesh_worker::{Delivery, FileSendStatus};
 use crate::theme;
 use chrono::NaiveDate;
 use iced::widget::text::Span;
@@ -144,13 +144,20 @@ impl App {
     /// Upload progress, or the DM delivery mark, for our own lines.
     fn status_spans(&self, line: &witchat_core::ChatLine) -> Vec<Span<'static, Message>> {
         let mut spans = Vec::new();
-        let sending = if line.is_self { self.inbox.sending(&line.id) } else { None };
-        if let Some(percent) = sending.filter(|p| *p < 100) {
-            spans.push(span(format!(" sending {percent}%")).color(theme::GRAY).size(11));
-        } else if line.is_self && !line.is_private && sending == Some(100) {
-            spans.push(span(" sent").color(theme::GREEN_DIM).size(11));
-        } else if line.is_self && line.is_private {
-            let (mark, color) = match self.inbox.delivery(&line.id) {
+        if !line.is_self {
+            return spans;
+        }
+        let delivery = self.inbox.delivery(&line.id);
+        let terminal_delivery =
+            line.is_private && matches!(delivery, Some(Delivery::Delivered | Delivery::Read | Delivery::Failed));
+        if let Some(status) = self.inbox.file_send(&line.id).filter(|_| !terminal_delivery) {
+            let color = match status {
+                FileSendStatus::Sending(_) | FileSendStatus::HandedOff => theme::GRAY,
+                FileSendStatus::Unconfirmed | FileSendStatus::NoHandoff => theme::ALERT,
+            };
+            spans.push(span(format!(" {status}")).color(color).size(11));
+        } else if line.is_private {
+            let (mark, color) = match delivery {
                 Some(Delivery::Read) => (" ✓✓", theme::GREEN),
                 Some(Delivery::Delivered) => (" ✓", theme::GREEN_DIM),
                 Some(Delivery::Failed) => (" ! not delivered", theme::ALERT),

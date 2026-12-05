@@ -30,6 +30,7 @@ struct FakeState {
     release_report: Option<ShutdownReport>,
     release_gate: Option<(tokio::sync::oneshot::Sender<()>, tokio::sync::oneshot::Receiver<()>)>,
     observed_links: Vec<(LinkKey, Instant)>,
+    disconnected_links: HashSet<String>,
     scan_status: Option<(bool, String)>,
     next_generation: u64,
 }
@@ -75,13 +76,17 @@ impl FakeRadio {
         let mut state = self.state.lock().unwrap();
         match &mut event {
             BleEvent::Connected { id, generation, .. } => {
+                state.disconnected_links.remove(id);
                 state.next_generation += 1;
                 *generation = state.next_generation;
                 let generation = *generation;
                 state.observed_links.retain(|(key, _)| key.id != *id);
                 state.observed_links.push((LinkKey { id: id.clone(), generation }, Instant::now()));
             }
-            BleEvent::Disconnected(id) => state.observed_links.retain(|(key, _)| key.id != *id),
+            BleEvent::Disconnected(id) => {
+                state.disconnected_links.insert(id.clone());
+                state.observed_links.retain(|(key, _)| key.id != *id);
+            }
             BleEvent::Radio { ready, detail } => {
                 state.scan_status = Some((*ready, detail.clone()));
             }
@@ -123,7 +128,7 @@ impl FakeRadio {
             };
             let accepted = accept
                 .into_iter()
-                .filter(|id| !skip.contains(id))
+                .filter(|id| !skip.contains(id) && !state.disconnected_links.contains(id))
                 .map(|id| {
                     let generation =
                         state.observed_links.iter().find(|(key, _)| key.id == id).map_or(1, |(key, _)| key.generation);
@@ -485,4 +490,12 @@ async fn mixed_fragments_use_their_own_authorship_and_gossip_evidence() {
     assert_eq!(second["verified"], false, "the previous signed message cannot verify a different body");
     assert_eq!(second["provenance"], "gossip");
     h.stop().await;
+}
+
+#[tokio::test]
+async fn disconnected_fixture_writer_cannot_accept_a_new_frame() {
+    let radio = FakeRadio::new(&[LINK_OUT]);
+    let target = LinkKey { id: LINK_OUT.into(), generation: 1 };
+    radio.send_event(BleEvent::Disconnected(LINK_OUT.into()));
+    assert!(radio.write(&[1], &[], Some(&[target])).await.is_empty());
 }

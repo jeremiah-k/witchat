@@ -47,6 +47,7 @@ impl<S: HeadlessRadio> Node<S> {
                 "sends_partial": self.stats.sends_partial,
                 "sends_uncertain": self.stats.sends_uncertain,
                 "outbound_drops": self.out.stats().queue_dropped,
+                "sync_reply_drops": self.stats.sync_reply_drops,
                 "sends_no_link": self.stats.sends_no_link,
                 "sends_refused": self.stats.sends_refused,
             },
@@ -246,8 +247,13 @@ impl<S: HeadlessRadio> Node<S> {
             }
         }
         for packet in ingest.outbox.drain(..) {
-            self.out.send(&packet);
+            if packet.is_rsr {
+                self.queue_sync_reply(packet);
+            } else {
+                self.out.send(&packet);
+            }
         }
+        self.flush_sync_replies();
         if let Some(relay) = ingest.relay.take() {
             self.schedule_relay(relay, from, generation);
         }
@@ -256,6 +262,58 @@ impl<S: HeadlessRadio> Node<S> {
                 if let Some(evidence) = ingest.public_message.take() {
                     self.emit_message(line, evidence, from);
                 }
+            }
+        }
+    }
+
+    fn queue_sync_reply(&mut self, packet: Packet) {
+        let bytes = packet.retained_payload_bytes();
+        if self.sync_replies.len() >= MAX_SYNC_REPLIES
+            || bytes > MAX_SYNC_REPLY_BYTES.saturating_sub(self.sync_reply_bytes)
+        {
+            self.stats.sync_reply_drops += 1;
+            return;
+        }
+        self.sync_reply_bytes += bytes;
+        self.sync_replies.push_back((packet, Instant::now()));
+    }
+
+    pub(super) fn flush_sync_replies(&mut self) {
+        if self.evt_tx.stop.reason().is_some() {
+            return;
+        }
+        // One replay at a time keeps the background continuation from
+        // monopolizing the tracked public-send admission budget.
+        if let Some(receipt) = self.sync_receipt.as_mut() {
+            match receipt.try_recv() {
+                Ok(outcome) => {
+                    if outcome.handed_off() {
+                        for frame in &outcome.repair_frames {
+                            if let Some(fragment) = Packet::decode(frame) {
+                                self.router.remember_public(&fragment);
+                            }
+                        }
+                    }
+                }
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty) => return,
+                Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {}
+            }
+            self.sync_receipt = None;
+        }
+        while let Some((packet, since)) = self.sync_replies.front() {
+            if since.elapsed() < SYNC_REPLY_LIFETIME {
+                match self.out.send_tracked(packet) {
+                    Ok(receipt) => self.sync_receipt = Some(receipt),
+                    Err(QueueError::Full) => return,
+                    Err(_) => self.stats.sync_reply_drops += 1,
+                }
+            } else {
+                self.stats.sync_reply_drops += 1;
+            }
+            self.sync_reply_bytes -= packet.retained_payload_bytes();
+            self.sync_replies.pop_front();
+            if self.sync_receipt.is_some() {
+                return;
             }
         }
     }

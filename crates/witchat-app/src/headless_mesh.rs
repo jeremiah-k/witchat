@@ -50,6 +50,10 @@ const MAX_TEXT_BYTES: usize = 32 * 1024;
 /// with `overflow`, so the parent process owns the retry policy.
 const MAX_INFLIGHT_SENDS: usize = 16;
 const MAX_OUTBOUND_JOBS: usize = 128;
+const MAX_SYNC_REPLIES: usize = 512;
+const MAX_SYNC_REPLY_BYTES: usize = 4 * 1024 * 1024;
+const SYNC_REPLY_EVERY: Duration = Duration::from_millis(100);
+const SYNC_REPLY_LIFETIME: Duration = Duration::from_secs(60);
 /// Give completed writes time to report before starting radio release.
 const SEND_DRAIN: Duration = Duration::from_millis(250);
 /// Relay copies waiting to be re-sent; the oldest is dropped beyond this.
@@ -128,6 +132,7 @@ struct HeadlessStats {
     sends_uncertain: usize,
     sends_no_link: usize,
     sends_refused: usize,
+    sync_reply_drops: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -179,6 +184,9 @@ struct Node<S: HeadlessRadio> {
     advertising_error: Option<String>,
     stats: HeadlessStats,
     pending_sends: HashMap<String, PendingSend>,
+    sync_replies: VecDeque<(Packet, Instant)>,
+    sync_reply_bytes: usize,
+    sync_receipt: Option<tokio::sync::oneshot::Receiver<SendOutcome>>,
     pending_relays: HashMap<String, (Packet, crate::outbound::RelayIngress, tokio::time::Instant)>,
     relay_order: VecDeque<String>,
     seen_messages: HashSet<String>,
@@ -216,6 +224,9 @@ async fn run_node<S: HeadlessRadio>(
         advertising_error: startup.advertising_error,
         stats: HeadlessStats::default(),
         pending_sends: HashMap::new(),
+        sync_replies: VecDeque::new(),
+        sync_reply_bytes: 0,
+        sync_receipt: None,
         pending_relays: HashMap::new(),
         relay_order: VecDeque::new(),
         seen_messages: HashSet::new(),
@@ -227,6 +238,8 @@ async fn run_node<S: HeadlessRadio>(
     let mut radio_tick = tokio::time::interval(RADIO_REPORT_EVERY);
     let mut fragment_tick = tokio::time::interval(FRAGMENT_REPAIR_EVERY);
     let mut spool_tick = tokio::time::interval(SPOOL_DRAIN_EVERY);
+    let mut sync_tick = tokio::time::interval(SYNC_REPLY_EVERY);
+    sync_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     announce_tick.tick().await;
     radio_tick.tick().await;
     spool_tick.tick().await;
@@ -280,6 +293,7 @@ async fn run_node<S: HeadlessRadio>(
                     node.out.send(&packet);
                 }
             },
+            _ = sync_tick.tick() => node.flush_sync_replies(),
             _ = spool_tick.tick() => {
                 // Held relay packets also retry on link events; draining on
                 // a schedule retries them when queue capacity frees up on a

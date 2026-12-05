@@ -261,6 +261,8 @@ pub fn spawn(radio: Radio, nickname: Option<String>, transport: Transport) -> Re
         if let Err(err) = rt.block_on(mesh_loop(radio, nickname, transport, cmd_rx, evt_tx.clone())) {
             let _ = evt_tx.send(UiEvent::Error(err.to_string()));
         }
+        // A cancelled blocking OS query cannot hold the desktop worker at exit.
+        rt.shutdown_timeout(Duration::from_millis(100));
     })?;
     Ok(MeshHandle { tx: cmd_tx, rx: evt_rx })
 }
@@ -537,6 +539,12 @@ impl Worker {
         let known = central.writable_link_snapshot().await;
         let (added, removed) = self.out.links().reconcile(&known);
         if added {
+            for (key, _) in &known {
+                let id = &key.id;
+                if !id.starts_with("in:") {
+                    let _ = self.evt_tx.send(UiEvent::LinkLost(id.clone()));
+                }
+            }
             if let Some(announce) = self.announce_packet() {
                 self.out.send(&announce);
             }

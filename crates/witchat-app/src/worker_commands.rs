@@ -19,7 +19,7 @@ impl Worker {
             return false;
         };
         send(&self.evt_tx, UiEvent::Status("turning Bluetooth off and on; witchat restarts in a few seconds…".into()));
-        let held = central.shutdown().await;
+        let held = crate::ble_held::shutdown(&central).await;
         match witchat_ble::radio::cycle().await {
             Ok(()) => {
                 crate::ble_held::save(&[]);
@@ -28,7 +28,7 @@ impl Worker {
                 true
             }
             Err(err) => {
-                crate::ble_held::save(&held);
+                crate::ble_held::save_report(&held);
                 tracing::warn!(%err, "Bluetooth reset failed");
                 send(
                     &self.evt_tx,

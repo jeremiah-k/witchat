@@ -85,6 +85,89 @@ fn drops_stale_and_future_packets() {
 }
 
 #[test]
+fn public_router_refuses_private_sync_before_spending_answer_quota() {
+    let mut holder = MeshRouter::new_public(Identity::generate("holder"));
+    let asker = MeshRouter::new(Identity::generate("asker"));
+    let mut ask = Packet::new(
+        MessageType::RequestSync as u8,
+        asker.identity.sender_id(),
+        RequestSync { types: Some(bundle_types()), ..RequestSync::empty_ask() }.encode(),
+    );
+    let mut out = Ingest::default();
+    for _ in 0..ANSWERS_PER_WINDOW {
+        holder.handle_request_sync(&asker.local_peer_id(), &ask, &mut out);
+    }
+    assert!(out.outbox.is_empty());
+    assert_eq!(holder.sync_stats().answered, 0);
+    ask.payload = RequestSync::empty_ask().encode();
+    holder.handle_request_sync(&asker.local_peer_id(), &ask, &mut out);
+    assert_eq!(holder.sync_stats().answered, 1);
+}
+
+#[test]
+fn public_router_accepts_fragmented_directed_public_sync() {
+    let mut holder = MeshRouter::new_public(Identity::generate("holder"));
+    let asker = MeshRouter::new(Identity::generate("asker"));
+    let data = (0..400).map(|i| (i % 251) as u8).collect();
+    let req = RequestSync { types: Some(PUBLIC_MESSAGES), data, ..RequestSync::empty_ask() };
+    let ask = Packet::new(MessageType::RequestSync as u8, asker.identity.sender_id(), req.encode())
+        .with_recipient(holder.identity.sender_id());
+    let frames = crate::router::frames_for_link(&ask, Some(100));
+    assert!(frames.len() > 1);
+    for frame in frames {
+        holder.ingest(&frame);
+    }
+    assert_eq!(holder.sync_stats().answered, 1);
+}
+
+#[test]
+fn public_router_accepts_a_sync_request_addressed_to_broadcast() {
+    let mut holder = MeshRouter::new_public(Identity::generate("holder"));
+    let asker = MeshRouter::new(Identity::generate("asker"));
+    let data = (0..400).map(|i| (i % 251) as u8).collect();
+    let req = RequestSync { types: Some(PUBLIC_MESSAGES), data, ..RequestSync::empty_ask() };
+    let ask =
+        Packet::new(MessageType::RequestSync as u8, asker.identity.sender_id(), req.encode()).with_recipient([0xff; 8]);
+    let frames = crate::router::frames_for_link(&ask, Some(100));
+    assert!(frames.len() > 1);
+    for frame in frames {
+        holder.ingest(&frame);
+    }
+    assert_eq!(holder.sync_stats().answered, 1);
+}
+
+#[test]
+fn desktop_router_answers_a_sync_request_addressed_to_broadcast() {
+    let mut holder = MeshRouter::new(Identity::generate("holder"));
+    let alice = MeshRouter::new(Identity::generate("alice"));
+    let asker = MeshRouter::new(Identity::generate("asker"));
+    holder.remember_public(&message(&alice, "visible to everyone", now_millis()));
+    let data = (0..400).map(|i| (i % 251) as u8).collect();
+    let req = RequestSync { types: Some(PUBLIC_MESSAGES), data, ..RequestSync::empty_ask() };
+    let ask =
+        Packet::new(MessageType::RequestSync as u8, asker.identity.sender_id(), req.encode()).with_recipient([0xff; 8]);
+    let frames = crate::router::frames_for_link(&ask, Some(100));
+    assert!(frames.len() > 1);
+    let mut replies = Vec::new();
+    for frame in frames {
+        replies.extend(holder.ingest(&frame).outbox);
+    }
+    assert_eq!(holder.sync_stats().answered, 1, "a broadcast sync request is answered");
+    assert!(replies.iter().any(|p| p.type_id == MessageType::Message as u8), "the held message is answered");
+}
+
+#[test]
+fn public_router_still_rejects_a_sync_request_addressed_to_another_peer() {
+    let mut holder = MeshRouter::new_public(Identity::generate("holder"));
+    let asker = MeshRouter::new(Identity::generate("asker"));
+    let req = RequestSync { types: Some(PUBLIC_MESSAGES), ..RequestSync::empty_ask() };
+    let ask =
+        Packet::new(MessageType::RequestSync as u8, asker.identity.sender_id(), req.encode()).with_recipient([7u8; 8]);
+    holder.ingest(&ask.encode(false).unwrap());
+    assert_eq!(holder.sync_stats().answered, 0);
+}
+
+#[test]
 fn rate_limits_answers_per_peer() {
     let mut holder = MeshRouter::new(Identity::generate("holder"));
     let mut asker = MeshRouter::new(Identity::generate("asker"));
@@ -167,7 +250,6 @@ fn holds_broadcast_fragments_within_budget() {
     directed.payload[0] ^= 1;
     holder.remember_public(&directed);
     assert_eq!(holder.sync_stats().held_fragments, pieces.len(), "deduped, broadcast only");
-
     let now = now_millis();
     for i in 0..(FRAGMENT_CAP as u64 + 5) {
         let mut piece = pieces[0].clone();
@@ -176,6 +258,52 @@ fn holds_broadcast_fragments_within_budget() {
     }
     assert_eq!(holder.sync_stats().held_fragments, FRAGMENT_CAP);
     assert!(holder.gossip.fragment_bytes <= FRAGMENT_BYTES);
+}
+
+#[test]
+fn a_fragment_reply_stays_bounded_and_repeat_requests_carry_the_rest() {
+    let mut holder = MeshRouter::new(Identity::generate("holder"));
+    let mut receiver = MeshRouter::new(Identity::generate("receiver"));
+    let alice = MeshRouter::new(Identity::generate("alice"));
+    let now = now_millis();
+    let mut total = 0;
+    for n in 0..8u64 {
+        let pieces = fragments_of(&message(&alice, &noise(300), now - n * 1_000));
+        for piece in &pieces {
+            holder.remember_public(piece);
+        }
+        total += pieces.len();
+    }
+    assert!(total > FRAGMENTS_PER_ANSWER, "the fixture must exceed one reply budget");
+
+    let mut out = Ingest::default();
+    let ask = Packet::new(
+        MessageType::RequestSync as u8,
+        receiver.identity.sender_id(),
+        receiver.fragment_request(now, None).encode(),
+    );
+    holder.handle_request_sync(&receiver.local_peer_id(), &ask, &mut out);
+    let first: Vec<Packet> = out.outbox.into_iter().filter(|p| p.type_id == MessageType::Fragment as u8).collect();
+    assert_eq!(first.len(), FRAGMENTS_PER_ANSWER);
+
+    for piece in &first {
+        receiver.ingest_packet(piece.clone());
+    }
+    let mut out2 = Ingest::default();
+    let ask2 = Packet::new(
+        MessageType::RequestSync as u8,
+        receiver.identity.sender_id(),
+        receiver.fragment_request(now, None).encode(),
+    );
+    holder.handle_request_sync(&receiver.local_peer_id(), &ask2, &mut out2);
+    let second: Vec<Packet> = out2.outbox.into_iter().filter(|p| p.type_id == MessageType::Fragment as u8).collect();
+    assert!(!second.is_empty(), "repeat requests must still make progress");
+    let first_payloads: std::collections::HashSet<&[u8]> = first.iter().map(|p| p.payload.as_slice()).collect();
+    assert!(
+        second.iter().all(|p| !first_payloads.contains(p.payload.as_slice())),
+        "a repeat reply must not resend pieces the requester already holds"
+    );
+    assert!(first.len() + second.len() <= total);
 }
 
 #[test]
@@ -320,4 +448,32 @@ fn fragment_filter_covers_every_retained_piece_and_excludes_unrelated_streams() 
     assert!(retained[..256].iter().all(|p| have.might_contain(&gcs::packet_id(p))));
     assert_eq!(targeted.fragment_ids, Some(vec![[1; 8]]));
     assert!(targeted.data.len() < all.data.len());
+}
+
+#[test]
+fn a_full_fragment_filter_does_not_hide_older_missing_pieces() {
+    let now = now_millis();
+    let mut receiver = Gossip::default();
+    let mut holder = Gossip::default();
+    let cap = gcs::estimate_max_elements(GCS_MAX_BYTES, gcs::derive_p(GCS_FPR));
+    assert!(cap < FRAGMENT_CAP);
+    for index in 0..=cap {
+        let mut piece = Packet::new(MessageType::Fragment as u8, [2; 8], (index as u64).to_be_bytes().to_vec());
+        piece.timestamp = now;
+        receiver.seen(&piece, now);
+    }
+    let ask = receiver.ask_fragments(now, None, |_| true);
+    assert!(ask.since.is_none());
+    // A probabilistic membership filter may false-positive, but the time
+    // cursor must never categorically suppress every older missing piece.
+    let have = Membership::new(ask.p, ask.m, &ask.data);
+    let old = (0..=255u8)
+        .find_map(|byte| {
+            let mut packet = Packet::new(MessageType::Fragment as u8, [1; 8], vec![byte; 14]);
+            packet.timestamp = now.saturating_sub(1000);
+            (!have.might_contain(&gcs::packet_id(&packet))).then_some(packet)
+        })
+        .expect("a missing piece not suppressed by the probabilistic filter");
+    holder.seen(&old, now);
+    assert!(holder.answer(&ask, now).iter().any(|p| p.payload == old.payload));
 }

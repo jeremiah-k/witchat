@@ -58,13 +58,13 @@ The internet connection is the other path, and each conversation picks one. When
 
 ## 📥 Download
 
-Get `witchat-<version>-windows-x86_64.zip` or `witchat-<version>-linux-x86_64.tar.gz` from [Releases](../../releases). Unzip the folder and run the program inside it. This release has no setup program: nothing is written to Program Files, and there is no uninstall entry. Put the folder in Downloads, on the desktop, or on a USB stick. Delete the folder when you want the program gone.
+Get `witchat-<version>-windows-x86_64.zip` or `witchat-<version>-linux-x86_64.tar.gz` from [Witchat releases](https://github.com/BarefootJoey/witchat/releases). Unzip the folder and run the program inside it. This release has no setup program: nothing is written to Program Files, and there is no uninstall entry. Put the folder in Downloads, on the desktop, or on a USB stick. Delete the folder when you want the program gone.
 
 Your keys, favorites, and settings stay with your user account, so a newer zip does not reset them and a copy of the folder does not carry them to another computer. On Windows that is `%APPDATA%\witchat`. On Linux it is `~/.local/share/witchat`. Logs sit beside that data. **Panic wipe** clears it. **Start at login** is off until you turn it on; that setting is what adds a startup entry. More on the keys: [Honest limits](#honest-limits).
 
 The Windows exe is unsigned. Each archive carries a `.sha256`, a provenance `.json` (git commit, compiler, build time) and `THIRD-PARTY-NOTICES.txt`. What changed and what is known not to work yet: [CHANGELOG.md](CHANGELOG.md).
 
-### ⚠️ First run: the warnings
+### First run: Windows warnings
 
 Windows will warn you before witchat opens. This build has no publisher signature, so the browser, SmartScreen, and sometimes Defender all say the file is unknown. Those warnings are expected. They are not a report that this file is a known virus. Do not turn Defender off, and do not turn off ransomware protection.
 
@@ -144,6 +144,7 @@ Witchat is a working Windows/Linux messenger: iced desktop GUI, a folder you unz
 
 - **Keeps running in the tray:** closing the window leaves witchat relaying and receiving; the tray icon reopens it or quits. Settings > NOTIFICATIONS turns this off. Linux needs a notification-area host (GNOME/KDE panel). **Stay awake while relaying** (off by default) holds off idle sleep on mains power.
 - **Headless relay:** `witchat --relay` runs a separate relay node with no window, for a PC or Linux box left on ([Linux](docs/LINUX.md#headless-relay), [Windows](docs/WINDOWS.md#headless-relay)). **witchat/ → debug → what this PC does for the mesh** shows what any instance relays, as counts only.
+- **Headless Bluetooth interface:** `witchat --headless-mesh` runs a local public-mesh node with its own identity. An application can send commands and read observations over stdin and stdout. See the [headless protocol](docs/HEADLESS.md).
 - **Notifications:** a toast for private messages and @mentions while witchat is in the background; clicking it opens the chat. Toasts name who wrote and where, never the message, because they can show on the lock screen. The panic wipe clears them from the notification history.
 - BitChat-style UI: `witchat/ @nick` header with inline nickname editor, IRC-style `<@nick> text [HH:MM:SS]` rows with per-peer colors, unread envelope, taskbar flash, "seen recently" peers, `#geohash` tags and links you can click.
 - `/` shows matching commands; Up/Down picks, Tab or Enter completes. Settings and info open from the `witchat/` title.
@@ -153,7 +154,7 @@ Witchat is a working Windows/Linux messenger: iced desktop GUI, a folder you unz
 
 ## Honest limits
 
-- **Mostly central-only radio.** Official phones are central+peripheral. On Windows, witchat also advertises when the adapter supports it; phones connect in and chat. Relaying between two phones through the PC has been shown once in a lab (an iPhone and an iPad out of each other's range, 2-hop ping), not yet with Android. Linux advertises through BlueZ, but no phone has connected to it in a lab yet. Phones that only see you over **Wi-Fi Aware** will not appear until they advertise Bluetooth.
+- **Bluetooth roles and coverage.** Witchat connects out to phones and can accept incoming connections when the controller supports advertising. Linux BlueZ notifications were checked with stock Android on a peripheral-only link. Two-phone relay through a Windows PC was observed with an iPhone and iPad. Android two-phone relay still needs qualification. Phones that only use Wi-Fi Aware are discoverable once they advertise Bluetooth.
 - **Needs a phone.** The mesh cannot be proven without official bitchat nearby. BitChat Desktop's Windows/Linux previews do not speak GATT, so they are not test peers.
 - **Runs while open.** Closing the window leaves witchat in the tray (Windows, and Linux when the desktop has a notification area). Settings > **start at login** (off by default) starts it hidden in the tray. Quit from the tray icon.
 - **Not a wallet.** `/pay` and payment chips are a carrier, like official bitchat.

@@ -40,7 +40,7 @@ pub(crate) struct WriterCtx {
     pub writers: Arc<Mutex<HashSet<String>>>,
     pub shutdown_cleanup_failed: Arc<Mutex<AddressHistory>>,
     pub native_operation_unknown: Arc<AtomicBool>,
-    pub unsettled_addresses: Arc<Mutex<AddressHistory>>,
+    pub unsettled_addresses: Arc<Mutex<HashSet<String>>>,
     pub stop: watch::Receiver<bool>,
 }
 
@@ -95,18 +95,28 @@ pub(crate) async fn run_link<G: NativeGatt>(
             info!(%id, max_write, fast_ok, "BLE link write size");
             logged_limit = max_write;
         }
+        if !limit.accepts_frame(frame.data.len()) {
+            frame.refuse();
+            continue;
+        }
         let kind = pick_write_type(frame.data.len(), fast_ok, max_write, reliable);
         if frame.abandoned() || ctx.write_fence.is_closed() {
             frame.refuse();
             continue;
         }
+        let deadline = tokio::time::Instant::now() + WRITE_DEADLINE;
+        let deadline = frame.deadline().map_or(deadline, |tracked| tracked.min(deadline));
         let may_retry = || async {
             ctx.links.lock().await.get(&id).is_some_and(|link| link.is_writer(&current))
                 && !frame.abandoned()
                 && !ctx.write_fence.is_closed()
+                && tokio::time::Instant::now() < deadline
         };
         let mut native_in_progress = false;
-        let result = tokio::time::timeout(WRITE_DEADLINE, async {
+        let result = tokio::time::timeout_at(deadline, async {
+            if tokio::time::Instant::now() >= deadline {
+                return Err("frame deadline expired before write".into());
+            }
             let result =
                 write_frame(&gatt, &characteristic, kind, &frame, max_write, may_retry(), &mut native_in_progress)
                     .await;
@@ -134,10 +144,10 @@ pub(crate) async fn run_link<G: NativeGatt>(
             // this generation without trying the same frame in another mode.
             if native_in_progress {
                 ctx.native_operation_unknown.store(true, Ordering::SeqCst);
-                ctx.unsettled_addresses.lock().await.observe(&id);
+                ctx.unsettled_addresses.lock().await.insert(id.clone());
             }
             warn!(%id, bytes = frame.data.len(), native_in_progress, "GATT frame deadline expired");
-            frame.complete(false);
+            frame.fail();
             if native_in_progress {
                 drop_dead_link(&id, &current, &ctx).await;
                 break;
@@ -157,7 +167,7 @@ pub(crate) async fn run_link<G: NativeGatt>(
             Err(msg) => msg,
         };
         let size = frame.data.len();
-        frame.complete(false);
+        frame.fail();
         if is_stale_object_error(&msg) {
             // Rediscovery may establish a different native session. Retire
             // both directions so its prefix and writer evidence cannot cross
@@ -192,9 +202,9 @@ pub(crate) async fn run_link<G: NativeGatt>(
     // down; a writer that sees either is exiting during that teardown and
     // disconnects as usual. Only a mid-run exit leaves the device to a
     // live inbound link.
-    let stopping = ctx.write_fence.is_closed() || *ctx.stop.borrow();
     let (needs_disconnect, left_to_inbound) = {
         let mut links = ctx.links.lock().await;
+        let stopping = ctx.write_fence.is_closed() || *ctx.stop.borrow();
         if links.get(&id).is_some_and(|link| link.is_writer(&current)) {
             links.remove(&id);
             let _ = ctx.events.send(BleEvent::Disconnected(id.clone()));
@@ -211,15 +221,16 @@ pub(crate) async fn run_link<G: NativeGatt>(
             // phone's incoming connections until an outbound connect the
             // address quarantine may never make; leave the shared ACL to
             // the phone and the OS.
-            let inbound_live = links
-                .keys()
-                .any(|other| inbound_address(other).is_some_and(|address| same_device_address(&id, address)));
+            let inbound_live = links.iter().any(|(other, link)| {
+                inbound_address(other).is_some_and(|address| same_device_address(&id, address))
+                    && same_adapter(&id, link)
+            });
             (stopping || !inbound_live, !stopping && inbound_live)
         }
     };
     if needs_disconnect {
         // Keep the address reservation until native cleanup returns.
-        let result = tokio::time::timeout(crate::central::SHUTDOWN_DISCONNECT, gatt.disconnect()).await;
+        let result = tokio::time::timeout(crate::central::NATIVE_DISCONNECT, gatt.disconnect()).await;
         let mut failed = ctx.shutdown_cleanup_failed.lock().await;
         match result {
             Ok(Ok(())) => {
@@ -228,7 +239,7 @@ pub(crate) async fn run_link<G: NativeGatt>(
             result => {
                 if result.is_err() {
                     ctx.native_operation_unknown.store(true, Ordering::SeqCst);
-                    ctx.unsettled_addresses.lock().await.observe(&id);
+                    ctx.unsettled_addresses.lock().await.insert(id.clone());
                 }
                 failed.observe(&id);
                 warn!(%id, ?result, "could not confirm writer disconnect");
@@ -247,6 +258,19 @@ pub(crate) async fn run_link<G: NativeGatt>(
 
 /// The address an inbound link id carries: `in:<address>` on Windows,
 /// `in:bluez:<address>` on BlueZ.
+#[cfg(target_os = "linux")]
+fn same_adapter(id: &str, link: &Link) -> bool {
+    id.rsplit_once('/')
+        .and_then(|(path, _)| path.rsplit('/').next())
+        .zip(link.inbound_adapter.as_deref())
+        .is_some_and(|(central, inbound)| central == inbound)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn same_adapter(_id: &str, _link: &Link) -> bool {
+    true
+}
+
 fn inbound_address(link_id: &str) -> Option<&str> {
     link_id.strip_prefix("in:bluez:").or_else(|| link_id.strip_prefix("in:"))
 }
@@ -290,6 +314,9 @@ async fn write_frame(
     native_in_progress: &mut bool,
 ) -> Result<WriteType, String> {
     let write = |kind| gatt.write(characteristic, &frame.data, kind);
+    if !frame.try_start() {
+        return Err("frame admission expired before native write".into());
+    }
     *native_in_progress = true;
     let result = write(preferred).await;
     *native_in_progress = false;
@@ -310,6 +337,9 @@ async fn write_frame(
             if !characteristic.properties.contains(capability)
                 || (other == WriteType::WithoutResponse && frame.data.len() > max_write.unwrap_or(usize::MAX))
             {
+                return Err(err);
+            }
+            if !frame.try_start() {
                 return Err(err);
             }
             *native_in_progress = true;
@@ -562,8 +592,8 @@ mod tests {
         // evidence a tracked sender can retry on.
         assert_eq!(queued.await.unwrap().result, crate::write_frame::WriteResult::Refused);
         assert!(h.ctx.native_operation_unknown.load(Ordering::SeqCst));
-        assert!(h.ctx.unsettled_addresses.lock().await.blocks_attach("AA:BB"));
-        assert!(!h.ctx.unsettled_addresses.lock().await.blocks_attach("CC:DD"));
+        assert!(h.ctx.unsettled_addresses.lock().await.contains("AA:BB"));
+        assert!(!h.ctx.unsettled_addresses.lock().await.contains("CC:DD"));
         assert_eq!(gatt.calls(), (1, 1));
         assert!(!h.ctx.links.lock().await.contains_key("AA:BB"));
     }
@@ -683,10 +713,21 @@ mod tests {
     async fn teardown_leaves_a_live_inbound_link_on_the_same_device_connected() {
         let h = Harness::new();
         let gatt = FakeGatt::new(Vec::new());
-        let id = "AA:BB";
+        let address = "AA:BB:CC:DD:EE:FF";
+        #[cfg(target_os = "linux")]
+        let id = "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF";
+        #[cfg(not(target_os = "linux"))]
+        let id = address;
         let tx = h.run(id, gatt.clone()).await;
         let (inbound_tx, _inbound_rx) = mpsc::channel(LINK_QUEUE);
-        h.ctx.links.lock().await.insert(format!("in:{id}"), Link::inbound(inbound_tx, h.limit.clone()));
+        let link = Link::inbound(inbound_tx, h.limit.clone());
+        #[cfg(target_os = "linux")]
+        let link = {
+            let mut link = link;
+            link.inbound_adapter = Some("hci0".into());
+            link
+        };
+        h.ctx.links.lock().await.insert(format!("in:{address}"), link);
         // Seed the evidence first, so the skip proves it stays unconfirmed
         // rather than that nothing was ever recorded.
         h.ctx.shutdown_cleanup_failed.lock().await.observe(id);

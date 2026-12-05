@@ -64,7 +64,7 @@ mod server {
 
     /// Dropping it unpublishes the service and stops advertising.
     pub(crate) struct Server {
-        notifications: JoinSet<()>,
+        notifications: JoinSet<bool>,
         stop_notifications: watch::Sender<bool>,
         advertisement: AdvertisementHandle,
         application: ApplicationHandle,
@@ -102,7 +102,7 @@ mod server {
         pub tasks_settled: bool,
         /// The address history hit its capacity bound, so the shutdown census
         /// omitted peers it observed and cannot know whether they are held.
-        pub census_overflow: bool,
+        pub census_incomplete: bool,
         /// Every inbound address the server observed.
         pub addresses: Vec<String>,
     }
@@ -125,21 +125,30 @@ mod server {
             drop(self.advertisement);
             drop(self.application);
             let census = self.census.lock().unwrap_or_else(|p| p.into_inner());
+            if census.overflow {
+                warn!("BlueZ subscriber history exceeded its address budget");
+            }
             ServerShutdown {
                 tasks_settled,
-                census_overflow: census.overflow,
+                // BlueR may acknowledge an acquisition after the control
+                // receiver closes but before unregistration completes. The
+                // observed addresses are useful, not an exhaustive census.
+                census_incomplete: true,
                 addresses: census.addresses.iter().copied().map(inbound_id).collect(),
             }
         }
     }
 
-    async fn stop_notification_tasks(stop: &watch::Sender<bool>, tasks: &mut JoinSet<()>) -> bool {
+    async fn stop_notification_tasks(stop: &watch::Sender<bool>, tasks: &mut JoinSet<bool>) -> bool {
         stop.send_replace(true);
         let mut clean = true;
         while let Some(result) = tasks.join_next().await {
-            if let Err(err) = result {
-                warn!(%err, "BlueZ notification supervisor did not stop cleanly");
-                clean = false;
+            match result {
+                Ok(settled) => clean &= settled,
+                Err(err) => {
+                    warn!(%err, "BlueZ notification supervisor did not stop cleanly");
+                    clean = false;
+                }
             }
         }
         clean
@@ -153,7 +162,7 @@ mod server {
         census: Arc<StdMutex<PeerCensus>>,
         /// Socket datagram capacity contributed by each phone we observed:
         /// every acquisition and every subscriber's negotiated write MTU.
-        socket_capacities: Arc<StdMutex<HashMap<Address, usize>>>,
+        socket_capacities: StdMutex<crate::capacity::CapacityLedger<Address>>,
         /// [`Shared::socket_capacities`] aggregated: the smallest capacity
         /// any subscriber of the shared notification socket negotiated.
         /// BlueZ can fan the acquiring phone's socket out to every
@@ -175,35 +184,6 @@ mod server {
     /// an acquired socket (it reserves headroom for the ATT header).
     fn write_capacity(negotiated_mtu: u16) -> usize {
         usize::from(negotiated_mtu).saturating_sub(5)
-    }
-
-    /// The frame limit the shared socket currently enforces: the smallest
-    /// capacity any contributing phone negotiated, never below the minimum
-    /// mesh packet. No known contributor means nothing bounds the socket.
-    fn socket_bound(capacities: &HashMap<Address, usize>) -> usize {
-        capacities.values().copied().min().unwrap_or(usize::MAX).max(MIN_PACKET_BYTES)
-    }
-
-    /// Record one phone's contribution. A new address past the cap evicts
-    /// the largest entry: the bound is the smallest entry, so an eviction
-    /// can never raise it, while the arriving subscriber stays observed
-    /// instead of writing past the limit uncounted. Updating an already
-    /// known phone never evicts. Returns true when an eviction admitted
-    /// the address.
-    fn admit_capacity(capacities: &mut HashMap<Address, usize>, address: Address, capacity: usize, cap: usize) -> bool {
-        let mut evicted = false;
-        if let Some(known) = capacities.get_mut(&address) {
-            *known = capacity;
-        } else {
-            if capacities.len() >= cap {
-                if let Some((&largest, _)) = capacities.iter().max_by_key(|(_, &c)| c) {
-                    capacities.remove(&largest);
-                    evicted = true;
-                }
-            }
-            capacities.insert(address, capacity);
-        }
-        evicted
     }
 
     /// A prune attempt is due when some contributor pins the bound below
@@ -238,7 +218,7 @@ mod server {
             assemblers: StdMutex::new(HashMap::new()),
             next_generation: AtomicU64::new(0),
             census: census.clone(),
-            socket_capacities: Arc::new(StdMutex::new(HashMap::new())),
+            socket_capacities: StdMutex::new(crate::capacity::CapacityLedger::new(MAX_CENSUS_PEERS)),
             socket_bound,
             best_acquired: AtomicUsize::new(0),
             last_socket_prune: StdMutex::new(None),
@@ -273,7 +253,11 @@ mod server {
     /// the application drops its sockets. BlueZ owns the underlying
     /// connection. Returns one raw observation per address; the caller
     /// merges them with the central-adapter observations.
-    pub(crate) async fn connected_subscribers(adapter: &Adapter, ids: &[String]) -> Vec<(String, Option<bool>)> {
+    pub(crate) async fn connected_subscribers(
+        adapter: &Adapter,
+        ids: &[String],
+        progress: &StdMutex<Vec<String>>,
+    ) -> Vec<(String, Option<bool>)> {
         let mut addresses: Vec<_> =
             ids.iter().filter_map(|id| id.strip_prefix("in:bluez:").or_else(|| id.strip_prefix("in:"))).collect();
         addresses.sort_unstable();
@@ -285,6 +269,9 @@ mod server {
                 device.is_connected().await.ok()
             })
             .await;
+            if connected == Some(true) {
+                progress.lock().unwrap_or_else(|p| p.into_inner()).push(id.to_string());
+            }
             (id.to_string(), connected)
         }))
         .await
@@ -330,57 +317,71 @@ mod server {
         /// frame limit. Queries that fail or time out keep every entry;
         /// the bound never rises on missing evidence.
         async fn heal_socket_bound(self: &Arc<Self>) {
-            *self.last_socket_prune.lock().unwrap_or_else(|p| p.into_inner()) = Some(Instant::now());
-            let addresses: Vec<Address> = {
+            let addresses = {
                 let capacities = self.socket_capacities.lock().unwrap_or_else(|p| p.into_inner());
-                capacities.keys().cloned().collect()
+                capacities.snapshot()
             };
             if addresses.is_empty() {
                 return;
             }
             let adapter = self.adapter.clone();
             let adapter = &adapter;
-            let observations = futures::future::join_all(addresses.into_iter().map(|address| async move {
+            let observations = futures::future::join_all(addresses.into_iter().map(|(address, revision)| async move {
                 let connected = bounded_held_query(async move {
                     let device = adapter.device(address).ok()?;
                     device.is_connected().await.ok()
                 })
                 .await;
-                (address, connected)
+                (address, revision, connected)
             }))
             .await;
             let mut capacities = self.socket_capacities.lock().unwrap_or_else(|p| p.into_inner());
             let mut healed = false;
-            for (address, connected) in observations {
-                if connected == Some(false) && capacities.remove(&address).is_some() {
+            for (address, revision, connected) in observations {
+                if connected == Some(false) && capacities.remove_if_current(address, revision) {
                     healed = true;
                 }
             }
             if healed {
-                let bound = socket_bound(&capacities);
+                let bound = capacities.bound();
                 self.socket_bound.store(bound, Ordering::Relaxed);
-                debug!(bound, contributors = capacities.len(), "shared socket bound healed past disconnected phones");
+                debug!(bound, "shared socket bound healed past disconnected phones");
             }
         }
 
         fn warn_contributor_overflow(&self, overflowed: bool) {
             if overflowed && !self.contributor_overflow_warned.swap(true, Ordering::Relaxed) {
-                warn!("shared socket capacity table is full; a new phone replaced the largest entry, so the smallest observed capacity still bounds the socket");
+                warn!("shared socket capacity history is full; untracked capacity evidence pins the bound until server restart");
             }
         }
 
         /// Attempt the rate-limited contributor prune when the socket is
         /// pinned below the best acquired capacity.
         async fn heal_socket_bound_if_due(self: &Arc<Self>) {
-            let due = prune_due(
-                *self.last_socket_prune.lock().unwrap_or_else(|p| p.into_inner()),
-                Instant::now(),
-                self.socket_bound.load(Ordering::Relaxed),
-                self.best_acquired.load(Ordering::Relaxed),
-            );
+            let due = {
+                let mut last = self.last_socket_prune.lock().unwrap_or_else(|p| p.into_inner());
+                let now = Instant::now();
+                let due = prune_due(
+                    *last,
+                    now,
+                    self.socket_bound.load(Ordering::Relaxed),
+                    self.best_acquired.load(Ordering::Relaxed),
+                );
+                if due {
+                    *last = Some(now);
+                }
+                due
+            };
             if due {
                 self.heal_socket_bound().await;
             }
+        }
+
+        fn observe_capacity(&self, address: Address, capacity: usize) {
+            let mut capacities = self.socket_capacities.lock().unwrap_or_else(|p| p.into_inner());
+            let overflowed = capacities.observe(address, capacity);
+            self.socket_bound.store(capacities.bound(), Ordering::Relaxed);
+            self.warn_contributor_overflow(overflowed);
         }
 
         async fn on_write(
@@ -400,23 +401,9 @@ mod server {
                 return Err(ReqError::NotPermitted);
             }
             self.census.lock().unwrap_or_else(|p| p.into_inner()).observe(address);
-            // A phone writing while a subscription is live can be a
-            // subscriber of the shared notification socket BlueZ acquired
-            // for the first phone: its negotiated MTU must then bound the
-            // frames that socket carries, even though it acquired no socket
-            // of its own. The bound rises only when healing proves a
-            // contributor disconnected.
-            if _links.keys().any(|id| id.starts_with("in:bluez:")) {
-                {
-                    let mut capacities = self.socket_capacities.lock().unwrap_or_else(|p| p.into_inner());
-                    let overflowed =
-                        admit_capacity(&mut capacities, address, write_capacity(request.mtu), MAX_CENSUS_PEERS);
-                    let bound = socket_bound(&capacities);
-                    self.socket_bound.store(bound, Ordering::Relaxed);
-                    self.warn_contributor_overflow(overflowed);
-                }
-                self.heal_socket_bound_if_due().await;
-            }
+            // A write can precede notification acquisition. Record its limit
+            // even before a socket exists, since it may later share that socket.
+            self.observe_capacity(address, write_capacity(request.mtu));
             let frames = {
                 let mut map = self.assemblers.lock().unwrap_or_else(|p| p.into_inner());
                 let now = Instant::now();
@@ -468,6 +455,8 @@ mod server {
                 };
                 let _ = self.ctx.events.send(BleEvent::Frame { from, generation, data });
             }
+            drop(_links);
+            self.heal_socket_bound_if_due().await;
             Ok(())
         }
 
@@ -546,8 +535,9 @@ mod server {
             self: Arc<Self>,
             mut control: CharacteristicControl,
             mut stopping: watch::Receiver<bool>,
-        ) {
+        ) -> bool {
             let mut serving = JoinSet::new();
+            let mut clean = true;
             loop {
                 tokio::select! {
                     biased;
@@ -570,11 +560,17 @@ mod server {
                         }
                         break;
                     }
-                    _ = serving.join_next(), if !serving.is_empty() => {}
+                    result = serving.join_next(), if !serving.is_empty() => {
+                        if let Some(Err(err)) = result {
+                            warn!(%err, "BlueZ notification task failed");
+                            clean = false;
+                        }
+                    }
                     event = control.next() => match event {
                         Some(CharacteristicControlEvent::Notify(writer)) => {
                             // Closing the notification socket does not necessarily close the ACL.
                             self.census.lock().unwrap_or_else(|p| p.into_inner()).observe(writer.device_address());
+                            self.observe_capacity(writer.device_address(), writer.mtu());
                             if serving.len() < MAX_NOTIFICATION_LINKS {
                                 self.start_writer(writer, &mut serving).await;
                             } else {
@@ -590,7 +586,15 @@ mod server {
             // The headless caller has already settled accepted native
             // writes. Join cancelled idle socket tasks instead of merely
             // dropping the JoinSet and racing their asynchronous destruction.
-            serving.shutdown().await;
+            serving.abort_all();
+            while let Some(result) = serving.join_next().await {
+                if let Err(err) = result {
+                    if !err.is_cancelled() {
+                        warn!(%err, "BlueZ notification task failed during teardown");
+                        clean = false;
+                    }
+                }
+            }
             // An aborted socket task cannot remove its published writer.
             self.ctx.links.lock().await.retain(|id, _| {
                 if id.starts_with("in:bluez:") {
@@ -600,6 +604,7 @@ mod server {
                     true
                 }
             });
+            clean
         }
 
         async fn start_writer(self: &Arc<Self>, writer: CharacteristicWriter, serving: &mut JoinSet<()>) {
@@ -610,21 +615,10 @@ mod server {
                 debug!(%id, capacity, "notification cannot hold a mesh packet");
                 return;
             }
-            // The acquisition contributes to the shared socket bound before
-            // the link exists, so the link never publishes an unbounded
-            // capacity. A lower capacity is never raised while the
-            // contributor's phone can still be a subscriber: a datagram
-            // already sent at the smaller bound cannot be unsent, and
-            // healing removes only phones BlueZ reports disconnected.
-            {
-                let mut capacities = self.socket_capacities.lock().unwrap_or_else(|p| p.into_inner());
-                let overflowed = admit_capacity(&mut capacities, writer.device_address(), capacity, MAX_CENSUS_PEERS);
-                let bound = socket_bound(&capacities);
-                drop(capacities);
-                self.socket_bound.store(bound, Ordering::Relaxed);
-                self.best_acquired.fetch_max(capacity, Ordering::Relaxed);
-                self.warn_contributor_overflow(overflowed);
-            }
+            // Acquisition was observed before admission, including sockets
+            // too small to publish. Never treat socket retirement as proof
+            // that the associated device left a shared notification session.
+            self.best_acquired.fetch_max(capacity, Ordering::Relaxed);
             let (tx, rx) = mpsc::channel::<WriteFrame>(LINK_QUEUE);
             let current = tx.downgrade();
             {
@@ -634,7 +628,8 @@ mod server {
                 }
                 // A fresh subscription owns a fresh generation, including
                 // when an earlier socket for this address is still closing.
-                let link = Link::new(tx, Arc::new(LinkLimit::for_notification(Arc::clone(&self.socket_bound))));
+                let mut link = Link::new(tx, Arc::new(LinkLimit::for_notification(Arc::clone(&self.socket_bound))));
+                link.inbound_adapter = Some(writer.adapter_name().to_owned());
                 let generation = link.generation();
                 links.insert(id.clone(), link);
                 let _ = self.ctx.events.send(BleEvent::Connected { name: id.clone(), id: id.clone(), generation });
@@ -653,7 +648,6 @@ mod server {
             current: mpsc::WeakSender<WriteFrame>,
             mut rx: mpsc::Receiver<WriteFrame>,
         ) {
-            let acquired_by = writer.device_address();
             let closed = writer.closed();
             tokio::pin!(closed);
             loop {
@@ -679,11 +673,7 @@ mod server {
                 if frame.abandoned() {
                     continue;
                 }
-                // Re-read the shared bound per frame: a subscriber that
-                // negotiated less than the acquiring phone after this link
-                // was planned must not receive a frame it cannot reassemble.
-                let capacity = self.socket_bound.load(Ordering::Relaxed);
-                match send_notification(frame, capacity, async |data| writer.send(data).await).await {
+                match self.send_socket_frame(&id, &current, &writer, frame).await {
                     Ok(()) => {}
                     Err(err) if err.kind() == io::ErrorKind::TimedOut => {
                         warn!(%id, "notification timed out; keeping the subscribed socket");
@@ -699,19 +689,55 @@ mod server {
                 links.remove(&id);
                 let _ = self.ctx.events.send(BleEvent::Disconnected(id));
             }
-            // The closed socket no longer receives anything, so its own
-            // contribution stops bounding the remaining sockets. The last
-            // subscription also ends the socket session: the next session
-            // sizes its bound from its own subscribers.
-            {
-                let mut capacities = self.socket_capacities.lock().unwrap_or_else(|p| p.into_inner());
-                capacities.remove(&acquired_by);
-                self.socket_bound.store(socket_bound(&capacities), Ordering::Relaxed);
-            }
-            if !links.keys().any(|id| id.starts_with("in:bluez:")) {
-                drop(links);
-                self.socket_capacities.lock().unwrap_or_else(|p| p.into_inner()).clear();
-                self.socket_bound.store(usize::MAX, Ordering::Relaxed);
+        }
+
+        async fn send_socket_frame(
+            &self,
+            id: &str,
+            current: &mpsc::WeakSender<WriteFrame>,
+            writer: &CharacteristicWriter,
+            frame: WriteFrame,
+        ) -> io::Result<()> {
+            // No await between capacity validation and the nonblocking send.
+            // A WouldBlock result retries readiness and validation together.
+            let deadline = tokio::time::Instant::now() + NOTIFY_TIMEOUT;
+            let result = tokio::time::timeout_at(deadline, async {
+                loop {
+                    writer.sendable().await?;
+                    let links = self.ctx.links.lock().await;
+                    if tokio::time::Instant::now() >= deadline
+                        || !links.get(id).is_some_and(|link| link.is_writer(current))
+                    {
+                        return Ok(None);
+                    }
+                    let capacities = self.socket_capacities.lock().unwrap_or_else(|p| p.into_inner());
+                    if self.ctx.write_fence.is_closed() {
+                        return Ok(None);
+                    }
+                    match try_notification(&frame, capacities.bound().min(writer.mtu()), |data| writer.try_send(data)) {
+                        Err(err) if err.kind() == io::ErrorKind::WouldBlock => continue,
+                        result => return result,
+                    }
+                }
+            })
+            .await;
+            match result {
+                Ok(Ok(Some(()))) => {
+                    frame.complete(true);
+                    Ok(())
+                }
+                Ok(Ok(None)) => {
+                    frame.refuse();
+                    Ok(())
+                }
+                Ok(Err(err)) => {
+                    frame.fail();
+                    Err(err)
+                }
+                Err(_) => {
+                    frame.fail();
+                    Err(io::Error::new(io::ErrorKind::TimedOut, "notification timed out"))
+                }
             }
         }
     }
@@ -724,23 +750,16 @@ mod server {
         format!("in:{}", address.to_string().to_ascii_uppercase())
     }
 
-    /// Each notification must be one complete frame. A refusal leaves
-    /// the socket usable for a later packet that fits.
-    async fn send_notification(
-        frame: WriteFrame,
+    /// Validate at the nonblocking datagram submission boundary.
+    fn try_notification(
+        frame: &WriteFrame,
         capacity: usize,
-        send: impl AsyncFnOnce(&[u8]) -> io::Result<()>,
-    ) -> io::Result<()> {
-        if frame.data.len() > capacity {
-            frame.refuse();
-            return Ok(());
+        send: impl FnOnce(&[u8]) -> io::Result<()>,
+    ) -> io::Result<Option<()>> {
+        if frame.data.len() > capacity || !frame.try_start() {
+            return Ok(None);
         }
-        let sent = match tokio::time::timeout(NOTIFY_TIMEOUT, send(&frame.data)).await {
-            Ok(result) => result,
-            Err(_) => Err(io::Error::new(io::ErrorKind::TimedOut, "notification timed out")),
-        };
-        frame.complete(sent.is_ok());
-        sent
+        send(&frame.data).map(Some)
     }
 
     #[cfg(test)]
@@ -765,55 +784,10 @@ mod server {
         }
 
         #[test]
-        fn the_shared_socket_bound_is_the_smallest_contributor_and_floors_at_one_packet() {
-            let address = |suffix| Address::new([0, 0, 0, 0, 0, suffix]);
-            let mut capacities = HashMap::new();
-            assert_eq!(socket_bound(&capacities), usize::MAX, "no known subscriber leaves the socket unbounded");
-            capacities.insert(address(1), 512);
-            assert_eq!(socket_bound(&capacities), 512);
-            capacities.insert(address(2), write_capacity(185));
-            assert_eq!(socket_bound(&capacities), 180);
-            capacities.insert(address(3), write_capacity(23));
-            assert_eq!(
-                socket_bound(&capacities),
-                MIN_PACKET_BYTES,
-                "a below-minimum contributor still bounds the socket at the minimum mesh packet"
-            );
-        }
-
-        #[test]
         fn write_capacity_matches_the_acquired_socket_derivation() {
             assert_eq!(write_capacity(517), 512);
             assert_eq!(write_capacity(23), 18);
             assert_eq!(write_capacity(0), 0);
-        }
-
-        #[test]
-        fn a_new_contributor_past_the_cap_evicts_the_largest_and_never_raises_the_bound() {
-            let address = |suffix| Address::new([0, 0, 0, 0, 0, suffix]);
-            let mut capacities = HashMap::new();
-            assert!(!admit_capacity(&mut capacities, address(1), 512, 2));
-            assert!(!admit_capacity(&mut capacities, address(2), 180, 2));
-            assert_eq!(socket_bound(&capacities), 180);
-            // The table is at cap: a new subscriber is admitted in place of
-            // the largest entry, and the bound cannot rise.
-            assert!(admit_capacity(&mut capacities, address(3), 100, 2));
-            assert!(!capacities.contains_key(&address(1)));
-            assert_eq!(socket_bound(&capacities), 100);
-            // Even an eviction of a tied largest leaves the bound alone.
-            let mut capacities = HashMap::from([(address(1), 180), (address(2), 180)]);
-            assert!(admit_capacity(&mut capacities, address(3), 180, 2));
-            assert_eq!(capacities.len(), 2);
-            assert_eq!(socket_bound(&capacities), 180);
-        }
-
-        #[test]
-        fn a_known_contributor_updates_in_place_without_evicting() {
-            let address = |suffix| Address::new([0, 0, 0, 0, 0, suffix]);
-            let mut capacities = HashMap::from([(address(1), 512), (address(2), 180)]);
-            assert!(!admit_capacity(&mut capacities, address(2), 100, 2));
-            assert_eq!(capacities, HashMap::from([(address(1), 512), (address(2), 100)]));
-            assert_eq!(socket_bound(&capacities), 100);
         }
 
         #[test]
@@ -865,6 +839,7 @@ mod server {
                 });
                 let _ = stopping.changed().await;
                 sockets.shutdown().await;
+                true
             });
             tokio::time::timeout(Duration::from_secs(1), started).await.unwrap().unwrap();
             assert!(tokio::time::timeout(Duration::from_secs(1), stop_notification_tasks(&stop, &mut tasks))
@@ -879,12 +854,16 @@ mod server {
             let mut writes = Vec::new();
             for size in [45, 44] {
                 let (frame, result) = WriteFrame::tracked(vec![1; size]);
-                send_notification(frame, 44, async |data| {
+                let sent = try_notification(&frame, 44, |data| {
                     writes.push(data.to_vec());
                     Ok(())
                 })
-                .await
                 .unwrap();
+                if sent.is_some() {
+                    frame.complete(true);
+                } else {
+                    frame.refuse();
+                }
                 assert_eq!(
                     result.await.unwrap().result,
                     if size == 44 {
@@ -900,8 +879,9 @@ mod server {
         #[tokio::test]
         async fn a_native_notification_failure_cannot_confirm_handoff() {
             let (frame, result) = WriteFrame::tracked(vec![1; 44]);
-            let send = async |_: &[u8]| Err(io::Error::from(io::ErrorKind::BrokenPipe));
-            assert_eq!(send_notification(frame, 44, send).await.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+            let send = |_: &[u8]| Err(io::Error::from(io::ErrorKind::BrokenPipe));
+            assert_eq!(try_notification(&frame, 44, send).unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+            frame.fail();
             assert_eq!(result.await.unwrap().result, crate::write_frame::WriteResult::Uncertain);
         }
     }

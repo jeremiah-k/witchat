@@ -17,22 +17,24 @@ pub(crate) struct LinkLimit {
     notification_capacity: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
     #[cfg(windows)]
     source: Option<platform::Source>,
+    #[cfg(windows)]
+    fast_only: bool,
 }
 
 impl LinkLimit {
     /// `id` is the btleplug peripheral id, `AA:BB:CC:DD:EE:FF` on Windows.
-    pub(crate) async fn open(id: &str) -> Self {
+    pub(crate) async fn open(id: &str, fast_only: bool) -> Self {
         #[cfg(windows)]
         {
             let session = match parse_address(id) {
                 Some(addr) => tokio::task::spawn_blocking(move || platform::Source::open(addr)).await.ok().flatten(),
                 None => None,
             };
-            Self { source: session }
+            Self { source: session, fast_only }
         }
         #[cfg(not(windows))]
         {
-            let _ = id;
+            let _ = (id, fast_only);
             Self::unknown()
         }
     }
@@ -40,7 +42,7 @@ impl LinkLimit {
     #[cfg_attr(windows, allow(dead_code))]
     pub(crate) fn unknown() -> Self {
         #[cfg(windows)]
-        return Self { source: None };
+        return Self { source: None, fast_only: false };
         #[cfg(target_os = "linux")]
         return Self { notification_capacity: None };
         #[cfg(not(any(windows, target_os = "linux")))]
@@ -52,7 +54,7 @@ impl LinkLimit {
     pub(crate) fn for_client(
         client: windows::Devices::Bluetooth::GenericAttributeProfile::GattSubscribedClient,
     ) -> Self {
-        Self { source: Some(platform::Source::Client(client)) }
+        Self { source: Some(platform::Source::Client(client)), fast_only: false }
     }
 
     /// A BlueZ notification socket whose frame limit is the smallest
@@ -71,6 +73,7 @@ impl LinkLimit {
         #[cfg(windows)]
         return match self.source.as_ref() {
             Some(platform::Source::Client(client)) => Some(client.MaxNotificationSize().map(usize::from).unwrap_or(20)),
+            _ if self.fast_only => Some(self.source.as_ref().and_then(|s| s.max_payload()).unwrap_or(20)),
             _ => None,
         };
         #[cfg(not(any(windows, target_os = "linux")))]

@@ -15,6 +15,27 @@ witchat always scans for and connects to phones that are advertising. If `Blueto
 
 The independent [BitChat Desktop](https://github.com/youhanasheriff/bitchat-desktop) Windows preview is a 30-second advertisement scanner. It does not connect, handshake, or chat. Witchat is the messenger; do not treat that preview as a second PC on the mesh.
 
+Witchat sends each WinRT notification as one Bitchat packet or protocol fragment.
+The central reassembles incoming notifications that carry part of a packet.
+A notification header declaring more payload than the decoder could accept
+resets the reassembly immediately.
+Witchat plans around the subscriber's current capacity and rechecks it before
+the write. Use `--no-advertise` to qualify the central path by itself.
+A peripheral start that fails after Windows accepted its advertising request
+attempts to stop that request. Release stays unconfirmed if native stop
+or its status cannot be confirmed.
+A stale outbound central GATT object retires the whole writer generation;
+a replacement must connect, discover and subscribe again. An inbound peripheral
+notifier may recover with a new generation from a still-live subscription. A timed-out native operation does not
+establish that Windows cancelled it. An incomplete shutdown census preserves
+previously recorded connection evidence. If a partial census has to replace a
+damaged connection record, it first archives the damaged bytes as
+`ble-held.damaged` beside it; later damaged versions are archived under unique sibling names. That archive keeps every later shutdown census
+incomplete, because the line the damage hid was never queried; only "reset
+Bluetooth", which turns the adapter off and on and drops every held connection,
+clears the active marker together with the record (additional historical archives are retained). After an identity wipe, reconnect
+BLE peers before relying on new directed bindings.
+
 ## cargo not recognized
 
 A PowerShell session opened before rustup was installed, or without `%USERPROFILE%\.cargo\bin` on PATH, throws `CommandNotFoundException`. The portable `dist\windows\witchat.exe` does not need cargo.

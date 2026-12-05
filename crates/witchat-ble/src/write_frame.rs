@@ -30,6 +30,7 @@ impl WriteReceipt {
 /// A radio writer can report its local write/notify result to a tracked send.
 pub(crate) struct WriteFrame {
     pub data: Vec<u8>,
+    pub prefer_response: bool,
     result: Option<oneshot::Sender<WriteReceipt>>,
     deadline: Option<Instant>,
     admission: Option<Arc<Admission>>,
@@ -37,7 +38,7 @@ pub(crate) struct WriteFrame {
 
 impl WriteFrame {
     pub fn untracked(data: Vec<u8>) -> Self {
-        Self { data, result: None, deadline: None, admission: None }
+        Self { data, prefer_response: false, result: None, deadline: None, admission: None }
     }
 
     #[cfg(test)]
@@ -49,7 +50,17 @@ impl WriteFrame {
     pub fn tracked_until(data: Vec<u8>, deadline: Instant) -> (Self, oneshot::Receiver<WriteReceipt>, Arc<Admission>) {
         let (tx, rx) = oneshot::channel();
         let admission = Arc::new(Admission::until(deadline));
-        (Self { data, result: Some(tx), deadline: Some(deadline), admission: Some(admission.clone()) }, rx, admission)
+        (
+            Self {
+                data,
+                prefer_response: false,
+                result: Some(tx),
+                deadline: Some(deadline),
+                admission: Some(admission.clone()),
+            },
+            rx,
+            admission,
+        )
     }
 
     pub fn deadline(&self) -> Option<Instant> {

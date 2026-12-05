@@ -134,12 +134,18 @@ pub struct FragmentAssembler {
     assemblies: HashMap<AssemblyKey, Assembly>,
     max_fragments: usize,
     buffered_chunks: usize,
+    file_frame_limit: Option<usize>,
 }
 
 impl Default for FragmentAssembler {
     fn default() -> Self {
         // Desktop peers historically accept the full wire index range.
-        Self { assemblies: HashMap::new(), max_fragments: u16::MAX as usize, buffered_chunks: 0 }
+        Self {
+            assemblies: HashMap::new(),
+            max_fragments: u16::MAX as usize,
+            buffered_chunks: 0,
+            file_frame_limit: None,
+        }
     }
 }
 
@@ -167,6 +173,10 @@ impl FragmentAssembler {
         Self { max_fragments: MAX_FRAGMENTS, ..Self::default() }
     }
 
+    pub fn public_only_with_file_limit(file_frame_limit: usize) -> Self {
+        Self { file_frame_limit: Some(file_frame_limit), ..Self::public_only() }
+    }
+
     pub fn ingest(&mut self, fragment: Fragment) -> Option<Packet> {
         self.ingest_from(fragment, false)
     }
@@ -183,7 +193,6 @@ impl FragmentAssembler {
         self.ingest_observed_from([0; 8], fragment, broadcast, replay)
     }
 
-    /// Keep distinct envelope senders in separate assembly namespaces.
     pub fn ingest_observed_from(
         &mut self,
         sender: [u8; 8],
@@ -191,6 +200,18 @@ impl FragmentAssembler {
         broadcast: bool,
         replay: bool,
     ) -> Option<(Packet, bool)> {
+        self.ingest_with_repair(sender, fragment, broadcast, replay).map(|(packet, history, _)| (packet, history))
+    }
+
+    /// Return the original file pieces only after the bounded assembly is
+    /// complete. The caller must validate the signed file before caching them.
+    pub fn ingest_with_repair(
+        &mut self,
+        sender: [u8; 8],
+        fragment: Fragment,
+        broadcast: bool,
+        replay: bool,
+    ) -> Option<(Packet, bool, Vec<Fragment>)> {
         let key = (sender, fragment.id);
         if fragment.data.is_empty()
             || fragment.total == 0
@@ -199,13 +220,25 @@ impl FragmentAssembler {
         {
             return None;
         }
-        let max_frame = payload_limits::max_frame_bytes(fragment.original_type);
+        let wire_max = payload_limits::max_frame_bytes(fragment.original_type);
+        let max_frame = if fragment.original_type == MessageType::FileTransfer as u8 {
+            self.file_frame_limit.map_or(wire_max, |limit| limit.min(wire_max))
+        } else {
+            wire_max
+        };
         if fragment.data.len() > max_frame {
             return None;
         }
         let current = self.assemblies.get(&key);
         if fragment.total == 1 && current.is_none() {
-            return Packet::decode(&fragment.data).map(|packet| (packet, replay));
+            let packet = Packet::decode(&fragment.data)?;
+            let repair = if self.file_frame_limit.is_some() && fragment.original_type == MessageType::FileTransfer as u8
+            {
+                vec![fragment]
+            } else {
+                Vec::new()
+            };
+            return Some((packet, replay, repair));
         }
         if current.is_some_and(|entry| {
             entry.total != fragment.total
@@ -259,8 +292,21 @@ impl FragmentAssembler {
             full.extend_from_slice(if i == fragment.index { &fragment.data } else { entry.chunks.get(&i)? });
         }
         let has_replay = entry.has_replay || replay;
+        let repair = if self.file_frame_limit.is_some() && fragment.original_type == MessageType::FileTransfer as u8 {
+            (0..entry.total)
+                .map(|index| Fragment {
+                    id: fragment.id,
+                    index,
+                    total: entry.total,
+                    original_type: entry.original_type,
+                    data: if index == fragment.index { fragment.data.clone() } else { entry.chunks[&index].clone() },
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         self.remove_assembly(&key);
-        Packet::decode(&full).map(|packet| (packet, has_replay))
+        Packet::decode(&full).map(|packet| (packet, has_replay, repair))
     }
 
     fn remove_assembly(&mut self, id: &AssemblyKey) {

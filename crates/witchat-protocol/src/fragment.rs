@@ -143,12 +143,19 @@ pub struct FragmentAssembler {
     max_fragments: usize,
     buffered_chunks: usize,
     buffered_bytes: usize,
+    file_frame_limit: Option<usize>,
 }
 
 impl Default for FragmentAssembler {
     fn default() -> Self {
         // Desktop peers historically accept the full wire index range.
-        Self { assemblies: HashMap::new(), max_fragments: u16::MAX as usize, buffered_chunks: 0, buffered_bytes: 0 }
+        Self {
+            assemblies: HashMap::new(),
+            max_fragments: u16::MAX as usize,
+            buffered_chunks: 0,
+            buffered_bytes: 0,
+            file_frame_limit: None,
+        }
     }
 }
 
@@ -158,6 +165,9 @@ struct Assembly {
     original_type: u8,
     total: u16,
     chunks: HashMap<u16, Vec<u8>>,
+    // Public file pieces can be named in a repair request while they are
+    // held for assembly. The caller only serves them after verification.
+    file_piece_ids: Vec<[u8; 16]>,
     bytes: usize,
     seen: Instant,
     /// Addressed to everyone, so any neighbor may hold the missing pieces.
@@ -176,6 +186,10 @@ impl FragmentAssembler {
         Self { max_fragments: MAX_FRAGMENTS, ..Self::default() }
     }
 
+    pub fn public_only_with_file_limit(file_frame_limit: usize) -> Self {
+        Self { file_frame_limit: Some(file_frame_limit), ..Self::public_only() }
+    }
+
     pub fn ingest(&mut self, fragment: Fragment) -> Option<Packet> {
         self.ingest_from(fragment, false)
     }
@@ -192,7 +206,6 @@ impl FragmentAssembler {
         self.ingest_observed_from([0; 8], fragment, broadcast, replay)
     }
 
-    /// Keep distinct envelope senders in separate assembly namespaces.
     pub fn ingest_observed_from(
         &mut self,
         sender: [u8; 8],
@@ -200,6 +213,20 @@ impl FragmentAssembler {
         broadcast: bool,
         replay: bool,
     ) -> Option<(Packet, bool)> {
+        self.ingest_with_repair(sender, fragment, broadcast, replay, None).map(|(packet, history, _)| (packet, history))
+    }
+
+    /// Return the original file pieces only after the bounded assembly is
+    /// complete. The caller must validate the signed file before caching them.
+    /// A file piece ID is retained only while its broadcast piece is buffered.
+    pub fn ingest_with_repair(
+        &mut self,
+        sender: [u8; 8],
+        fragment: Fragment,
+        broadcast: bool,
+        replay: bool,
+        file_piece_id: Option<[u8; 16]>,
+    ) -> Option<(Packet, bool, Vec<Fragment>)> {
         let key = (sender, fragment.id);
         if fragment.data.is_empty()
             || fragment.total == 0
@@ -208,13 +235,25 @@ impl FragmentAssembler {
         {
             return None;
         }
-        let max_frame = payload_limits::max_frame_bytes(fragment.original_type);
+        let wire_max = payload_limits::max_frame_bytes(fragment.original_type);
+        let max_frame = if fragment.original_type == MessageType::FileTransfer as u8 {
+            self.file_frame_limit.map_or(wire_max, |limit| limit.min(wire_max))
+        } else {
+            wire_max
+        };
         if fragment.data.len() > max_frame {
             return None;
         }
         let current = self.assemblies.get(&key);
         if fragment.total == 1 && current.is_none() {
-            return Packet::decode(&fragment.data).map(|packet| (packet, replay));
+            let packet = Packet::decode(&fragment.data)?;
+            let repair = if self.file_frame_limit.is_some() && fragment.original_type == MessageType::FileTransfer as u8
+            {
+                vec![fragment]
+            } else {
+                Vec::new()
+            };
+            return Some((packet, replay, repair));
         }
         if current.is_some_and(|entry| {
             entry.total != fragment.total
@@ -247,6 +286,7 @@ impl FragmentAssembler {
             original_type: fragment.original_type,
             total: fragment.total,
             chunks: HashMap::new(),
+            file_piece_ids: Vec::new(),
             bytes: 0,
             seen: Instant::now(),
             broadcast,
@@ -257,6 +297,9 @@ impl FragmentAssembler {
             entry.bytes += piece_bytes;
             entry.has_replay |= replay;
             entry.chunks.insert(fragment.index, fragment.data);
+            if let Some(id) = file_piece_id.filter(|_| entry.broadcast) {
+                entry.file_piece_ids.push(id);
+            }
             self.buffered_chunks += 1;
             self.buffered_bytes += piece_bytes;
             entry.seen = Instant::now();
@@ -268,8 +311,21 @@ impl FragmentAssembler {
             full.extend_from_slice(if i == fragment.index { &fragment.data } else { entry.chunks.get(&i)? });
         }
         let has_replay = entry.has_replay || replay;
+        let repair = if self.file_frame_limit.is_some() && fragment.original_type == MessageType::FileTransfer as u8 {
+            (0..entry.total)
+                .map(|index| Fragment {
+                    id: fragment.id,
+                    index,
+                    total: entry.total,
+                    original_type: entry.original_type,
+                    data: if index == fragment.index { fragment.data.clone() } else { entry.chunks[&index].clone() },
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         self.remove_assembly(&key);
-        Packet::decode(&full).map(|packet| (packet, has_replay))
+        Packet::decode(&full).map(|packet| (packet, has_replay, repair))
     }
 
     fn evict_quietest(&mut self, except: Option<AssemblyKey>) -> Option<()> {
@@ -288,6 +344,19 @@ impl FragmentAssembler {
             self.buffered_chunks -= assembly.chunks.len();
             self.buffered_bytes -= assembly.bytes;
         }
+    }
+
+    /// IDs held for public file repair, ordered by most recent assembly progress.
+    pub fn held_file_piece_ids<'a>(&'a self, streams: Option<&[[u8; 8]]>) -> impl Iterator<Item = [u8; 16]> + use<'a> {
+        let mut active: Vec<_> = self
+            .assemblies
+            .iter()
+            .filter(|((_, stream), entry)| {
+                !entry.file_piece_ids.is_empty() && streams.is_none_or(|ids| ids.contains(stream))
+            })
+            .collect();
+        active.sort_unstable_by_key(|(key, entry)| (std::cmp::Reverse(entry.seen), **key));
+        active.into_iter().flat_map(|(_, entry)| entry.file_piece_ids.iter().copied())
     }
 
     /// Whether the live assembly can reuse this cached piece.

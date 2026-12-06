@@ -280,6 +280,7 @@ fn holds_broadcast_fragments_within_budget() {
     directed.payload[0] ^= 1;
     holder.remember_public(&directed);
     assert_eq!(holder.sync_stats().held_fragments, pieces.len(), "deduped, broadcast only");
+
     let now = now_millis();
     for i in 0..(FRAGMENT_CAP as u64 + 5) {
         let mut piece = pieces[0].clone();
@@ -469,11 +470,11 @@ fn fragment_filter_covers_every_retained_piece_and_excludes_unrelated_streams() 
         cache.seen(&packet, now);
         retained.push(packet);
     }
-    let all = cache.ask_fragments(now, None, |_| true);
+    let all = cache.ask_fragments(now, None, std::iter::empty(), |_| true);
     let have = Membership::new(all.p, all.m, &all.data);
     assert!(retained.iter().all(|p| have.might_contain(&gcs::packet_id(p))));
     assert!(all.data.len() <= 1024);
-    let targeted = cache.ask_fragments(now, Some(vec![[1; 8]]), |_| true);
+    let targeted = cache.ask_fragments(now, Some(vec![[1; 8]]), std::iter::empty(), |_| true);
     let have = Membership::new(targeted.p, targeted.m, &targeted.data);
     assert!(retained[..256].iter().all(|p| have.might_contain(&gcs::packet_id(p))));
     assert_eq!(targeted.fragment_ids, Some(vec![[1; 8]]));
@@ -514,7 +515,7 @@ fn a_full_fragment_filter_does_not_hide_older_missing_pieces() {
     for index in 0..=cap {
         receiver.seen(&piece((index as u64).to_be_bytes(), now), now);
     }
-    let ask = receiver.ask_fragments(now, None, |_| true);
+    let ask = receiver.ask_fragments(now, None, std::iter::empty(), |_| true);
     assert!(ask.since.is_none());
     // A probabilistic membership filter may false-positive, but the time
     // cursor must never categorically suppress every older missing piece.
@@ -549,7 +550,7 @@ fn an_unusable_fragment_piece_is_neither_cached_nor_answered() {
         cache.seen(&packet, now);
     }
     assert!(cache.fragments.is_empty(), "an unusable piece never occupies cache capacity");
-    let ask = cache.ask_fragments(now, None, |_| true);
+    let ask = cache.ask_fragments(now, None, std::iter::empty(), |_| true);
     assert!(ask.data.is_empty(), "the filter must not cover unusable pieces");
     let req = RequestSync { types: Some(fragment_types()), ..RequestSync::empty_ask() };
     assert!(cache.answer(&req, now).is_empty());
@@ -600,6 +601,206 @@ fn a_capped_fragment_reply_holds_usable_pieces_only() {
         reply.iter().any(|p| p.payload == missing.payload),
         "the usable missing piece is not starved behind the reply cap"
     );
+}
+
+#[test]
+fn public_file_repair_is_cached_only_after_sender_verification() {
+    use witchat_protocol::{split_packet, FilePacket};
+
+    let mut holder = MeshRouter::new_public_with_files(Identity::generate("holder"));
+    let sender = MeshRouter::new_public_with_files(Identity::generate("sender"));
+    let file = FilePacket {
+        name: Some("note.bin".into()),
+        mime: Some("application/octet-stream".into()),
+        content: (0..1024).map(|i| (i % 251) as u8).collect(),
+    };
+    let packet = sender.build_public_file(&file).unwrap();
+    // A relayed stream no longer carries the builder's default TTL, so the
+    // cached identity has to come from the stream itself, not a default.
+    let mut packet = packet;
+    packet.ttl = 5;
+    assert!(witchat_crypto::sign_packet(&mut packet, sender.identity.signing_key()));
+    let fragments = split_packet(&packet, Some(180)).unwrap();
+    assert!(fragments.len() > 1);
+    for fragment in &fragments {
+        assert!(holder.ingest_packet(fragment.clone()).public_file.is_none());
+    }
+    assert_eq!(holder.sync_stats().held_fragments, 0);
+    holder.ingest_packet(sender.build_announce().unwrap());
+    let accepted =
+        fragments.iter().filter(|fragment| holder.ingest_packet((**fragment).clone()).public_file.is_some()).count();
+    assert_eq!(accepted, 1);
+    assert_eq!(holder.sync_stats().held_fragments, fragments.len());
+    // Each cached piece keeps the original stream's signed envelope —
+    // sender, recipient, timestamp and TTL — so a served repair replay is
+    // indistinguishable from the stream it rebuilds.
+    let (stream_sender, stream_recipient, stream_timestamp, stream_ttl) =
+        (packet.sender_id, packet.recipient_id, packet.timestamp, packet.ttl);
+    let cached: Vec<&Packet> = holder.gossip.fragments.iter().map(|(_, piece)| piece).collect();
+    assert_eq!(cached.len(), fragments.len());
+    for piece in cached {
+        assert_eq!(piece.sender_id, stream_sender);
+        assert_eq!(piece.recipient_id, stream_recipient);
+        assert_eq!(piece.timestamp, stream_timestamp);
+        assert_eq!(piece.ttl, stream_ttl);
+    }
+    for fragment in fragments {
+        assert!(holder.ingest_packet(fragment).public_file.is_none());
+    }
+}
+
+#[test]
+fn a_public_file_repair_advances_across_bounded_replies() {
+    use witchat_protocol::{split_packet, FilePacket};
+
+    let sender = MeshRouter::new_public_with_files(Identity::generate("sender"));
+    let mut holder = MeshRouter::new_public_with_files(Identity::generate("holder"));
+    let mut receiver = MeshRouter::new_public_with_files(Identity::generate("receiver"));
+    for router in [&mut holder, &mut receiver] {
+        router.ingest_packet(sender.build_announce().unwrap());
+    }
+    let file = FilePacket {
+        name: Some("note.bin".into()),
+        mime: Some("application/octet-stream".into()),
+        content: noise(4096).into_bytes(),
+    };
+    let packet = sender.build_public_file(&file).unwrap();
+    let pieces = split_packet(&packet, Some(64)).unwrap();
+    assert!(pieces.len() > FRAGMENTS_PER_ANSWER, "the file must span more than one reply");
+    let id = Fragment::decode(&pieces[0].payload).unwrap().id;
+    let count = pieces.len();
+    for piece in pieces {
+        holder.ingest_packet(piece);
+    }
+    assert_eq!(holder.sync_stats().held_fragments, count);
+
+    let now = now_millis();
+    let first_ask = receiver.fragment_request(now, Some(vec![id]));
+    let first = holder.gossip.answer(&first_ask, now);
+    assert_eq!(first.len(), FRAGMENTS_PER_ANSWER);
+    for piece in &first {
+        assert!(receiver.ingest_packet(piece.clone()).public_file.is_none());
+    }
+    assert_eq!(receiver.sync_stats().held_fragments, 0, "unverified pieces stay out of the reply cache");
+    let next_ask = receiver.fragment_request(now, Some(vec![id]));
+    let next = holder.gossip.answer(&next_ask, now);
+    assert!((1..=FRAGMENTS_PER_ANSWER).contains(&next.len()));
+    assert!(next.iter().all(|piece| !first.contains(piece)));
+
+    receiver.assembler.gc(Duration::ZERO);
+    let retry = receiver.fragment_request(now, Some(vec![id]));
+    assert_eq!(holder.gossip.answer(&retry, now), first, "expired pieces are requested again");
+}
+
+#[test]
+fn public_file_retry_survives_unknown_sender_without_fragments() {
+    let mut holder = MeshRouter::new_public_with_files(Identity::generate("holder"));
+    let sender = MeshRouter::new_public_with_files(Identity::generate("sender"));
+    let file = witchat_protocol::FilePacket {
+        name: Some("note.bin".into()),
+        mime: Some("application/octet-stream".into()),
+        content: vec![1, 2, 3],
+    };
+    let packet = sender.build_public_file(&file).unwrap();
+    assert!(holder.ingest_packet(packet.clone()).public_file.is_none());
+    holder.ingest_packet(sender.build_announce().unwrap());
+    assert!(holder.ingest_packet(packet.clone()).public_file.is_some());
+    assert!(holder.ingest_packet(packet).public_file.is_none());
+}
+
+#[test]
+fn public_file_completed_by_repair_is_delivered_without_relay() {
+    use witchat_protocol::{split_packet, FilePacket};
+
+    let sender = MeshRouter::new_public_with_files(Identity::generate("sender"));
+    let file = FilePacket {
+        name: Some("note.bin".into()),
+        mime: Some("application/octet-stream".into()),
+        content: (0..1024).map(|i| (i % 251) as u8).collect(),
+    };
+    let fragments = split_packet(&sender.build_public_file(&file).unwrap(), Some(180)).unwrap();
+    assert!(fragments.len() > 1);
+
+    for repaired in [false, true] {
+        let mut receiver = MeshRouter::new_public_with_files(Identity::generate("receiver"));
+        receiver.ingest_packet(sender.build_announce().unwrap());
+        let mut fragments = fragments.clone();
+        if repaired {
+            let piece = fragments.last_mut().unwrap();
+            piece.ttl = 0;
+            piece.is_rsr = true;
+        }
+        let mut delivered = fragments.into_iter().filter_map(|piece| {
+            let out = receiver.ingest_packet(piece);
+            out.public_file.map(|evidence| (evidence, out.relay, out.events))
+        });
+        let (evidence, relay, events) = delivered.next().expect("file delivered");
+        assert_eq!(evidence.gossip, repaired);
+        assert_eq!(relay.is_some(), !repaired);
+        assert!(matches!(&events[..], [crate::MeshEvent::FileReceived(received)] if received.content == file.content));
+        assert!(delivered.next().is_none());
+    }
+}
+
+#[test]
+fn a_signed_directed_file_is_outside_public_mesh_scope() {
+    let sender = MeshRouter::new_public_with_files(Identity::generate("sender"));
+    let mut receiver = MeshRouter::new_public_with_files(Identity::generate("receiver"));
+    receiver.ingest_packet(sender.build_announce().unwrap());
+    let file = witchat_protocol::FilePacket {
+        name: Some("note.bin".into()),
+        mime: Some("application/octet-stream".into()),
+        content: vec![1, 2, 3],
+    };
+    let mut packet = sender.build_public_file(&file).unwrap();
+    packet.recipient_id = Some(receiver.identity.sender_id());
+    assert!(witchat_crypto::sign_packet(&mut packet, sender.identity.signing_key()));
+    let out = receiver.ingest_packet(packet.clone());
+    assert!(out.public_file.is_none() && out.events.is_empty() && out.relay.is_none());
+
+    packet.recipient_id = Some([0xff; 8]);
+    assert!(witchat_crypto::sign_packet(&mut packet, sender.identity.signing_key()));
+    assert!(receiver.ingest_packet(packet).public_file.is_some());
+}
+
+#[test]
+fn a_files_off_router_counts_file_traffic_as_drops_and_caches_none() {
+    use witchat_protocol::{split_packet, FilePacket};
+
+    let sender = MeshRouter::new_public_with_files(Identity::generate("sender"));
+    let mut receiver = MeshRouter::new_public(Identity::generate("receiver"));
+    let file = FilePacket {
+        name: Some("note.bin".into()),
+        mime: Some("application/octet-stream".into()),
+        content: (0..1024).map(|i| (i % 251) as u8).collect(),
+    };
+    let packet = sender.build_public_file(&file).unwrap();
+    let fragment = split_packet(&packet, Some(180)).unwrap().remove(0);
+    for refused in [packet, fragment] {
+        let out = receiver.ingest_packet(refused);
+        assert!(out.public_file.is_none() && out.relay.is_none() && out.events.is_empty() && out.outbox.is_empty());
+    }
+    let stats = receiver.stats();
+    assert_eq!(receiver.sync_stats().held_fragments, 0, "no cache entry for the refused fragment");
+    assert_eq!(receiver.sync_stats().held_messages, 0, "no cache entry for the refused packet");
+    assert_eq!(stats.drops.get("outside public mesh scope"), Some(&2), "both refusals count a drop");
+}
+
+#[test]
+fn a_files_on_router_serves_file_traffic() {
+    use witchat_protocol::FilePacket;
+
+    let sender = MeshRouter::new_public_with_files(Identity::generate("sender"));
+    let mut receiver = MeshRouter::new_public_with_files(Identity::generate("receiver"));
+    receiver.ingest_packet(sender.build_announce().unwrap());
+    let file = FilePacket {
+        name: Some("note.bin".into()),
+        mime: Some("application/octet-stream".into()),
+        content: vec![1, 2, 3],
+    };
+    let packet = sender.build_public_file(&file).unwrap();
+    let out = receiver.ingest_packet(packet);
+    assert!(out.public_file.is_some(), "the same traffic is in scope once files are on");
 }
 
 #[test]

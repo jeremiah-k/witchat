@@ -32,8 +32,7 @@ const BUNDLE_MAX_AGE_MS: u64 = 24 * 60 * 60 * 1000;
 const ASK_BUNDLES_EVERY: Duration = Duration::from_secs(60);
 /// iOS `fragmentCapacity`, `maxFragmentBytes`, `fragmentSyncIntervalSeconds`.
 const FRAGMENT_CAP: usize = 600;
-/// Cap on fragment packets in one sync reply, so a repair burst cannot
-/// exceed the bounded outbound queue and drop its own tail.
+/// Limit the work one repair request adds to the outbound queue.
 const FRAGMENTS_PER_ANSWER: usize = 32;
 const FRAGMENT_BYTES: usize = 1024 * 1024;
 const ASK_FRAGMENTS_EVERY: Duration = Duration::from_secs(30);
@@ -197,6 +196,7 @@ impl Gossip {
         &mut self,
         now_ms: u64,
         ids: Option<Vec<[u8; 8]>>,
+        held_file_pieces: impl Iterator<Item = [u8; 16]>,
         usable: impl Fn(&Packet) -> bool,
     ) -> RequestSync {
         self.prune(now_ms);
@@ -212,7 +212,20 @@ impl Gossip {
             })
             .collect();
         held.sort_by_key(|p| (std::cmp::Reverse(p.timestamp), gcs::packet_id(p)));
-        RequestSync { fragment_ids: ids, ..request_with_budget(&held, fragment_types(), false, 1024) }
+        // Include in-progress file pieces directly from the assembler. They
+        // stay out of the reply cache until the complete file is verified.
+        const BUDGET: usize = 1024;
+        let cap = gcs::estimate_max_elements(BUDGET, gcs::derive_p(GCS_FPR));
+        let held_ids: Vec<_> = held_file_pieces.chain(held.into_iter().map(gcs::packet_id)).take(cap).collect();
+        let filter = gcs::build(&held_ids, BUDGET, GCS_FPR);
+        RequestSync {
+            p: filter.p,
+            m: filter.m,
+            data: filter.data,
+            types: Some(fragment_types()),
+            since: None,
+            fragment_ids: ids,
+        }
     }
 
     fn may_answer(&mut self, peer: &str, now: Instant) -> bool {
@@ -282,10 +295,8 @@ impl Gossip {
             };
             let mut held: Vec<&Packet> =
                 self.fragments.iter().map(|(_, p)| p).filter(|p| wanted(p) && Self::usable_fragment(p)).collect();
-            // A repair reply must fit the bounded outbound queue. Prefer
-            // the newest pieces; a requester that still misses older ones
-            // asks again, and its filter advances as pieces land, so no
-            // missing piece is starved by a reply the queue would drop.
+            // Prefer newer pieces. As pieces arrive, the requester's filter
+            // can exclude them so later replies can serve older pieces.
             held.sort_by_key(|p| (std::cmp::Reverse(p.timestamp), gcs::packet_id(p)));
             held.retain(|p| !have.might_contain(&gcs::packet_id(p)));
             out.extend(held.into_iter().take(FRAGMENTS_PER_ANSWER).cloned());
@@ -301,17 +312,10 @@ impl Gossip {
 /// A request whose filter holds as many of `newest_first` as fit; with
 /// `cursor`, `since` tells the peer to skip anything older than what fit.
 fn request(newest_first: &[&Packet], types: u64, cursor: bool) -> RequestSync {
-    request_with_budget(newest_first, types, cursor, GCS_MAX_BYTES)
-}
-
-// The protocol accepts a 1024-byte filter. At P=7 this covers all 600
-// retained fragments, so a capped repair reply cannot be filled by a
-// deterministic omitted tail of already-held pieces.
-fn request_with_budget(newest_first: &[&Packet], types: u64, cursor: bool, budget: usize) -> RequestSync {
-    let cap = gcs::estimate_max_elements(budget, gcs::derive_p(GCS_FPR));
+    let cap = gcs::estimate_max_elements(GCS_MAX_BYTES, gcs::derive_p(GCS_FPR));
     let included: Vec<&Packet> = newest_first.iter().take(cap).copied().collect();
     let ids: Vec<[u8; 16]> = included.iter().map(|p| gcs::packet_id(p)).collect();
-    let filter = gcs::build(&ids, budget, GCS_FPR);
+    let filter = gcs::build(&ids, GCS_MAX_BYTES, GCS_FPR);
     let since = (cursor && filter.included > 0 && filter.included < newest_first.len())
         .then(|| included[filter.included - 1].timestamp);
     RequestSync { p: filter.p, m: filter.m, data: filter.data, types: Some(types), since, fragment_ids: None }
@@ -405,7 +409,8 @@ impl MeshRouter {
 
     fn fragment_request(&mut self, now_ms: u64, ids: Option<Vec<[u8; 8]>>) -> RequestSync {
         self.assembler.gc(FRAGMENT_LIFETIME);
-        self.gossip.ask_fragments(now_ms, ids, |packet| {
+        let held_file_pieces = self.assembler.held_file_piece_ids(ids.as_deref());
+        self.gossip.ask_fragments(now_ms, ids, held_file_pieces, |packet| {
             Fragment::decode(&packet.payload).is_some_and(|fragment| {
                 self.assembler.holds_from(packet.sender_id, &fragment)
                     || self.completed_streams.contains(&(packet.sender_id, fragment.id))

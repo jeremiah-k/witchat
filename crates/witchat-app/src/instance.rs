@@ -1,8 +1,8 @@
 //! One Bluetooth-using witchat per user. Two would publish the same GATT
 //! service and connect to the same phones; Windows then answers both with
-//! "access denied" and links drop. The window app, `--relay` and `--scan`
-//! claim this lock in the folder every profile shares. A second window app
-//! asks the first to show itself instead of starting.
+//! "access denied" and links drop. The window app, `--relay`, `--scan`, and
+//! `--headless-mesh` claim the lock in the directory shared by all profiles.
+//! A second window app asks the first to show itself instead of starting.
 
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io;
@@ -74,6 +74,7 @@ pub fn describe(owner: &str) -> &'static str {
     match owner {
         "gui" => "the witchat window (it may be hidden in the notification area)",
         "relay" => "a headless relay (witchat --relay)",
+        "headless" => "a supervised mesh node (witchat --headless-mesh)",
         "scan" => "witchat --scan in a terminal",
         _ => "another copy of witchat",
     }

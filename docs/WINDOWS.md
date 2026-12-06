@@ -20,13 +20,19 @@ The central reassembles incoming notifications that carry part of a packet.
 A notification header declaring more payload than the decoder could accept
 resets the reassembly immediately.
 Witchat plans around the subscriber's current capacity and rechecks it before
-the write. Use `--no-advertise` to qualify the central path by itself.
+the write. For phone qualification, use `--no-advertise` for the central
+path. With advertising enabled, a `sent_local` result listing an `in:` writer
+in its common `links` field confirms local handoff of every frame on that
+writer. A `partial` result's `links_per_frame` does not establish this.
+
 A peripheral start that fails after Windows accepted its advertising request
 attempts to stop that request. Release stays unconfirmed if native stop
 or its status cannot be confirmed.
+
 A stale outbound central GATT object retires the whole writer generation;
 a replacement must connect, discover and subscribe again. An inbound peripheral
-notifier may recover with a new generation from a still-live subscription. A timed-out native operation does not
+notifier may recover with a new generation from a still-live subscription.
+A timed-out native operation does not
 establish that Windows cancelled it. An incomplete shutdown census preserves
 previously recorded connection evidence. Advertising release requires a `Stopped` status readback, not only a successful stop request. The stop is requested independently of subscriber enumeration; an uncompleted native operation keeps the release unconfirmed. If a partial census has to replace a
 damaged connection record, it first archives the damaged bytes as
@@ -60,7 +66,7 @@ If `cargo.exe` is missing, install [rustup](https://rustup.rs) plus [MSVC Build 
 
 ## Unsigned download: SmartScreen and Defender
 
-`witchat.exe` is not code-signed yet. A Release download warns in the order in [README.md](../README.md#first-run-the-warnings): the browser may call the zip uncommon, SmartScreen says the publisher is unknown, and Defender may block a folder on the Desktop or in OneDrive. Check the hash before you allow it. `Get-FileHash witchat.exe` must print the hash in `witchat.exe.sha256` next to the exe. `SHA256SUMS.txt` on the Release page is the hash of the zip, not of the exe.
+`witchat.exe` is unsigned. See [first-run Windows warnings](../README.md#first-run-windows-warnings) for the browser, SmartScreen, and Defender prompts. Check the hash before running it. `Get-FileHash witchat.exe` must print the hash in `witchat.exe.sha256` next to the exe. `SHA256SUMS.txt` on the release page records the archive hash.
 
 - **SmartScreen** ("Windows protected your PC") on first start: click **More info**, check that the file is `witchat.exe`, then **Run anyway**. Windows remembers the choice for that file.
 - **Defender** "Access is denied" or "Risky action blocked": see below.

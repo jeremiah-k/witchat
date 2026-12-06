@@ -143,34 +143,7 @@ impl App {
 
     /// Upload progress, or the DM delivery mark, for our own lines.
     fn status_spans(&self, line: &witchat_core::ChatLine) -> Vec<Span<'static, Message>> {
-        let mut spans = Vec::new();
-        let sending = if line.is_self { self.inbox.sending(&line.id) } else { None };
-        let received = line.is_self
-            && line.is_private
-            && matches!(self.inbox.delivery(&line.id), Some(Delivery::Delivered | Delivery::Read));
-        if received {
-            // A positive receipt outranks an uncertain handoff: the file
-            // reached the recipient, whatever the native handoff reported.
-        } else if let Some(uncertain) = self.inbox.transfer_failed(&line.id).filter(|_| line.is_self) {
-            let mark = if uncertain { " ! handoff unconfirmed" } else { " ! no handoff" };
-            spans.push(span(mark).color(theme::ALERT).size(11));
-        } else if let Some(percent) = sending.filter(|p| *p < 100) {
-            spans.push(span(format!(" sending {percent}%")).color(theme::GRAY).size(11));
-        } else if line.is_self && !line.is_private && sending == Some(100) {
-            spans.push(span(" handed off").color(theme::GREEN_DIM).size(11));
-        } else if line.is_self && line.is_private {
-            let (mark, color) = match self.inbox.delivery(&line.id) {
-                Some(Delivery::Read) => (" ✓✓", theme::GREEN),
-                Some(Delivery::Delivered) => (" ✓", theme::GREEN_DIM),
-                Some(Delivery::Failed) => (" ! not delivered", theme::ALERT),
-                Some(Delivery::Queued) => (" · queued until they're back", theme::GRAY),
-                Some(Delivery::Couriered { forward_secret: true }) => (" · with couriers, forward secret", theme::GRAY),
-                Some(Delivery::Couriered { forward_secret: false }) => (" · with couriers", theme::GRAY),
-                None => (" ·", theme::GRAY),
-            };
-            spans.push(span(mark).color(color).size(11).font(SYMBOL));
-        }
-        spans
+        status_spans(&self.inbox, line)
     }
 
     pub(super) fn composer(&self) -> Element<'_, Message> {
@@ -385,6 +358,45 @@ fn rich(spans: Vec<Span<'static, Message>>) -> text::Rich<'static, Message, iced
     rich_text(spans).wrapping(text::Wrapping::WordOrGlyph)
 }
 
+/// Upload progress, or the DM delivery mark, for our own lines.
+fn status_spans(inbox: &crate::inbox::Inbox, line: &witchat_core::ChatLine) -> Vec<Span<'static, Message>> {
+    let mut spans = Vec::new();
+    let sending = if line.is_self { inbox.sending(&line.id) } else { None };
+    let state = if line.is_self && line.is_private { inbox.delivery(&line.id) } else { None };
+    // A positive receipt outranks an uncertain handoff and any remaining
+    // progress: the file reached the recipient, whatever the native
+    // handoff reported, so only the delivery mark is shown.
+    let received = matches!(state, Some(Delivery::Delivered | Delivery::Read));
+    if !received {
+        if let Some(uncertain) = inbox.transfer_failed(&line.id).filter(|_| line.is_self) {
+            let mark = if uncertain { " ! handoff unconfirmed" } else { " ! no handoff" };
+            spans.push(span(mark).color(theme::ALERT).size(11));
+            return spans;
+        }
+        if let Some(percent) = sending.filter(|p| *p < 100) {
+            spans.push(span(format!(" sending {percent}%")).color(theme::GRAY).size(11));
+            return spans;
+        }
+        if line.is_self && !line.is_private && sending == Some(100) {
+            spans.push(span(" handed off").color(theme::GREEN_DIM).size(11));
+            return spans;
+        }
+    }
+    if line.is_self && line.is_private {
+        let (mark, color) = match state {
+            Some(Delivery::Read) => (" ✓✓", theme::GREEN),
+            Some(Delivery::Delivered) => (" ✓", theme::GREEN_DIM),
+            Some(Delivery::Failed) => (" ! not delivered", theme::ALERT),
+            Some(Delivery::Queued) => (" · queued until they're back", theme::GRAY),
+            Some(Delivery::Couriered { forward_secret: true }) => (" · with couriers, forward secret", theme::GRAY),
+            Some(Delivery::Couriered { forward_secret: false }) => (" · with couriers", theme::GRAY),
+            None => (" ·", theme::GRAY),
+        };
+        spans.push(span(mark).color(color).size(11).font(SYMBOL));
+    }
+    spans
+}
+
 fn local_day(ms: u64) -> Option<NaiveDate> {
     (ms > 0)
         .then(|| chrono::DateTime::from_timestamp_millis(ms as i64))
@@ -444,5 +456,38 @@ mod tests {
         let stamps = [noon(yesterday), noon(yesterday), noon(today), noon(today), 0];
         assert_eq!(day_breaks(&stamps, today), [Some(yesterday), None, Some(today), None, None]);
         assert_eq!(day_breaks(&[noon(today)], today), [None], "a fresh session shows no label");
+    }
+
+    fn self_private_line(id: &str) -> witchat_core::ChatLine {
+        witchat_core::ChatLine {
+            id: id.into(),
+            from: "me".into(),
+            peer_id: Some(witchat_protocol::PeerId::from_hex("0011223344556677")),
+            content: "photo".into(),
+            timestamp_ms: 1,
+            is_self: true,
+            is_private: true,
+        }
+    }
+
+    fn span_texts(inbox: &crate::inbox::Inbox, id: &str) -> Vec<String> {
+        status_spans(inbox, &self_private_line(id)).iter().map(|s| s.text.to_string()).collect()
+    }
+
+    #[test]
+    fn a_positive_receipt_shows_the_delivery_mark_not_the_handoff_failure() {
+        let mut inbox = crate::inbox::Inbox::default();
+        inbox.set_transfer_failed("m".into(), true);
+        inbox.set_delivery("m".into(), Delivery::Delivered);
+        assert_eq!(span_texts(&inbox, "m"), [" ✓"], "the receipt outranks the uncertain handoff");
+        inbox.set_delivery("m".into(), Delivery::Read);
+        assert_eq!(span_texts(&inbox, "m"), [" ✓✓"]);
+    }
+
+    #[test]
+    fn without_a_receipt_the_handoff_failure_is_shown() {
+        let mut inbox = crate::inbox::Inbox::default();
+        inbox.set_transfer_failed("m".into(), true);
+        assert_eq!(span_texts(&inbox, "m"), [" ! handoff unconfirmed"]);
     }
 }

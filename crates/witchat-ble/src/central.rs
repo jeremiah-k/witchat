@@ -787,10 +787,11 @@ impl BleCentral {
                 if !self.backoff.lock().await.ready(&id, Instant::now()) {
                     continue;
                 }
-                let nlinks = self.links.lock().await.len();
-                let nfly = self.inflight.lock().await.len();
-                if nlinks >= MAX_LINKS || nfly >= MAX_INFLIGHT || nlinks + nfly >= MAX_LINKS {
-                    continue;
+                {
+                    let links = self.links.lock().await;
+                    if !outbound_attach_fits(links.keys(), self.inflight.lock().await.len()) {
+                        continue;
+                    }
                 }
                 let props = p.properties().await.ok().flatten();
                 let name = props.as_ref().and_then(|pr| pr.local_name.clone()).unwrap_or_else(|| id.clone());
@@ -1890,6 +1891,15 @@ fn duplicate_is_current(links: &HashMap<String, Link>, old: &LinkKey, replacemen
             .is_some_and(|link| link.generation == replacement.generation && !link.tx.is_closed())
 }
 
+/// Whether one more outbound attachment fits the budget. Only outbound
+/// links consume it: inbound links are the phone's own connections to our
+/// server and keep their own worker limits (the BlueZ notification cap,
+/// the Windows notifier cap). In-flight attempts reserve their slot.
+fn outbound_attach_fits<'a>(link_ids: impl IntoIterator<Item = &'a String>, inflight: usize) -> bool {
+    let outbound = link_ids.into_iter().filter(|id| !id.starts_with("in:")).count();
+    outbound < MAX_LINKS && inflight < MAX_INFLIGHT && outbound + inflight < MAX_LINKS
+}
+
 fn take_silent(links: &mut HashMap<String, Link>) -> Vec<(String, Duration)> {
     let found: Vec<(String, Duration)> = links
         .iter()
@@ -2010,6 +2020,29 @@ mod tests {
         .await;
         assert!(!owner, "a definitive rejection registered no owner");
         assert_eq!(verdict.err().as_deref(), Some("Resource temporarily unavailable"));
+    }
+
+    #[test]
+    fn inbound_links_do_not_consume_the_outbound_attach_budget() {
+        let inbound: Vec<String> = (0..MAX_LINKS).map(|n| format!("in:AA:BB:CC:DD:EE:{n:02X}")).collect();
+        assert!(outbound_attach_fits(inbound.iter(), 0), "inbound sockets keep their own worker limits");
+        let mut one_outbound_free = inbound.clone();
+        one_outbound_free.push("AA:BB:CC:DD:EE:FF".into());
+        assert!(outbound_attach_fits(one_outbound_free.iter(), 0));
+        let mut budget_exhausted: Vec<String> = (0..MAX_LINKS - 1).map(|n| format!("AA:BB:CC:DD:EE:{n:02X}")).collect();
+        budget_exhausted.push("in:AA:BB:CC:DD:EE:FF".into());
+        assert!(
+            !outbound_attach_fits(budget_exhausted.iter(), 1),
+            "outbound links plus in-flight attempts consume the budget"
+        );
+        assert!(
+            outbound_attach_fits(budget_exhausted.iter(), 0),
+            "the inbound link sharing the address consumes nothing"
+        );
+        let full: Vec<String> = (0..MAX_LINKS).map(|n| format!("AA:BB:CC:DD:EE:{n:02X}")).collect();
+        assert!(!outbound_attach_fits(full.iter(), 0));
+        let single = vec!["AA:BB:CC:DD:EE:FF".to_string()];
+        assert!(!outbound_attach_fits(single.iter(), MAX_INFLIGHT), "in-flight attempts keep their own cap");
     }
 
     #[cfg(any(windows, test))]

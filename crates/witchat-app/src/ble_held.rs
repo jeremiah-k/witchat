@@ -116,8 +116,20 @@ fn save_report_to(path: &Path, report: &witchat_ble::ShutdownReport) -> std::io:
     let conclusive = !report.os_held_links.is_empty()
         || !report.os_disconnected_links.is_empty()
         || !report.os_unknown_links.is_empty();
-    let mut phones = match load_from(path) {
-        Ok(phones) => phones,
+    let mut phones = match load_record(path) {
+        Ok((phones, truncated)) => {
+            if truncated {
+                // A legacy direct write stopped mid-address: the readable
+                // subset hides that line, so archive the record before
+                // replacing it. Without conclusive observations this run
+                // cannot say anything about the record, so it stays.
+                if !conclusive {
+                    return Ok(());
+                }
+                archive_damaged(path, &fs::read(path)?)?;
+            }
+            phones
+        }
         Err(err) if err.kind() == std::io::ErrorKind::InvalidData => {
             // Preserve the damaged evidence before replacing the active
             // record. The fixed-name archive doubles as an incompleteness
@@ -126,17 +138,7 @@ fn save_report_to(path: &Path, report: &witchat_ble::ShutdownReport) -> std::io:
                 return Ok(());
             }
             let damaged = fs::read(path)?;
-            let archive = damaged_archive_path(path);
-            let mut file = match fs::OpenOptions::new().write(true).create_new(true).open(&archive) {
-                Ok(file) => file,
-                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(path.with_extension(format!("damaged-{}", uuid::Uuid::new_v4())))?,
-                Err(err) => return Err(err),
-            };
-            file.write_all(&damaged)?;
-            file.sync_all()?;
+            archive_damaged(path, &damaged)?;
             readable_addresses(&damaged)
         }
         Err(err) => return Err(err),
@@ -149,12 +151,61 @@ fn save_report_to(path: &Path, report: &witchat_ble::ShutdownReport) -> std::io:
     save_to(path, &phones)
 }
 
+/// Archive the damaged record before the active file is replaced, under the
+/// fixed sibling name so later censuses can find them. Only the archive
+/// this attempt created is dropped when writing or syncing fails: it was
+/// opened with `create_new`, so removing it cannot touch an older archive.
+fn archive_damaged(path: &Path, damaged: &[u8]) -> std::io::Result<()> {
+    let mut archive_path = damaged_archive_path(path);
+    let opened = fs::OpenOptions::new().write(true).create_new(true).open(&archive_path);
+    let mut file = match opened {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            archive_path = path.with_extension(format!("damaged-{}", uuid::Uuid::new_v4()));
+            fs::OpenOptions::new().write(true).create_new(true).open(&archive_path)?
+        }
+        Err(err) => return Err(err),
+    };
+    let written = file.write_all(damaged).and_then(|_| file.sync_all());
+    if let Err(err) = written {
+        let _ = fs::remove_file(&archive_path);
+        return Err(err);
+    }
+    Ok(())
+}
+
 /// An address the OS census can query: six colon-separated two-digit hex octets.
 fn is_readable_address(line: &str) -> bool {
     let mut octets = line.split(':');
     (0..6)
         .all(|_| octets.next().is_some_and(|part| part.len() == 2 && part.bytes().all(|byte| byte.is_ascii_hexdigit())))
         && octets.next().is_none()
+}
+
+/// A legacy direct write that stopped mid-address: colon-separated hex
+/// octet prefixes, fewer than six octets or a partial last octet. That
+/// tail is evidence the census must not silently drop, while unrelated
+/// text (no hex-octet shape at all) keeps today's behavior.
+fn is_truncated_address(line: &str) -> bool {
+    let parts: Vec<&str> = line.split(':').collect();
+    let shaped = !parts.is_empty()
+        && parts.iter().all(|part| (1..=2).contains(&part.len()) && part.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    shaped && (parts.len() < 6 || parts.last().is_some_and(|last| last.len() < 2))
+}
+
+/// The readable addresses in a record, plus whether the record holds a
+/// truncated address-shaped tail.
+fn parse_record(text: &str) -> (Vec<String>, bool) {
+    let mut phones = Vec::new();
+    let mut truncated = false;
+    for line in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
+        if is_readable_address(line) {
+            phones.push(line.to_string());
+        } else if is_truncated_address(line) {
+            truncated = true;
+        }
+    }
+    (phones, truncated)
 }
 
 fn readable_addresses(bytes: &[u8]) -> Vec<String> {
@@ -167,18 +218,12 @@ fn readable_addresses(bytes: &[u8]) -> Vec<String> {
         .collect()
 }
 
-/// The peers a record offers the census: well-formed addresses only. Any
-/// other text is not a peer — the OS would answer unknown for it on every
-/// census, so admitting it would keep the held-link evidence incomplete
-/// forever while the record keeps reseeding it.
-fn parse_addresses(text: &str) -> Vec<String> {
-    text.lines().map(str::trim).filter(|l| !l.is_empty() && is_readable_address(l)).map(str::to_string).collect()
-}
-
-fn load_from(path: &Path) -> std::io::Result<Vec<String>> {
+/// The readable addresses in the record at `path`, plus whether the record
+/// carries damage its readable subset hides (a truncated address tail).
+fn load_record(path: &Path) -> std::io::Result<(Vec<String>, bool)> {
     match fs::read_to_string(path) {
-        Ok(text) => Ok(parse_addresses(&text)),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Ok(text) => Ok(parse_record(&text)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok((Vec::new(), false)),
         Err(err) => Err(err),
     }
 }
@@ -195,7 +240,10 @@ fn load_candidates(path: &Path) -> std::io::Result<(Vec<String>, bool)> {
         Err(err) => return Err(err),
     };
     match String::from_utf8(bytes) {
-        Ok(text) => Ok((parse_addresses(&text), archived)),
+        Ok(text) => {
+            let (phones, truncated) = parse_record(&text);
+            Ok((phones, truncated || archived))
+        }
         Err(err) => Ok((readable_addresses(err.as_bytes()), true)),
     }
 }
@@ -277,7 +325,7 @@ mod tests {
             os_held_links_known: false,
         };
         save_report_to(&path, &report).unwrap();
-        assert_eq!(load_from(&path).unwrap(), ["11:22:33:44:55:66", "22:33:44:55:66:77", "AA:BB:CC:DD:EE:FF"]);
+        assert_eq!(load_record(&path).unwrap().0, ["11:22:33:44:55:66", "22:33:44:55:66:77", "AA:BB:CC:DD:EE:FF"]);
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -295,7 +343,7 @@ mod tests {
             os_held_links_known: false,
         };
         save_report_to(&path, &report).unwrap();
-        assert_eq!(load_from(&path).unwrap(), ["AA:BB:CC:DD:EE:FF"]);
+        assert_eq!(load_record(&path).unwrap().0, ["AA:BB:CC:DD:EE:FF"]);
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -317,7 +365,7 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), original);
         report.os_held_links.push("AA:BB:CC:DD:EE:FF".into());
         save_report_to(&path, &report).unwrap();
-        assert_eq!(load_from(&path).unwrap(), ["11:22:33:44:55:66", "AA:BB:CC:DD:EE:FF"]);
+        assert_eq!(load_record(&path).unwrap().0, ["11:22:33:44:55:66", "AA:BB:CC:DD:EE:FF"]);
         let damaged = fs::read_dir(&dir)
             .unwrap()
             .flatten()
@@ -341,7 +389,7 @@ mod tests {
             os_held_links_known: false,
         };
         save_report_to(&path, &report).unwrap();
-        assert_eq!(load_from(&path).unwrap(), ["11:22:33:44:55:66", "AA:BB:CC:DD:EE:FF"]);
+        assert_eq!(load_record(&path).unwrap().0, ["11:22:33:44:55:66", "AA:BB:CC:DD:EE:FF"]);
         // The replacement keeps the damaged bytes under the fixed archive
         // name, and the hidden line keeps later censuses incomplete even
         // though the active record itself is readable.
@@ -386,7 +434,7 @@ mod tests {
             os_held_links_known: false,
         };
         save_report_to(&path, &report).unwrap();
-        assert_eq!(load_from(&path).unwrap(), ["11:22:33:44:55:66", "22:33:44:55:66:77", "AA:BB:CC:DD:EE:FF"]);
+        assert_eq!(load_record(&path).unwrap().0, ["11:22:33:44:55:66", "22:33:44:55:66:77", "AA:BB:CC:DD:EE:FF"]);
         save_report_to(
             &path,
             &witchat_ble::ShutdownReport {
@@ -404,6 +452,42 @@ mod tests {
     }
 
     #[test]
+    fn a_truncated_address_tail_is_damage_the_record_keeps() {
+        let dir = std::env::temp_dir().join(format!("witchat-ble-held-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(FILE);
+        let original = b"11:22:33:44:55:66\n11:22:33:44:55:6";
+        fs::write(&path, original).unwrap();
+        let (phones, damaged) = load_candidates(&path).unwrap();
+        assert!(damaged, "a legacy write that stopped mid-address is damage");
+        assert_eq!(phones, ["11:22:33:44:55:66"], "the truncated tail stays out of the OS query");
+        // Replacing the record archives the tail instead of deleting it.
+        let report = witchat_ble::ShutdownReport {
+            radio_released: false,
+            os_held_links: vec!["AA:BB:CC:DD:EE:FF".into()],
+            os_disconnected_links: Vec::new(),
+            os_unknown_links: Vec::new(),
+            os_held_links_known: false,
+        };
+        save_report_to(&path, &report).unwrap();
+        assert_eq!(fs::read(damaged_archive_path(&path)).unwrap(), original);
+        assert_eq!(load_record(&path).unwrap().0, ["11:22:33:44:55:66", "AA:BB:CC:DD:EE:FF"]);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn unrelated_text_is_not_record_damage() {
+        let dir = std::env::temp_dir().join(format!("witchat-ble-held-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(FILE);
+        fs::write(&path, b"not-a-mac\n11:22:33:44:55:66:77:88\n11:22:33:44:55:66").unwrap();
+        let (phones, damaged) = load_candidates(&path).unwrap();
+        assert!(!damaged, "text without an address shape is not truncation damage");
+        assert_eq!(phones, ["11:22:33:44:55:66"]);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn unknown_observations_stay_recorded_and_out_of_the_held_set() {
         let dir = std::env::temp_dir().join(format!("witchat-ble-held-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&dir).unwrap();
@@ -417,7 +501,7 @@ mod tests {
             os_held_links_known: false,
         };
         save_report_to(&path, &report).unwrap();
-        assert_eq!(load_from(&path).unwrap(), ["11:22:33:44:55:66", "AA:BB:CC:DD:EE:FF"]);
+        assert_eq!(load_record(&path).unwrap().0, ["11:22:33:44:55:66", "AA:BB:CC:DD:EE:FF"]);
         fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -183,11 +183,19 @@ fn is_readable_address(line: &str) -> bool {
 }
 
 /// A legacy direct write that stopped mid-address: colon-separated hex
-/// octet prefixes, fewer than six octets or a partial last octet. That
-/// tail is evidence the census must not silently drop, while unrelated
-/// text (no hex-octet shape at all) keeps today's behavior.
+/// octet prefixes, fewer than six octets or a partial last octet. A stop
+/// at a colon separator leaves an empty last part behind one to five
+/// complete octets, which is the same damage. That tail is evidence the
+/// census must not silently drop, while unrelated text (no hex-octet
+/// shape at all) keeps today's behavior.
 fn is_truncated_address(line: &str) -> bool {
     let parts: Vec<&str> = line.split(':').collect();
+    let complete = |part: &str| part.len() == 2 && part.bytes().all(|byte| byte.is_ascii_hexdigit());
+    if let Some((last, prefix)) = parts.split_last() {
+        if last.is_empty() {
+            return (1..=5).contains(&prefix.len()) && prefix.iter().all(|part| complete(part));
+        }
+    }
     let shaped = !parts.is_empty()
         && parts.iter().all(|part| (1..=2).contains(&part.len()) && part.bytes().all(|byte| byte.is_ascii_hexdigit()));
     shaped && (parts.len() < 6 || parts.last().is_some_and(|last| last.len() < 2))
@@ -484,6 +492,39 @@ mod tests {
         let (phones, damaged) = load_candidates(&path).unwrap();
         assert!(!damaged, "text without an address shape is not truncation damage");
         assert_eq!(phones, ["11:22:33:44:55:66"]);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_trailing_colon_after_complete_octets_is_damage_the_record_keeps() {
+        // A legacy direct write can stop at a colon separator, leaving an
+        // empty last part: every complete-octet prefix up to five octets is
+        // a truncated address, while an empty part anywhere else, unrelated
+        // text and overlong shapes keep today's behaviour.
+        for line in ["AA:", "AA:BB:", "11:22:33:44:55:"] {
+            assert!(is_truncated_address(line), "{line}");
+        }
+        for line in ["AA::BB", "not-a-mac", "11:22:33:44:55:66:77:88", "11:22:33:44:55:66:", "A:"] {
+            assert!(!is_truncated_address(line), "{line}");
+        }
+        let dir = std::env::temp_dir().join(format!("witchat-ble-held-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(FILE);
+        let original = b"11:22:33:44:55:66\nAA:BB:";
+        fs::write(&path, original).unwrap();
+        let (phones, damaged) = load_candidates(&path).unwrap();
+        assert!(damaged, "the trailing-colon tail keeps the census incomplete");
+        assert_eq!(phones, ["11:22:33:44:55:66"], "the tail stays out of the OS query list");
+        // Replacing the record archives the tail instead of deleting it.
+        let report = witchat_ble::ShutdownReport {
+            radio_released: false,
+            os_held_links: vec!["AA:BB:CC:DD:EE:FF".into()],
+            os_disconnected_links: Vec::new(),
+            os_unknown_links: Vec::new(),
+            os_held_links_known: false,
+        };
+        save_report_to(&path, &report).unwrap();
+        assert_eq!(fs::read(damaged_archive_path(&path)).unwrap(), original);
         fs::remove_dir_all(&dir).unwrap();
     }
 

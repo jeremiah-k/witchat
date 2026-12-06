@@ -72,6 +72,11 @@ impl LinkBindings {
         Some(witchat_ble::LinkKey { id: id.to_string(), generation: self.links.get(id)?.generation? })
     }
 
+    /// Whether any live writer for `id` is in the reconciled table.
+    pub fn holds(&self, id: &str) -> bool {
+        self.links.contains_key(id)
+    }
+
     #[cfg(test)]
     pub fn down(&mut self, link: &str) {
         self.links.remove(link);
@@ -252,6 +257,23 @@ mod tests {
         let (settled, removed) = b.reconcile(&[(key("AA", 2), now + Duration::from_secs(1))]);
         assert!(settled.is_empty());
         assert!(!removed);
+    }
+
+    #[test]
+    fn a_departure_is_reported_only_when_no_writer_for_the_id_survives() {
+        let now = Instant::now();
+        let mut b = LinkBindings::default();
+        let key = |id: &str, generation| witchat_ble::LinkKey { id: id.into(), generation };
+        b.reconcile(&[(key("AA", 1), now), (key("BB", 1), now)]);
+        assert!(b.holds("AA"));
+        // A replacement generation keeps the id live, so the departure of
+        // the old writer is not a link loss.
+        b.reconcile(&[(key("AA", 2), now + Duration::from_secs(1))]);
+        assert!(b.holds("AA"));
+        // Once the snapshot drops the id, the departure is real.
+        b.reconcile(&[(key("BB", 1), now)]);
+        assert!(!b.holds("AA"));
+        assert!(!b.holds("in:gone"));
     }
 
     #[test]

@@ -517,12 +517,7 @@ impl Worker {
                 self.reconcile_ble_links().await;
                 tracing::debug!(%id, generation, "reconciled link observation");
             }
-            BleEvent::Disconnected(id) => {
-                // An address-only departure can arrive after a replacement
-                // is already writable. The live snapshot decides ownership.
-                self.reconcile_ble_links().await;
-                send(&self.evt_tx, UiEvent::LinkLost(id));
-            }
+            BleEvent::Disconnected(id) => self.report_departure(&id).await,
             BleEvent::Error(err) => send(evt_tx, UiEvent::Error(err)),
             BleEvent::NeedsReset(hint) => send(evt_tx, UiEvent::NeedsReset(hint)),
             BleEvent::BindAnnounce { link, data } => {
@@ -540,6 +535,17 @@ impl Worker {
                 let ingress = self.out.relay_ingress(&from, generation);
                 self.apply_ingest_from(ingest, Some(ingress));
             }
+        }
+    }
+
+    /// Reconcile the authoritative writer snapshot, then report the
+    /// departure only when no writer for the id survived it: a replacement
+    /// generation keeps the id live, and a delayed departure event for a
+    /// still-writable address must not report a loss.
+    async fn report_departure(&mut self, id: &str) {
+        self.reconcile_ble_links().await;
+        if !self.out.links().holds(id) {
+            send(&self.evt_tx, UiEvent::LinkLost(id.to_owned()));
         }
     }
 
@@ -624,7 +630,6 @@ async fn mesh_loop(
         send(&evt_tx, UiEvent::Status(format!("logs {}", dir.display())));
     }
     let central = connect_central(radio.testnet, &evt_tx).await;
-    let mut reconciling = false;
     let mut ble_rx = central.as_ref().map(|c| c.subscribe());
     let mut diag = crate::diag::DiagState::default();
     if central.is_some() {
@@ -728,22 +733,11 @@ async fn mesh_loop(
                 }
             } => {
                 match event {
-                    Ok(event) => {
-                        if reconciling && matches!(&event, BleEvent::Connected { .. } | BleEvent::Disconnected(_)) {
-                            // LinkSettled comes from the reconciled
-                            // transition in both paths.
-                            if let BleEvent::Disconnected(id) = &event {
-                                send(&w.evt_tx, UiEvent::LinkLost(id.clone()));
-                            }
-                            w.reconcile_ble_links().await;
-                        } else {
-                            w.handle_ble(event).await;
-                        }
-                        reconciling = !ble_rx.as_ref().is_some_and(|rx| rx.is_empty()) && reconciling;
-                    }
+                    Ok(event) => w.handle_ble(event).await,
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
                         tracing::warn!(skipped = n, "BLE event channel lagged; frames dropped");
-                        reconciling = true;
+                        // Replayed up/down events reconcile and report from
+                        // the reconciled snapshot like any other event.
                         w.reconcile_ble_links().await;
                     }
                     Err(_) => ble_rx = None,

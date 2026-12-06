@@ -116,20 +116,12 @@ pub(crate) async fn run_link<G: NativeGatt>(
                 && tokio::time::Instant::now() < deadline
         };
         let admit = |mode| {
-            // An unmeasured command size is not a refusal: Windows and Linux
-            // publish their conservative default through `single_write_capacity`,
-            // and a platform without any measurement keeps its prior behaviour.
-            let fits = limit.accepts_frame(frame.data.len())
-                && (mode != WriteType::WithoutResponse
-                    || limit.single_write_capacity().is_none_or(|capacity| frame.data.len() <= capacity));
-            let (ctx, id, current, frame) = (&ctx, &id, &current, &frame);
+            let (ctx, id, current, frame, limit) = (&ctx, &id, &current, &frame, &limit);
             async move {
-                if !fits {
-                    return false;
-                }
                 let links = ctx.links.lock().await;
                 links.get(id).is_some_and(|link| link.is_writer(current))
                     && tokio::time::Instant::now() < deadline
+                    && admission_allows(limit, frame.data.len(), mode)
                     && ctx.write_fence.try_start(frame)
             }
         };
@@ -139,21 +131,13 @@ pub(crate) async fn run_link<G: NativeGatt>(
                 return Err("frame deadline expired before write".into());
             }
             let result =
-                write_frame(&gatt, &characteristic, kind, &frame, max_write, admit, &mut native_in_progress).await;
+                write_frame(&gatt, &characteristic, kind, &frame, &limit, admit, &mut native_in_progress).await;
             if matches!(&result, Err(msg) if is_transient_write_error(msg)) {
                 debug!(%id, "transient GATT write error; retrying once");
                 tokio::time::sleep(Duration::from_millis(150)).await;
                 if may_retry().await {
-                    return write_frame(
-                        &gatt,
-                        &characteristic,
-                        kind,
-                        &frame,
-                        max_write,
-                        admit,
-                        &mut native_in_progress,
-                    )
-                    .await;
+                    return write_frame(&gatt, &characteristic, kind, &frame, &limit, admit, &mut native_in_progress)
+                        .await;
                 }
             }
             result
@@ -324,12 +308,21 @@ fn pick_write_type(len: usize, fast_ok: bool, max_write: Option<usize>, reliable
     }
 }
 
+/// The size checks for one admission. An unmeasured command size is not a
+/// refusal: Windows and Linux publish their conservative default through
+/// `single_write_capacity`, and a platform without any measurement keeps its
+/// prior behaviour.
+fn admission_allows(limit: &LinkLimit, len: usize, mode: WriteType) -> bool {
+    limit.accepts_frame(len)
+        && (mode != WriteType::WithoutResponse || limit.single_write_capacity().is_none_or(|capacity| len <= capacity))
+}
+
 async fn write_frame<F: std::future::Future<Output = bool>>(
     gatt: &dyn NativeGatt,
     characteristic: &Characteristic,
     preferred: WriteType,
     frame: &WriteFrame,
-    max_write: Option<usize>,
+    limit: &LinkLimit,
     admit: impl Fn(WriteType) -> F,
     native_in_progress: &mut bool,
 ) -> Result<WriteType, String> {
@@ -355,8 +348,7 @@ async fn write_frame<F: std::future::Future<Output = bool>>(
             // packet; a frame that needed the reliable type's long write
             // cannot fall back to one.
             if !characteristic.properties.contains(capability)
-                || (other == WriteType::WithoutResponse
-                    && max_write.is_some_and(|capacity| frame.data.len() > capacity))
+                || (other == WriteType::WithoutResponse && !admission_allows(limit, frame.data.len(), other))
             {
                 return Err(err);
             }
@@ -495,6 +487,10 @@ mod tests {
 
     impl Harness {
         fn new() -> Self {
+            Self::with_limit(LinkLimit::unknown())
+        }
+
+        fn with_limit(limit: LinkLimit) -> Self {
             let (events, _) = broadcast::channel(64);
             let (stop, stop_rx) = watch::channel(false);
             let ctx = WriterCtx {
@@ -508,7 +504,7 @@ mod tests {
                 unsettled_addresses: Default::default(),
                 stop: stop_rx,
             };
-            Self { ctx, limit: Arc::new(LinkLimit::unknown()), events: events.subscribe(), stop }
+            Self { ctx, limit: Arc::new(limit), events: events.subscribe(), stop }
         }
 
         async fn run(&self, id: &str, gatt: FakeGatt) -> mpsc::Sender<WriteFrame> {
@@ -622,7 +618,7 @@ mod tests {
                 &characteristic(),
                 WriteType::WithoutResponse,
                 &frame,
-                None,
+                &LinkLimit::unknown(),
                 {
                     let admitted = std::cell::Cell::new(false);
                     move |_| {
@@ -644,12 +640,13 @@ mod tests {
         let frame = WriteFrame::untracked(vec![1]);
         let mut active = false;
         let characteristic = characteristic();
+        let limit = LinkLimit::unknown();
         let attempt = write_frame(
             &gatt,
             &characteristic,
             WriteType::WithoutResponse,
             &frame,
-            None,
+            &limit,
             {
                 let admitted = std::cell::Cell::new(false);
                 move |_| {
@@ -679,7 +676,7 @@ mod tests {
             &characteristic(),
             WriteType::WithResponse,
             &frame,
-            Some(20),
+            &LinkLimit::unknown(),
             |_| std::future::ready(frame.try_start()),
             &mut false,
         )
@@ -693,24 +690,44 @@ mod tests {
     #[tokio::test]
     async fn a_frame_that_needed_the_reliable_type_does_not_fall_back_below_the_write_size() {
         // Preferred WithResponse fails with an ordinary error on a 101-byte
-        // frame; the unacknowledged alternate would exceed a 100-byte link.
-        // An unmeasured link gets the fallback attempt instead of a refusal:
-        // only a measured capacity too small for the frame blocks it.
-        for (max_write, expected_calls) in [(Some(64), 1), (Some(100), 1), (Some(101), 2), (None, 2)] {
+        // frame; the unacknowledged alternate is only refused when the live
+        // command capacity cannot carry it.
+        #[cfg(target_os = "linux")]
+        for (capacity, expected_calls) in [(64usize, 1u32), (100, 1), (101, 2)] {
             let gatt = FakeGatt::new(vec![Err("write refused".into()), Ok(())]);
             let frame = WriteFrame::untracked(vec![0; 101]);
+            let limit = LinkLimit::for_notification(Arc::new(std::sync::atomic::AtomicUsize::new(capacity)), 512);
             let result = write_frame(
                 &gatt,
                 &characteristic(),
                 WriteType::WithResponse,
                 &frame,
-                max_write,
+                &limit,
                 |_| async { true },
                 &mut false,
             )
             .await;
-            assert_eq!(result.is_ok(), expected_calls == 2, "max_write {max_write:?}");
-            assert_eq!(gatt.calls().0, expected_calls, "max_write {max_write:?}");
+            assert_eq!(result.is_ok(), expected_calls == 2, "capacity {capacity}");
+            assert_eq!(gatt.calls().0, expected_calls, "capacity {capacity}");
+        }
+
+        // An unmeasured link keeps its conservative default: a long frame
+        // cannot fall back to one unacknowledged packet, a small one can.
+        for (len, expected_calls) in [(101usize, 1u32), (1, 2)] {
+            let gatt = FakeGatt::new(vec![Err("write refused".into()), Ok(())]);
+            let frame = WriteFrame::untracked(vec![0; len]);
+            let result = write_frame(
+                &gatt,
+                &characteristic(),
+                WriteType::WithResponse,
+                &frame,
+                &LinkLimit::unknown(),
+                |_| async { true },
+                &mut false,
+            )
+            .await;
+            assert_eq!(result.is_ok(), expected_calls == 2, "length {len}");
+            assert_eq!(gatt.calls().0, expected_calls, "length {len}");
         }
     }
 
@@ -857,6 +874,44 @@ mod tests {
         h.writer_exited().await;
         assert_eq!(gatt.calls(), (0, 1));
         assert!(h.ctx.shutdown_cleanup_failed.lock().await.confirmed_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn admission_reads_the_capacity_live_at_the_native_boundary() {
+        let bound = Arc::new(std::sync::atomic::AtomicUsize::new(180));
+        let limit = LinkLimit::for_notification(bound.clone(), 512);
+        assert!(admission_allows(&limit, 100, WriteType::WithoutResponse));
+        bound.store(64, std::sync::atomic::Ordering::Relaxed);
+        assert!(
+            !admission_allows(&limit, 100, WriteType::WithoutResponse),
+            "a capacity that dropped while the frame waited must refuse it"
+        );
+        assert!(admission_allows(&limit, 64, WriteType::WithoutResponse));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_capacity_that_drops_while_a_frame_waits_is_not_admitted() {
+        let bound = Arc::new(std::sync::atomic::AtomicUsize::new(180));
+        let h = Harness::with_limit(LinkLimit::for_notification(bound.clone(), 512));
+        let gatt = FakeGatt::new(Vec::new());
+        let tx = h.run("AA:BB", gatt.clone()).await;
+        // Hold the link table so the queued frame waits at admission, then
+        // shrink the bound before the writer can re-acquire the lock.
+        let links = h.ctx.links.lock().await;
+        let (frame, receipt) = WriteFrame::tracked(vec![0; 100]);
+        tx.send(frame).await.unwrap();
+        bound.store(64, std::sync::atomic::Ordering::Relaxed);
+        drop(links);
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), receipt).await.unwrap().unwrap().result,
+            crate::write_frame::WriteResult::Refused
+        );
+        h.ctx.write_fence.close();
+        h.stop.send_replace(true);
+        h.writer_exited().await;
+        assert_eq!(gatt.calls(), (0, 1), "the frame was never offered to the radio");
     }
 
     #[test]

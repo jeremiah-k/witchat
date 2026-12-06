@@ -177,6 +177,22 @@ fn select_characteristic(chars: &[Characteristic], name: &str) -> Result<Option<
     }
 }
 
+/// Whether a rebuilt device can still expose the characteristic the
+/// discovery could not see: the phone answered (busy, or the
+/// characteristic is there), or it found the bitchat service present
+/// without a usable characteristic. btleplug caches a service whose
+/// characteristic enumeration came back empty and never re-enumerates a
+/// cached service, so a service without its characteristic recovers only
+/// through a fresh device object for the address; a service the probe
+/// cannot see at all is not a caching problem.
+fn rebuild_can_expose(probe: &Probe) -> bool {
+    match probe {
+        Probe::Ready | Probe::Unreachable(_) => true,
+        Probe::Missing(detail) => detail == gatt_probe::NO_CHARACTERISTIC,
+        Probe::Unknown => false,
+    }
+}
+
 /// Discovery came back without our characteristic. Ask the phone why (see
 /// `gatt_probe`); if it was only busy, give it one more chance before the
 /// attach backs off. `seen` is what the last discovery exposed.
@@ -218,7 +234,7 @@ async fn recheck_characteristic(
         }
     }
     info!(%id, ?exposed, probe = probe.detail(), "bitchat characteristic not found; GATT probe");
-    if matches!(probe, Probe::Ready | Probe::Unreachable(_)) {
+    if rebuild_can_expose(&probe) {
         tokio::time::sleep(LATE_DISCOVERY).await;
         match rediscover_after_rebuild(link, id, native).await {
             Ok(chars) => {
@@ -426,6 +442,16 @@ mod tests {
         assert!(disconnect_tore_down(&Ok(())));
         assert!(disconnect_tore_down(&Err(OBJECT_CLOSED.into())));
         assert!(!disconnect_tore_down(&Err("disconnect failed".into())));
+    }
+
+    #[test]
+    fn a_rebuild_recovers_a_service_without_usable_characteristic_but_not_a_missing_service() {
+        assert!(rebuild_can_expose(&Probe::Ready));
+        assert!(rebuild_can_expose(&Probe::Unreachable("service query: unreachable".into())));
+        assert!(rebuild_can_expose(&Probe::Missing(gatt_probe::NO_CHARACTERISTIC.into())));
+        assert!(!rebuild_can_expose(&Probe::Missing(gatt_probe::NO_SERVICE.into())));
+        assert!(!rebuild_can_expose(&Probe::Missing(gatt_probe::ACCESS_DENIED.into())));
+        assert!(!rebuild_can_expose(&Probe::Unknown));
     }
 
     #[tokio::test]

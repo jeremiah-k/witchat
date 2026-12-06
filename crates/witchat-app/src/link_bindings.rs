@@ -51,15 +51,21 @@ impl LinkBindings {
         true
     }
 
-    pub fn reconcile(&mut self, known: &[(witchat_ble::LinkKey, Instant)]) -> (bool, bool) {
+    /// Reconcile an authoritative writer snapshot. An address reused by a
+    /// new generation must relearn its peer, even if no down event survived.
+    /// Returns the ids whose writer changed (a new id or a new generation)
+    /// and whether any live link disappeared.
+    pub fn reconcile(&mut self, known: &[(witchat_ble::LinkKey, Instant)]) -> (Vec<String>, bool) {
         let previous = self.links.len();
         self.links.retain(|id, _| known.iter().any(|(key, _)| key.id == *id));
         let removed = self.links.len() != previous;
-        let mut added = false;
+        let mut settled = Vec::new();
         for (key, since) in known {
-            added |= self.observe(key, *since);
+            if self.observe(key, *since) {
+                settled.push(key.id.clone());
+            }
         }
-        (added, removed)
+        (settled, removed)
     }
 
     pub fn key(&self, id: &str) -> Option<witchat_ble::LinkKey> {
@@ -227,6 +233,25 @@ mod tests {
         links.down(&c.id);
         assert_eq!(links.bind_current(&b.id, b.generation, "peer"), [(a, b.clone())]);
         assert!(links.bind_current(&b.id, b.generation, "other").is_empty());
+    }
+
+    #[test]
+    fn reconcile_reports_the_writers_it_settles() {
+        let now = Instant::now();
+        let mut b = LinkBindings::default();
+        let key = |id: &str, generation| witchat_ble::LinkKey { id: id.into(), generation };
+        // A new outbound writer, a new inbound one and a reused address on a
+        // new generation all settle; re-observing the same generation does
+        // not, and a departed link is not a settle.
+        let (settled, removed) = b.reconcile(&[(key("AA", 1), now), (key("in:CC", 1), now)]);
+        assert_eq!(settled, ["AA", "in:CC"]);
+        assert!(!removed);
+        let (settled, removed) = b.reconcile(&[(key("AA", 2), now + Duration::from_secs(1))]);
+        assert_eq!(settled, ["AA"], "a new generation is a new writer on the same id");
+        assert!(removed, "in:CC left the table");
+        let (settled, removed) = b.reconcile(&[(key("AA", 2), now + Duration::from_secs(1))]);
+        assert!(settled.is_empty());
+        assert!(!removed);
     }
 
     #[test]

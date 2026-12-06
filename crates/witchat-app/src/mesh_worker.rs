@@ -512,9 +512,10 @@ impl Worker {
                 tracing::info!(%name, "BLE link up");
                 // Use the native attachment clock for both observations
                 // and lag recovery, and ignore superseded generations.
+                // LinkSettled comes from the reconciled transition, so a
+                // link that reaches the table by another path reports once.
                 self.reconcile_ble_links().await;
                 tracing::debug!(%id, generation, "reconciled link observation");
-                send(&self.evt_tx, UiEvent::LinkSettled(id));
             }
             BleEvent::Disconnected(id) => {
                 // An address-only departure can arrive after a replacement
@@ -545,19 +546,16 @@ impl Worker {
     async fn reconcile_ble_links(&mut self) {
         let Some(central) = self.out.central() else { return };
         let known = central.writable_link_snapshot().await;
-        let (added, removed) = self.out.links().reconcile(&known);
-        if added {
-            for (key, _) in &known {
-                let id = &key.id;
-                if !id.starts_with("in:") {
-                    let _ = self.evt_tx.send(UiEvent::LinkSettled(id.clone()));
-                }
-            }
+        let (settled, removed) = self.out.links().reconcile(&known);
+        for id in settled.iter().filter(|id| !id.starts_with("in:")) {
+            send(&self.evt_tx, UiEvent::LinkSettled(id.clone()));
+        }
+        if !settled.is_empty() {
             if let Some(announce) = self.announce_packet() {
                 self.out.send(&announce);
             }
         }
-        if added || removed {
+        if !settled.is_empty() || removed {
             self.out.flush_spool();
         }
     }
@@ -569,9 +567,9 @@ impl Worker {
         // Reconcile before retirement pairs are chosen: a departed link that
         // still lingers in the table would win the replacement vote and veto
         // every pair, so an older writer would survive a valid replacement.
-        let (added, removed, changed, retire) = {
+        let (settled, removed, changed, retire) = {
             let mut links = self.out.links();
-            let (added, removed) = links.reconcile(&known);
+            let (settled, removed) = links.reconcile(&known);
             let (changed, retire) = if known.iter().any(|(key, _)| key.id == link && key.generation == generation) {
                 let previous = links.peer_of(link).map(str::to_owned);
                 let retire = links.bind_current(link, generation, peer);
@@ -579,9 +577,9 @@ impl Worker {
             } else {
                 (false, Vec::new())
             };
-            (added, removed, changed, retire)
+            (settled, removed, changed, retire)
         };
-        if added {
+        if !settled.is_empty() {
             if let Some(announce) = self.announce_packet() {
                 self.out.send(&announce);
             }
@@ -590,7 +588,7 @@ impl Worker {
             tracing::info!(link = %link, peer = %peer, "BLE link bound to peer");
         }
         // Binding a known writer may make directed work viable.
-        if added || removed || changed {
+        if !settled.is_empty() || removed || changed {
             self.out.flush_spool();
         }
         for (old, replacement) in retire {
@@ -732,14 +730,10 @@ async fn mesh_loop(
                 match event {
                     Ok(event) => {
                         if reconciling && matches!(&event, BleEvent::Connected { .. } | BleEvent::Disconnected(_)) {
-                            match &event {
-                                BleEvent::Connected { id, .. } => {
-                                    send(&w.evt_tx, UiEvent::LinkSettled(id.clone()));
-                                }
-                                BleEvent::Disconnected(id) => {
-                                    send(&w.evt_tx, UiEvent::LinkLost(id.clone()));
-                                }
-                                _ => {}
+                            // LinkSettled comes from the reconciled
+                            // transition in both paths.
+                            if let BleEvent::Disconnected(id) = &event {
+                                send(&w.evt_tx, UiEvent::LinkLost(id.clone()));
                             }
                             w.reconcile_ble_links().await;
                         } else {
@@ -886,8 +880,8 @@ mod tests {
             links.bind_current(id, generation, "peer");
         }
         let known = [(key("a", 1), now), (key("b", 2), now + Duration::from_secs(1))];
-        let (added, removed) = links.reconcile(&known);
-        assert!(!added);
+        let (settled, removed) = links.reconcile(&known);
+        assert!(settled.is_empty());
         assert!(removed, "the departed link leaves the table before retirement is chosen");
         let retire = links.bind_current("b", 2, "peer");
         assert_eq!(retire, [(key("a", 1), key("b", 2))], "the replacement is the surviving newest writer");

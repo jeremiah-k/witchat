@@ -1484,7 +1484,7 @@ impl BleCentral {
         #[cfg(target_os = "linux")]
         observed_ids.extend(ids.into_iter().chain(subscribers));
         #[cfg(target_os = "linux")]
-        let (held, held_known, mut disconnected_links, unknown_links) = {
+        let (held, held_known, mut disconnected_links, mut unknown_links) = {
             let has_notification_adapter = notification_adapter.is_some();
             let inbound = match notification_adapter {
                 Some(adapter) => crate::bluez_server::connected_subscribers(&adapter, &observed_ids, &progress).await,
@@ -1497,7 +1497,7 @@ impl BleCentral {
             merge_held_observations(inbound, outbound)
         };
         #[cfg(windows)]
-        let (held, held_known, mut disconnected_links, unknown_links) = {
+        let (held, held_known, mut disconnected_links, mut unknown_links) = {
             observed_ids.extend(ids);
             observed_ids.sort_unstable();
             observed_ids.dedup();
@@ -1520,7 +1520,7 @@ impl BleCentral {
         // gate applies on Windows and Linux.
         #[cfg(any(windows, target_os = "linux"))]
         if !native_settled || !peripheral_released || !writers_finished || !disconnected || cleanup_incomplete {
-            disconnected_links.clear();
+            veto_census_negatives(&mut disconnected_links, &mut unknown_links);
         }
         // A native operation can still change the census after a query returns.
         let held_known = held_known
@@ -1867,6 +1867,17 @@ fn update_session_reservation(unsettled: &mut HashSet<String>, id: &str, thread_
     }
 }
 
+/// A settlement veto turns confirmed negatives into unknown addresses
+/// (sorted, deduplicated): the evidence is withdrawn, not discarded, so
+/// the app's save_report can retain every observed address — including a
+/// peer first seen this run that appears in neither list.
+#[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
+fn veto_census_negatives(disconnected: &mut Vec<String>, unknown: &mut Vec<String>) {
+    unknown.append(disconnected);
+    unknown.sort_unstable();
+    unknown.dedup();
+}
+
 /// A census candidate in the report's address form.
 #[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
 fn census_address(id: &str) -> String {
@@ -2189,6 +2200,19 @@ mod tests {
         // No verdict: the start may still have registered an owner.
         assert!(scan_owner_after_start_failure(false, "Timeout waiting for reply"));
         assert!(scan_owner_after_start_failure(false, "Operation already in progress"));
+    }
+
+    #[test]
+    fn vetoed_census_negatives_are_withdrawn_to_unknown_not_dropped() {
+        let mut disconnected = vec!["BB".to_string(), "AA".to_string(), "AA".to_string()];
+        let mut unknown = vec!["CC".to_string()];
+        veto_census_negatives(&mut disconnected, &mut unknown);
+        assert!(disconnected.is_empty(), "the veto withdraws every negative");
+        assert_eq!(
+            unknown,
+            ["AA".to_string(), "BB".to_string(), "CC".to_string()],
+            "sorted and deduplicated into unknown"
+        );
     }
 
     #[test]

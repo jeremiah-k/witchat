@@ -740,7 +740,10 @@ mod tests {
         announce.signature = Some([7; 64]);
         let seen = receiver.ingest_packet(announce);
         let peer_id = sender.identity.peer_id();
-        assert!(seen.events.iter().any(|event| matches!(event, MeshEvent::PeerDiscovered(peer, _) if *peer == peer_id)));
+        assert!(seen
+            .events
+            .iter()
+            .any(|event| matches!(event, MeshEvent::PeerDiscovered(peer, _) if *peer == peer_id)));
         assert!(!receiver.peers.get(&peer_id).unwrap().verified, "the corrupted announce never verified");
         let packet = sender.build_public_message_at("plain text", 1234).unwrap();
         let evidence = receiver.ingest_packet(packet).public_message.unwrap();

@@ -741,11 +741,8 @@ fn an_answer_names_its_announces_and_bundles_newest_first() {
             generated_at: 0,
             signature: [0; 64],
         };
-        let mut packet = Packet::new(
-            MessageType::PrekeyBundle as u8,
-            routers[k].identity.sender_id(),
-            bundle.encode().unwrap(),
-        );
+        let mut packet =
+            Packet::new(MessageType::PrekeyBundle as u8, routers[k].identity.sender_id(), bundle.encode().unwrap());
         packet.timestamp = now - 1_000 * (k as u64 + 1);
         holder.gossip.bundles.insert(routers[k].identity.noise_public(), packet);
     }

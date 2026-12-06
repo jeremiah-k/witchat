@@ -147,22 +147,34 @@ fn disconnect_tore_down(result: &Result<(), String>) -> bool {
     }
 }
 
-/// Select a complete mesh characteristic, ignoring UUID matches outside either mesh service.
+/// Select a complete mesh characteristic, ignoring UUID matches outside
+/// either mesh service. Both services carry the same mesh protocol —
+/// `--testnet` only adds the testnet service to the scan set and to our
+/// own advertisement — so a peer exposing both works through either; the
+/// mainnet characteristic is preferred so the link does not depend on the
+/// phone's discovery order.
 fn select_characteristic(chars: &[Characteristic], name: &str) -> Result<Option<Characteristic>, String> {
-    let mut mesh = chars
-        .iter()
-        .filter(|characteristic| {
+    let duplex = |service: Uuid| {
+        chars.iter().find(|characteristic| {
             characteristic.uuid == CHARACTERISTIC_UUID
-                && [SERVICE_UUID_MAINNET, SERVICE_UUID_TESTNET].contains(&characteristic.service_uuid)
+                && characteristic.service_uuid == service
+                && supports_duplex(characteristic)
         })
-        .peekable();
-    if mesh.peek().is_none() {
-        return Ok(None);
+    };
+    for service in [SERVICE_UUID_MAINNET, SERVICE_UUID_TESTNET] {
+        if let Some(found) = duplex(service) {
+            return Ok(Some(found.clone()));
+        }
     }
-    mesh.find(|characteristic| supports_duplex(characteristic))
-        .cloned()
-        .map(Some)
-        .ok_or_else(|| format!("{name}: mesh characteristic requires write and notify or indicate support"))
+    let mesh_present = chars.iter().any(|characteristic| {
+        characteristic.uuid == CHARACTERISTIC_UUID
+            && [SERVICE_UUID_MAINNET, SERVICE_UUID_TESTNET].contains(&characteristic.service_uuid)
+    });
+    if mesh_present {
+        Err(format!("{name}: mesh characteristic requires write and notify or indicate support"))
+    } else {
+        Ok(None)
+    }
 }
 
 /// Discovery came back without our characteristic. Ask the phone why (see
@@ -461,6 +473,19 @@ mod tests {
         let mut usable = characteristic();
         usable.service_uuid = SERVICE_UUID_TESTNET;
         assert_eq!(select_characteristic(&[unrelated, receive_only, usable.clone()], "test").unwrap(), Some(usable));
+    }
+
+    #[test]
+    fn mainnet_is_preferred_when_a_peer_exposes_both_services_in_either_order() {
+        let mut mainnet = characteristic();
+        mainnet.service_uuid = SERVICE_UUID_MAINNET;
+        let mut testnet = characteristic();
+        testnet.service_uuid = SERVICE_UUID_TESTNET;
+        assert_eq!(select_characteristic(&[testnet.clone(), mainnet.clone()], "test").unwrap(), Some(mainnet.clone()));
+        assert_eq!(
+            select_characteristic(&[mainnet, testnet], "test").unwrap().map(|found| found.service_uuid),
+            Some(SERVICE_UUID_MAINNET)
+        );
     }
 
     #[tokio::test]

@@ -117,15 +117,33 @@ pub(crate) async fn prepare_attach(
                 )
                 .await
                 {
-                    Ok(Ok(())) => {}
-                    Ok(Err(err)) => return Err(format!("rebuild {name}: {err}")),
                     Err(_) => return Err(format!("rebuild {name}: disconnect timed out")),
+                    Ok(Err(err)) if !disconnect_tore_down(&Err(err.clone())) => {
+                        return Err(format!("rebuild {name}: {err}"))
+                    }
+                    // A successful disconnect, and an object-closed one (see
+                    // `disconnect_tore_down`), both leave the device torn
+                    // down for the rebuild.
+                    Ok(_) => {}
                 }
                 continue;
             }
             Ok(Err(err)) => return Err(format!("subscribe {name}: {err}")),
             Err(_) => return Err(format!("subscribe {name}: timed out")),
         }
+    }
+}
+
+/// Whether a failed disconnect still left the device torn down: an
+/// object-closed error is the OS reporting the device object gone, which
+/// is exactly the teardown a rebuild needs, so the rebuild proceeds. Any
+/// other failure aborts. The pinned winrtble backend answers `Ok` for an
+/// already closed device, since its disconnect only clears local state;
+/// the object-closed verdict covers backends that surface it.
+fn disconnect_tore_down(result: &Result<(), String>) -> bool {
+    match result {
+        Ok(()) => true,
+        Err(err) => is_object_closed_error(err),
     }
 }
 
@@ -389,6 +407,23 @@ mod tests {
         let found = prepare_attach(&link, "AA:BB", "TCL", &native).await.unwrap();
         assert_eq!(found.0.uuid, CHARACTERISTIC_UUID);
         assert_eq!(link.calls(), (2, 2, 2, 1), "one rebuild, then the subscribe succeeds");
+    }
+
+    #[test]
+    fn an_object_closed_disconnect_leaves_the_device_torn_down_but_other_errors_do_not() {
+        assert!(disconnect_tore_down(&Ok(())));
+        assert!(disconnect_tore_down(&Err(OBJECT_CLOSED.into())));
+        assert!(!disconnect_tore_down(&Err("disconnect failed".into())));
+    }
+
+    #[tokio::test]
+    async fn an_object_closed_disconnect_does_not_abort_the_rebuild() {
+        let mut link = FakeAttach::new(vec![Err(OBJECT_CLOSED.into()), Ok(())]);
+        link.disconnect_result = Err(OBJECT_CLOSED.into());
+        let native = AtomicBool::new(false);
+        let found = prepare_attach(&link, "AA:BB", "TCL", &native).await.unwrap();
+        assert_eq!(found.0.uuid, CHARACTERISTIC_UUID);
+        assert_eq!(link.calls(), (2, 2, 2, 1), "the closed device counted as torn down; the rebuild proceeded");
     }
 
     #[tokio::test]

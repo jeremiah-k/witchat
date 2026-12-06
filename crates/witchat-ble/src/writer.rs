@@ -18,7 +18,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::{broadcast, mpsc, watch, Mutex};
+use tokio::sync::{broadcast, mpsc, watch, Mutex, MutexGuard};
 use tracing::{debug, info, warn};
 
 /// Frames waiting for one phone. Shallow, so an ack queued behind a file
@@ -336,6 +336,21 @@ pub(crate) fn outbound_teardown_pending(
             && same_device_address(writer, address)
             && inbound_adapter.is_none_or(|adapter| writer_adapter(writer) == Some(adapter))
     })
+}
+
+/// The link table and the writer reservations, locked together in the
+/// crate's order: links first, then writers, the order `begin_shutdown`
+/// reads them in. The attach insert and the inbound publication prologue
+/// both need both tables at once; a site that held the reservations while
+/// waiting for the link table would deadlock against the prologue, so
+/// every site that needs both takes them here.
+pub(crate) async fn lock_links_and_writers<'a>(
+    links: &'a Mutex<HashMap<String, Link>>,
+    writers: &'a Mutex<HashSet<String>>,
+) -> (MutexGuard<'a, HashMap<String, Link>>, MutexGuard<'a, HashSet<String>>) {
+    let links = links.lock().await;
+    let writers = writers.lock().await;
+    (links, writers)
 }
 
 /// The adapter segment of a BlueZ device path, `hci0` in
@@ -946,6 +961,31 @@ mod tests {
         h.writer_exited().await;
         assert_eq!(gatt.calls(), (0, 1));
         assert!(h.ctx.shutdown_cleanup_failed.lock().await.confirmed_empty());
+    }
+
+    #[tokio::test]
+    async fn the_both_tables_lock_never_holds_the_writer_reservations_behind_links() {
+        // The attach insert and the inbound publication prologue both need
+        // the link table and the writer reservations, so one lock order
+        // must hold across the crate: links, then writers. While this task
+        // holds links, the spawned both-tables lock must park on links and
+        // leave the reservations free; one yield runs it to its first
+        // pending await, so the probe needs no sleep on the passing path.
+        let h = Harness::new();
+        let links = h.ctx.links.lock().await;
+        let ctx = h.ctx.clone();
+        let task = tokio::spawn(async move {
+            let _tables = lock_links_and_writers(&ctx.links, &ctx.writers).await;
+        });
+        tokio::task::yield_now().await;
+        let probe = h.ctx.writers.try_lock();
+        assert!(probe.is_ok(), "the both-tables lock took the writer reservations while the link table was still held");
+        drop(probe);
+        drop(links);
+        tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("the both-tables lock resolves once links is released")
+            .expect("the both-tables lock task did not panic");
     }
 
     #[cfg(target_os = "linux")]

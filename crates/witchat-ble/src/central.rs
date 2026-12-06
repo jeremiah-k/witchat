@@ -1015,8 +1015,11 @@ impl BleCentral {
             stop: self.stop_signal.subscribe(),
         };
         {
-            let mut writers = self.writers.lock().await;
-            let mut links = self.links.lock().await;
+            // The reservation and the link entry change together; the tables
+            // are taken in the crate's lock order (links, then writers) so
+            // this insert cannot deadlock against the publication prologue,
+            // which holds links while it checks the reservations.
+            let (mut links, mut writers) = writer::lock_links_and_writers(&self.links, &self.writers).await;
             if self.stopping.load(Ordering::SeqCst) || self.write_fence.is_closed() {
                 return Err(format!("{name}: shutting down"));
             }

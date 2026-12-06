@@ -671,16 +671,20 @@ mod server {
             // teardown verdict holds, then publish into the settled state.
             // The verdict is re-read under the links lock on every wake, the
             // same lock the writer's exit and the insert below use, so the
-            // bounded poll cannot act on a stale verdict.
+            // bounded poll cannot act on a stale verdict. Both tables are
+            // taken in the crate's lock order (links, then writers) through
+            // the shared both-tables lock, the same pair the attach insert
+            // takes, so neither side waits on the other in the opposite
+            // order.
             let adapter = writer.adapter_name().to_owned();
             let deadline = Instant::now() + crate::writer::INBOUND_PUBLICATION_PATIENCE;
             loop {
                 let pending = {
-                    let links = self.ctx.links.lock().await;
+                    let (links, writers) =
+                        crate::writer::lock_links_and_writers(&self.ctx.links, &self.ctx.writers).await;
                     if self.ctx.write_fence.is_closed() {
                         return;
                     }
-                    let writers = self.ctx.writers.lock().await;
                     crate::writer::outbound_teardown_pending(&writers, &links, &id, Some(&adapter))
                 };
                 if !pending {

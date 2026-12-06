@@ -1106,6 +1106,105 @@ mod tests {
         assert_eq!(rebuilt.unwrap().payload, packet.payload);
     }
 
+    /// The frame bytes and piece count of a broadcast fragment sequence for
+    /// `wire_len` encoded bytes on a link that fits `link` bytes per write,
+    /// re-derived from the fragmenting rules: the chunk is the fit, raised
+    /// to the count that stays within the 256-piece wire ceiling.
+    fn expected_layout(link: usize, wire_len: usize) -> (usize, usize) {
+        let overhead = 14 + 8 + 13; // v1 header, sender, fragment metadata
+        let chunk = link.saturating_sub(overhead).min(469).max(wire_len.div_ceil(256));
+        (overhead + chunk, wire_len.div_ceil(chunk))
+    }
+
+    #[test]
+    fn a_sequence_built_at_the_smallest_stream_writer_is_carried_by_every_stream_writer() {
+        use rand::{Rng, SeedableRng};
+        let mut packet = packet(MessageType::Message, 32 * 1024);
+        rand::rngs::StdRng::seed_from_u64(17).fill(packet.payload.as_mut_slice());
+        let wire = packet.encode(false).unwrap().len();
+        // At a 100-byte single-write preference the 256-piece ceiling raises
+        // the chunk, so the frames exceed the preference; the central's
+        // reliable long write carries them, so the smallest-preference
+        // sequence is one both writers can carry.
+        let (frame_at_100, count_at_100) = expected_layout(100, wire);
+        let at_100 = frames_for_link(&packet, Some(100));
+        assert_eq!(at_100.first().unwrap().len(), frame_at_100);
+        assert_eq!(at_100.len(), count_at_100);
+        assert!(at_100[0].len() > 100, "the raised chunk exceeds the smallest single-write size");
+        let (frame_at_244, count_at_244) = expected_layout(244, wire);
+        let at_244 = frames_for_link(&packet, Some(244));
+        assert_eq!(at_244.first().unwrap().len(), frame_at_244);
+        assert_eq!(at_244.len(), count_at_244);
+        assert!(at_244.iter().all(|frame| frame.len() <= 244));
+        for frames in [&at_100, &at_244] {
+            let mut assembler = witchat_protocol::FragmentAssembler::public_only();
+            let rebuilt = frames.iter().find_map(|frame| {
+                let part = Packet::decode(frame).unwrap();
+                assembler.ingest(Fragment::decode(&part.payload).unwrap())
+            });
+            assert_eq!(rebuilt.unwrap().payload, packet.payload);
+        }
+        let target = |id: &str, limit: usize| LinkTarget {
+            key: LinkKey { id: id.into(), generation: 1 },
+            write_limit: Some(limit),
+            packet_capacity: None,
+            long_write: true,
+        };
+        let (planned, keys, _) =
+            plan_frames(&packet, vec![target("s100", 100), target("s244", 244)], &Plan::default(), None);
+        // Stream ids are minted fresh per split, so compare the layout.
+        assert_eq!(planned.len(), at_100.len(), "the plan is built at the smallest preference");
+        assert!(planned.iter().zip(&at_100).all(|(a, b)| a.len() == b.len()));
+        assert_eq!(keys.iter().map(|key| key.id.as_str()).collect::<Vec<_>>(), ["s100", "s244"]);
+    }
+
+    #[test]
+    fn a_packet_writer_is_packed_by_capacity_alongside_stream_writers() {
+        use rand::{Rng, SeedableRng};
+        let mut packet = packet(MessageType::Message, 32 * 1024);
+        rand::rngs::StdRng::seed_from_u64(17).fill(packet.payload.as_mut_slice());
+        let stream = |id: &str, limit: usize| LinkTarget {
+            key: LinkKey { id: id.into(), generation: 1 },
+            write_limit: Some(limit),
+            packet_capacity: None,
+            long_write: true,
+        };
+        let packet_writer = |id: &str, capacity: usize| LinkTarget {
+            key: LinkKey { id: id.into(), generation: 1 },
+            write_limit: Some(capacity),
+            packet_capacity: Some(capacity),
+            long_write: false,
+        };
+        let (frames, keys, _) = plan_frames(
+            &packet,
+            vec![stream("s100", 100), stream("s244", 244), packet_writer("p244", 244)],
+            &Plan::default(),
+            None,
+        );
+        let reference = frames_for_link(&packet, Some(100));
+        assert!(
+            frames.len() == reference.len() && frames.iter().zip(&reference).all(|(a, b)| a.len() == b.len()),
+            "the raised sequence fits the packet writer"
+        );
+        assert!(frames.iter().all(|frame| frame.len() <= 244));
+        assert_eq!(keys.iter().map(|key| key.id.as_str()).collect::<Vec<_>>(), ["s100", "s244", "p244"]);
+        let (frames, keys, _) = plan_frames(
+            &packet,
+            vec![stream("s100", 100), stream("s244", 244), packet_writer("p100", 100)],
+            &Plan::default(),
+            None,
+        );
+        assert!(
+            frames.len() == reference.len() && frames.iter().zip(&reference).all(|(a, b)| a.len() == b.len()),
+            "the stream writers keep their sequence"
+        );
+        assert_eq!(
+            keys.iter().map(|key| key.id.as_str()).collect::<Vec<_>>(),
+            ["s100", "s244"],
+            "the smallest incapable class is excluded, not handed frames it cannot send"
+        );
+    }
+
     #[test]
     fn plan_retries_same_peer_on_a_larger_notification_writer() {
         use rand::{Rng, SeedableRng};

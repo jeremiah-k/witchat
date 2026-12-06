@@ -618,30 +618,42 @@ mod server {
             let _ = self.refresh_stop.send(());
             self.stop_requested = true;
             let provider = self.provider.clone();
+            // Every wait below is bounded: a stalled native call must not
+            // park the remaining teardown. A step that outlives its bound
+            // leaves the rest to Drop's detached cleanup — the unsettled
+            // fields keep their values, so Drop stops or removes exactly
+            // what never settled — and the `false` return reports it.
             // The stop must be requested even if subscriber enumeration
             // never returns. The shutdown task owns both native operations.
             let stop = tokio::task::spawn_blocking(move || stop_and_confirm(&provider));
             self.observe_current_subscribers().await;
-            let stopped = stop.await.unwrap_or(false);
+            let stopped = tokio::time::timeout(crate::central::SHUTDOWN_DISCONNECT, stop)
+                .await
+                .is_ok_and(|joined| joined.unwrap_or(false));
             if stopped {
                 self.advertising = false;
             }
             let refresh_joined = match self.refresh_done.take() {
-                Some(done) => done.await.is_ok(),
+                Some(done) => tokio::time::timeout(crate::central::SHUTDOWN_DISCONNECT, done)
+                    .await
+                    .is_ok_and(|joined| joined.is_ok()),
                 None => true,
             };
             self.observe_current_subscribers().await;
             let characteristic = self.characteristic.clone();
             let tokens = self.tokens;
             let ctx = self.ctx.clone();
-            let handlers = tokio::task::spawn_blocking(move || {
-                let removed = remove_handlers(&characteristic, tokens);
-                // Stop refresh work in callbacks that raced the removal.
-                ctx.subscriber_callbacks.close();
-                removed
-            })
+            let handlers = tokio::time::timeout(
+                crate::central::SHUTDOWN_DISCONNECT,
+                tokio::task::spawn_blocking(move || {
+                    let removed = remove_handlers(&characteristic, tokens);
+                    // Stop refresh work in callbacks that raced the removal.
+                    ctx.subscriber_callbacks.close();
+                    removed
+                }),
+            )
             .await
-            .unwrap_or(false);
+            .is_ok_and(|joined| joined.unwrap_or(false));
             self.handlers_removed = handlers;
             // Callbacks that entered before removal may still own a deferral;
             // the radio is not released until they drain or the bound passes.
@@ -651,7 +663,10 @@ mod server {
                     .is_ok();
             self.ctx.links.lock().await.retain(|id, _| !id.starts_with("in:"));
             let notifiers = std::mem::take(&mut *self.ctx.notifiers.lock().unwrap_or_else(|p| p.into_inner()));
-            let joined = futures::future::join_all(notifiers).await.into_iter().all(|result| result.is_ok());
+            let joined =
+                tokio::time::timeout(crate::central::SHUTDOWN_DISCONNECT, futures::future::join_all(notifiers))
+                    .await
+                    .is_ok_and(|results| results.into_iter().all(|result| result.is_ok()));
             stopped && refresh_joined && handlers && joined && drained
         }
 

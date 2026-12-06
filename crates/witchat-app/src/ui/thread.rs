@@ -487,6 +487,7 @@ mod tests {
     #[test]
     fn without_a_receipt_the_handoff_failure_is_shown() {
         let mut inbox = crate::inbox::Inbox::default();
+        inbox.set_sending("m".into(), 40);
         inbox.set_transfer_failed("m".into(), true);
         assert_eq!(span_texts(&inbox, "m"), [" ! handoff unconfirmed"]);
     }

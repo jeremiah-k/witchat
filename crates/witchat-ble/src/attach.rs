@@ -74,7 +74,7 @@ pub(crate) async fn prepare_attach(
                             characteristic = Some(found);
                             break;
                         }
-                        Ok(None) => {}
+                        Ok(None) => capability_error = None,
                         Err(err) => capability_error = Some(err),
                     }
                 }
@@ -292,6 +292,7 @@ mod tests {
         disconnect_calls: Arc<AtomicU32>,
         properties: CharPropFlags,
         disconnect_result: Result<(), String>,
+        fresh_discovery_only: bool,
     }
 
     impl FakeAttach {
@@ -305,6 +306,7 @@ mod tests {
                 disconnect_calls: Arc::new(AtomicU32::new(0)),
                 properties: characteristic().properties,
                 disconnect_result: Ok(()),
+                fresh_discovery_only: false,
             }
         }
 
@@ -336,6 +338,12 @@ mod tests {
 
         async fn discover(&self) -> Result<Vec<Characteristic>, String> {
             self.discover_calls.fetch_add(1, AtomicOrdering::SeqCst);
+            if self.fresh_discovery_only
+                && (self.disconnect_calls.load(AtomicOrdering::SeqCst) == 0
+                    || self.connect_calls.load(AtomicOrdering::SeqCst) == 0)
+            {
+                return Ok(Vec::new());
+            }
             let mut found = characteristic();
             found.properties = self.properties;
             Ok(vec![found])
@@ -433,12 +441,14 @@ mod tests {
     async fn late_rediscovery_rebuilds_the_device_to_refresh_cached_services() {
         // A cached service never re-enumerates in btleplug, so the late
         // retry drops the device and discovers on a fresh connection.
-        let link = FakeAttach::new(Vec::new());
+        let mut link = FakeAttach::new(Vec::new());
+        link.fresh_discovery_only = true;
+        assert!(link.discover().await.unwrap().is_empty());
         let native = AtomicBool::new(false);
         let chars = rediscover_after_rebuild(&link, "AA:BB", &native).await.unwrap();
         assert_eq!(chars.len(), 1);
         assert_eq!(chars[0].uuid, CHARACTERISTIC_UUID);
-        assert_eq!(link.calls(), (1, 1, 0, 1), "one rebuild: disconnect, connect, discover");
+        assert_eq!(link.calls(), (1, 2, 0, 1), "one rebuild: disconnect, connect, discover");
     }
 
     #[tokio::test]

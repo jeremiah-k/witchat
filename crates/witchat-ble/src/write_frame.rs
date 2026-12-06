@@ -80,7 +80,19 @@ impl WriteFrame {
     }
 
     pub fn refuse(self) {
-        self.finish(WriteResult::Refused);
+        // Even a later refusal cannot erase an earlier native attempt.
+        self.fail();
+    }
+
+    #[cfg(target_os = "linux")]
+    fn try_datagram(&self, send: impl FnOnce() -> std::io::Result<()>) -> std::io::Result<Option<()>> {
+        if self.abandoned() {
+            return Ok(None);
+        }
+        match &self.admission {
+            Some(admission) => admission.datagram(send),
+            None => send().map(Some),
+        }
     }
 
     fn finish(self, evidence: WriteResult) {
@@ -106,6 +118,25 @@ impl WriteFence {
         }
         state.1 += 1;
         Some(WritePermit(self))
+    }
+
+    /// Linearize each native admission against shutdown, not just the frame permit.
+    pub fn try_start(&self, frame: &WriteFrame) -> bool {
+        let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        !state.0 && frame.try_start()
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn try_datagram(
+        &self,
+        frame: &WriteFrame,
+        send: impl FnOnce() -> std::io::Result<()>,
+    ) -> std::io::Result<Option<()>> {
+        let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if state.0 {
+            return Ok(None);
+        }
+        frame.try_datagram(send)
     }
 
     pub fn is_closed(&self) -> bool {
@@ -185,4 +216,25 @@ mod tests {
         drop(permit);
         tokio::time::timeout(Duration::from_secs(1), fence.wait_settled()).await.unwrap();
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn a_closed_fence_refuses_new_native_work_even_with_a_permit() {
+    let fence = WriteFence::default();
+    let _permit = fence.enter().unwrap();
+    let (frame, result) = WriteFrame::tracked(vec![1]);
+    fence.close();
+    assert!(!fence.try_start(&frame));
+    frame.refuse();
+    assert_eq!(result.await.unwrap().result, WriteResult::Refused);
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn refusal_after_native_start_is_uncertain() {
+    let (frame, result) = WriteFrame::tracked(vec![1]);
+    assert!(frame.try_start());
+    frame.refuse();
+    assert_eq!(result.await.unwrap().result, WriteResult::Uncertain);
 }

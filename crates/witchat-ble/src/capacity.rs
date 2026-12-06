@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use std::hash::Hash;
 
 pub(crate) struct CapacityLedger<A> {
-    entries: HashMap<A, (u64, usize)>,
+    entries: HashMap<A, (u64, usize, bool)>,
     revision: u64,
     limit: usize,
     overflow_min: usize,
@@ -18,11 +18,22 @@ impl<A: Copy + Eq + Hash> CapacityLedger<A> {
     /// observation can forget it: socket closure is not connection closure.
     /// Overflow preserves the lost minimum for the owner's lifetime.
     pub(crate) fn observe(&mut self, address: A, capacity: usize) -> bool {
+        self.record(address, capacity, false)
+    }
+
+    pub(crate) fn acquire(&mut self, address: A, capacity: usize) -> bool {
+        self.record(address, capacity, true)
+    }
+
+    fn record(&mut self, address: A, capacity: usize, acquired: bool) -> bool {
         self.revision += 1;
         if let Some(entry) = self.entries.get_mut(&address) {
-            *entry = (self.revision, entry.1.min(capacity));
+            // Replace only pre-exchange write evidence for the acquiring
+            // peer. Other observations, and all prior socket ceilings, stay.
+            let bound = if acquired && !entry.2 && entry.1 == 18 { capacity } else { entry.1.min(capacity) };
+            *entry = (self.revision, bound, entry.2 || acquired);
         } else if self.entries.len() < self.limit {
-            self.entries.insert(address, (self.revision, capacity));
+            self.entries.insert(address, (self.revision, capacity, acquired));
         } else {
             self.overflow_min = self.overflow_min.min(capacity);
             return true;
@@ -31,11 +42,11 @@ impl<A: Copy + Eq + Hash> CapacityLedger<A> {
     }
 
     pub(crate) fn bound(&self) -> usize {
-        self.entries.values().map(|(_, capacity)| *capacity).min().unwrap_or(usize::MAX).min(self.overflow_min)
+        self.entries.values().map(|(_, capacity, _)| *capacity).min().unwrap_or(usize::MAX).min(self.overflow_min)
     }
 
     pub(crate) fn snapshot(&self) -> Vec<(A, u64)> {
-        self.entries.iter().map(|(&address, &(revision, _))| (address, revision)).collect()
+        self.entries.iter().map(|(&address, &(revision, _, _))| (address, revision)).collect()
     }
 
     pub(crate) fn remove_if_current(&mut self, address: A, revision: u64) -> bool {
@@ -84,4 +95,18 @@ mod tests {
         ledger.observe(2, 180);
         assert_eq!(ledger.bound(), 18);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn acquisition_replaces_only_its_own_pre_exchange_write() {
+    let mut ledger = CapacityLedger::new(3);
+    ledger.observe(1, 18);
+    ledger.observe(2, 18);
+    ledger.acquire(1, 180);
+    assert_eq!(ledger.bound(), 18);
+    ledger.acquire(2, 512);
+    assert_eq!(ledger.bound(), 180);
+    ledger.acquire(1, 512);
+    assert_eq!(ledger.bound(), 180);
 }

@@ -26,7 +26,13 @@ pub fn is_already_scanning(err: &str) -> bool {
 /// reply"; btleplug surfaces backend messages verbatim.
 pub fn is_definitive_scan_rejection(err: &str) -> bool {
     let e = err.to_ascii_lowercase();
-    !(e.contains("timeout") || e.contains("timed out") || e.contains("in progress"))
+    !(is_already_scanning(err) || e.contains("timeout") || e.contains("timed out") || e.contains("in progress"))
+}
+
+/// BlueZ removed this client's discovery session (for example on power loss).
+#[cfg(target_os = "linux")]
+pub(crate) fn is_scan_already_stopped(err: &str) -> bool {
+    err.to_ascii_lowercase().contains("no discovery started")
 }
 
 pub fn explain_scan_error(err: &str) -> String {
@@ -216,4 +222,13 @@ mod tests {
         assert!(explain_write_error("50:c3", raw).contains("unreachable"));
         assert!(is_expected_attach_error("48:C1 missing bitchat characteristic"));
     }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn definitive_stop_evidence_is_not_a_generic_radio_error() {
+    assert!(is_scan_already_stopped("org.bluez.Error.Failed: No discovery started"));
+    assert!(!is_scan_already_stopped("org.bluez.Error.NotReady"));
+    assert!(!is_scan_already_stopped("Timeout waiting for reply"));
+    assert!(!is_definitive_scan_rejection("Already scanning"));
 }

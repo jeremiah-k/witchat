@@ -7,14 +7,18 @@
 //! negotiates both shortly after connecting and may change them later.
 
 /// Below this the MTU exchange has not happened yet (the ATT default is 23).
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 const NEGOTIATED_MIN: usize = 100;
 
 pub(crate) struct LinkLimit {
     /// BlueZ notification socket: the live shared frame limit of the socket
     /// (the smallest capacity any subscriber of it negotiated).
     #[cfg(target_os = "linux")]
-    notification_capacity: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
+    notification_capacity: Option<(std::sync::Arc<std::sync::atomic::AtomicUsize>, usize)>,
+    #[cfg(target_os = "linux")]
+    command_capacity: Option<usize>,
+    #[cfg(target_os = "linux")]
+    fast_only: bool,
     #[cfg(windows)]
     source: Option<platform::Source>,
     #[cfg(windows)]
@@ -23,19 +27,35 @@ pub(crate) struct LinkLimit {
 
 impl LinkLimit {
     /// `id` is the btleplug peripheral id, `AA:BB:CC:DD:EE:FF` on Windows.
-    pub(crate) async fn open(id: &str, fast_only: bool) -> Self {
+    pub(crate) async fn open(id: &str, fast_only: bool, service_uuid: uuid::Uuid) -> Result<Self, String> {
         #[cfg(windows)]
         {
+            let _ = service_uuid;
             let session = match parse_address(id) {
-                Some(addr) => tokio::task::spawn_blocking(move || platform::Source::open(addr)).await.ok().flatten(),
+                Some(addr) => tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    tokio::task::spawn_blocking(move || platform::Source::open(addr)),
+                )
+                .await
+                .map_err(|_| "native GATT session query timed out".to_owned())?
+                .map_err(|err| format!("native GATT session query failed: {err}"))?,
                 None => None,
             };
-            Self { source: session, fast_only }
+            Ok(Self { source: session, fast_only })
         }
-        #[cfg(not(windows))]
+        #[cfg(target_os = "linux")]
         {
-            let _ = (id, fast_only);
-            Self::unknown()
+            let command_capacity =
+                tokio::time::timeout(std::time::Duration::from_secs(2), bluez_command_capacity(id, service_uuid))
+                    .await
+                    .ok()
+                    .flatten();
+            Ok(Self { command_capacity, fast_only, ..Self::unknown() })
+        }
+        #[cfg(not(any(windows, target_os = "linux")))]
+        {
+            let _ = (id, fast_only, service_uuid);
+            Ok(Self::unknown())
         }
     }
 
@@ -44,7 +64,7 @@ impl LinkLimit {
         #[cfg(windows)]
         return Self { source: None, fast_only: false };
         #[cfg(target_os = "linux")]
-        return Self { notification_capacity: None };
+        return Self { notification_capacity: None, command_capacity: None, fast_only: false };
         #[cfg(not(any(windows, target_os = "linux")))]
         return Self {};
     }
@@ -63,13 +83,17 @@ impl LinkLimit {
     /// was planned lowers it live, because BlueZ can fan the socket out to
     /// every subscriber.
     #[cfg(target_os = "linux")]
-    pub(crate) fn for_notification(bound: std::sync::Arc<std::sync::atomic::AtomicUsize>) -> Self {
-        Self { notification_capacity: Some(bound) }
+    pub(crate) fn for_notification(bound: std::sync::Arc<std::sync::atomic::AtomicUsize>, ceiling: usize) -> Self {
+        Self { notification_capacity: Some((bound, ceiling)), command_capacity: None, fast_only: false }
     }
 
     pub(crate) fn packet_capacity(&self) -> Option<usize> {
         #[cfg(target_os = "linux")]
-        return self.notification_capacity.as_ref().map(|bound| bound.load(std::sync::atomic::Ordering::Relaxed));
+        return self
+            .notification_capacity
+            .as_ref()
+            .map(|(bound, ceiling)| bound.load(std::sync::atomic::Ordering::Relaxed).min(*ceiling))
+            .or_else(|| self.fast_only.then_some(self.command_capacity.unwrap_or(20)));
         #[cfg(windows)]
         return match self.source.as_ref() {
             Some(platform::Source::Client(client)) => Some(client.MaxNotificationSize().map(usize::from).unwrap_or(20)),
@@ -99,13 +123,46 @@ impl LinkLimit {
         self.packet_capacity().or_else(|| self.stream_limit())
     }
 
+    /// Actual single-command limit, including small negotiated payloads. An
+    /// absent measurement is not evidence that a write command can be large.
+    pub(crate) fn single_write_capacity(&self) -> Option<usize> {
+        #[cfg(windows)]
+        return self.packet_capacity().or_else(|| self.source.as_ref().and_then(|s| s.max_payload())).or(Some(20));
+        #[cfg(target_os = "linux")]
+        return self.packet_capacity().or(self.command_capacity).or(Some(20));
+        #[cfg(not(any(windows, target_os = "linux")))]
+        self.packet_capacity()
+    }
+
     /// Preferred stream write size, without another notification-size query.
     pub(crate) fn stream_limit(&self) -> Option<usize> {
         #[cfg(windows)]
         return self.source.as_ref().and_then(|s| s.max_payload()).filter(|n| *n >= NEGOTIATED_MIN);
-        #[cfg(not(windows))]
+        #[cfg(target_os = "linux")]
+        return self.command_capacity.filter(|n| *n >= NEGOTIATED_MIN);
+        #[cfg(not(any(windows, target_os = "linux")))]
         None
     }
+}
+
+#[cfg(target_os = "linux")]
+async fn bluez_command_capacity(id: &str, service_uuid: uuid::Uuid) -> Option<usize> {
+    let (adapter_path, device) = id.rsplit_once('/')?;
+    let adapter_name = adapter_path.rsplit('/').next()?;
+    let address = device.strip_prefix("dev_")?.replace('_', ":").parse().ok()?;
+    let session = bluer::Session::new().await.ok()?;
+    let device = session.adapter(adapter_name).ok()?.device(address).ok()?;
+    for service in device.services().await.ok()? {
+        if service.uuid().await.ok()? != service_uuid {
+            continue;
+        }
+        for characteristic in service.characteristics().await.ok()? {
+            if characteristic.uuid().await.ok()? == witchat_protocol::constants::CHARACTERISTIC_UUID {
+                return characteristic.mtu().await.ok();
+            }
+        }
+    }
+    None
 }
 
 pub(crate) fn parse_address(id: &str) -> Option<u64> {
@@ -152,20 +209,20 @@ mod tests {
     #[test]
     fn notification_limits_are_strict_even_below_the_stream_threshold() {
         let bound = Arc::new(AtomicUsize::new(64));
-        let notification = LinkLimit::for_notification(Arc::clone(&bound));
+        let notification = LinkLimit::for_notification(Arc::clone(&bound), 512);
         assert_eq!(notification.max_write(), Some(64));
         assert!(notification.accepts_frame(64));
         assert!(!notification.accepts_frame(65));
         assert!(LinkLimit::unknown().accepts_frame(65));
-        assert!(!LinkLimit::for_notification(Arc::new(AtomicUsize::new(32))).accepts_announce());
-        assert!(LinkLimit::for_notification(Arc::new(AtomicUsize::new(100))).accepts_announce());
+        assert!(!LinkLimit::for_notification(Arc::new(AtomicUsize::new(32)), 32).accepts_announce());
+        assert!(LinkLimit::for_notification(Arc::new(AtomicUsize::new(100)), 100).accepts_announce());
     }
 
     #[cfg(target_os = "linux")]
     #[test]
     fn a_subscriber_negotiating_less_lowers_the_notification_bound_live() {
         let bound = Arc::new(AtomicUsize::new(512));
-        let notification = LinkLimit::for_notification(Arc::clone(&bound));
+        let notification = LinkLimit::for_notification(Arc::clone(&bound), 512);
         assert!(notification.accepts_frame(300));
         bound.store(180, Ordering::Relaxed);
         assert!(!notification.accepts_frame(300), "a frame above the smallest subscriber must not be sent");
@@ -178,4 +235,16 @@ mod tests {
         assert_eq!(parse_address("AA:BB:CC:DD:EE:FF"), Some(0xAABB_CCDD_EEFF));
         assert_eq!(parse_address("not-a-mac"), None);
     }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn healing_cannot_raise_an_existing_socket_above_its_ceiling() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    let bound = Arc::new(AtomicUsize::new(18));
+    let limit = LinkLimit::for_notification(bound.clone(), 180);
+    bound.store(512, Ordering::Relaxed);
+    assert_eq!(limit.packet_capacity(), Some(180));
+    assert!(!limit.accepts_frame(200));
 }

@@ -90,7 +90,7 @@ pub(crate) async fn run_link<G: NativeGatt>(
         }
         let reliable = reliable_write_type(&characteristic);
         let fast_ok = characteristic.properties.contains(CharPropFlags::WRITE_WITHOUT_RESPONSE);
-        let max_write = limit.max_write();
+        let max_write = limit.single_write_capacity();
         if max_write.is_some() && max_write != logged_limit {
             info!(%id, max_write, fast_ok, "BLE link write size");
             logged_limit = max_write;
@@ -112,14 +112,28 @@ pub(crate) async fn run_link<G: NativeGatt>(
                 && !ctx.write_fence.is_closed()
                 && tokio::time::Instant::now() < deadline
         };
+        let admit = |mode| {
+            let fits = limit.accepts_frame(frame.data.len())
+                && (mode != WriteType::WithoutResponse
+                    || frame.data.len() <= limit.single_write_capacity().unwrap_or(20));
+            let (ctx, id, current, frame) = (&ctx, &id, &current, &frame);
+            async move {
+                if !fits {
+                    return false;
+                }
+                let links = ctx.links.lock().await;
+                links.get(id).is_some_and(|link| link.is_writer(current))
+                    && tokio::time::Instant::now() < deadline
+                    && ctx.write_fence.try_start(frame)
+            }
+        };
         let mut native_in_progress = false;
         let result = tokio::time::timeout_at(deadline, async {
             if tokio::time::Instant::now() >= deadline {
                 return Err("frame deadline expired before write".into());
             }
             let result =
-                write_frame(&gatt, &characteristic, kind, &frame, max_write, may_retry(), &mut native_in_progress)
-                    .await;
+                write_frame(&gatt, &characteristic, kind, &frame, max_write, admit, &mut native_in_progress).await;
             if matches!(&result, Err(msg) if is_transient_write_error(msg)) {
                 debug!(%id, "transient GATT write error; retrying once");
                 tokio::time::sleep(Duration::from_millis(150)).await;
@@ -130,7 +144,7 @@ pub(crate) async fn run_link<G: NativeGatt>(
                         kind,
                         &frame,
                         max_write,
-                        may_retry(),
+                        admit,
                         &mut native_in_progress,
                     )
                     .await;
@@ -222,7 +236,8 @@ pub(crate) async fn run_link<G: NativeGatt>(
             // address quarantine may never make; leave the shared ACL to
             // the phone and the OS.
             let inbound_live = links.iter().any(|(other, link)| {
-                inbound_address(other).is_some_and(|address| same_device_address(&id, address))
+                link.is_writable()
+                    && inbound_address(other).is_some_and(|address| same_device_address(&id, address))
                     && same_adapter(&id, link)
             });
             (stopping || !inbound_live, !stopping && inbound_live)
@@ -246,9 +261,8 @@ pub(crate) async fn run_link<G: NativeGatt>(
             }
         }
     } else if left_to_inbound {
-        // No release was attempted, so none is confirmed; the device stays
-        // connected to the phone's inbound link.
-        ctx.shutdown_cleanup_failed.lock().await.observe(&id);
+        // This is an intentional handoff, not a failed native disconnect.
+        // The attach history already retains the address for the OS census.
         info!(%id, "inbound link still holds the device; leaving the connection to it");
     }
     // Attach will not publish a replacement while this reservation exists.
@@ -259,7 +273,7 @@ pub(crate) async fn run_link<G: NativeGatt>(
 /// The address an inbound link id carries: `in:<address>` on Windows,
 /// `in:bluez:<address>` on BlueZ.
 #[cfg(target_os = "linux")]
-fn same_adapter(id: &str, link: &Link) -> bool {
+pub(crate) fn same_adapter(id: &str, link: &Link) -> bool {
     id.rsplit_once('/')
         .and_then(|(path, _)| path.rsplit('/').next())
         .zip(link.inbound_adapter.as_deref())
@@ -267,11 +281,11 @@ fn same_adapter(id: &str, link: &Link) -> bool {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn same_adapter(_id: &str, _link: &Link) -> bool {
+pub(crate) fn same_adapter(_id: &str, _link: &Link) -> bool {
     true
 }
 
-fn inbound_address(link_id: &str) -> Option<&str> {
+pub(crate) fn inbound_address(link_id: &str) -> Option<&str> {
     link_id.strip_prefix("in:bluez:").or_else(|| link_id.strip_prefix("in:"))
 }
 
@@ -304,17 +318,17 @@ fn pick_write_type(len: usize, fast_ok: bool, max_write: Option<usize>, reliable
     }
 }
 
-async fn write_frame(
+async fn write_frame<F: std::future::Future<Output = bool>>(
     gatt: &dyn NativeGatt,
     characteristic: &Characteristic,
     preferred: WriteType,
     frame: &WriteFrame,
     max_write: Option<usize>,
-    may_retry: impl std::future::Future<Output = bool>,
+    admit: impl Fn(WriteType) -> F,
     native_in_progress: &mut bool,
 ) -> Result<WriteType, String> {
     let write = |kind| gatt.write(characteristic, &frame.data, kind);
-    if !frame.try_start() {
+    if !admit(preferred).await {
         return Err("frame admission expired before native write".into());
     }
     *native_in_progress = true;
@@ -324,7 +338,7 @@ async fn write_frame(
         Ok(()) => Ok(preferred),
         Err(err) => {
             // A retired object or closed link needs a fresh attachment.
-            if is_stale_object_error(&err) || is_closed_link_error(&err) || !may_retry.await {
+            if is_stale_object_error(&err) || is_closed_link_error(&err) {
                 return Err(err);
             }
             let (other, capability) = match preferred {
@@ -335,11 +349,11 @@ async fn write_frame(
             // packet; a frame that needed the reliable type's long write
             // cannot fall back to one.
             if !characteristic.properties.contains(capability)
-                || (other == WriteType::WithoutResponse && frame.data.len() > max_write.unwrap_or(usize::MAX))
+                || (other == WriteType::WithoutResponse && frame.data.len() > max_write.unwrap_or(20))
             {
                 return Err(err);
             }
-            if !frame.try_start() {
+            if !admit(other).await {
                 return Err(err);
             }
             *native_in_progress = true;
@@ -360,21 +374,10 @@ async fn write_frame(
 /// write-with-response can do long (prepared) writes.
 fn reliable_write_type(ch: &Characteristic) -> WriteType {
     let props = ch.properties;
-    #[cfg(windows)]
-    {
-        if props.contains(CharPropFlags::WRITE) {
-            WriteType::WithResponse
-        } else {
-            WriteType::WithoutResponse
-        }
-    }
-    #[cfg(not(windows))]
-    {
-        if props.contains(CharPropFlags::WRITE_WITHOUT_RESPONSE) {
-            WriteType::WithoutResponse
-        } else {
-            WriteType::WithResponse
-        }
+    if props.contains(CharPropFlags::WRITE) {
+        WriteType::WithResponse
+    } else {
+        WriteType::WithoutResponse
     }
 }
 
@@ -613,7 +616,13 @@ mod tests {
                 WriteType::WithoutResponse,
                 &frame,
                 None,
-                async { owns_link },
+                {
+                    let admitted = std::cell::Cell::new(false);
+                    move |_| {
+                        let first = !admitted.replace(true);
+                        std::future::ready(first || owns_link)
+                    }
+                },
                 &mut false,
             )
             .await;
@@ -634,7 +643,18 @@ mod tests {
             WriteType::WithoutResponse,
             &frame,
             None,
-            std::future::pending(),
+            {
+                let admitted = std::cell::Cell::new(false);
+                move |_| {
+                    let retry = admitted.replace(true);
+                    async move {
+                        if retry {
+                            std::future::pending::<()>().await;
+                        }
+                        true
+                    }
+                }
+            },
             &mut active,
         );
 
@@ -646,18 +666,28 @@ mod tests {
     #[tokio::test]
     async fn alternate_write_reports_successful_mode() {
         let gatt = FakeGatt::new(vec![Err("write refused".into()), Ok(())]);
-        let frame = WriteFrame::untracked(vec![1]);
-        let result =
-            write_frame(&gatt, &characteristic(), WriteType::WithResponse, &frame, None, async { true }, &mut false)
-                .await;
+        let (frame, receipt) = WriteFrame::tracked(vec![1]);
+        let result = write_frame(
+            &gatt,
+            &characteristic(),
+            WriteType::WithResponse,
+            &frame,
+            Some(20),
+            |_| std::future::ready(frame.try_start()),
+            &mut false,
+        )
+        .await;
         assert_eq!(result, Ok(WriteType::WithoutResponse));
+        assert_eq!(gatt.calls().0, 2);
+        frame.complete(true);
+        assert_eq!(receipt.await.unwrap().result, crate::write_frame::WriteResult::HandedOff);
     }
 
     #[tokio::test]
     async fn a_frame_that_needed_the_reliable_type_does_not_fall_back_below_the_write_size() {
         // Preferred WithResponse fails with an ordinary error on a 101-byte
         // frame; the unacknowledged alternate would exceed a 100-byte link.
-        for (max_write, expected_calls) in [(Some(100), 1), (Some(101), 2), (None, 2)] {
+        for (max_write, expected_calls) in [(Some(64), 1), (Some(100), 1), (Some(101), 2), (None, 1)] {
             let gatt = FakeGatt::new(vec![Err("write refused".into()), Ok(())]);
             let frame = WriteFrame::untracked(vec![0; 101]);
             let result = write_frame(
@@ -666,7 +696,7 @@ mod tests {
                 WriteType::WithResponse,
                 &frame,
                 max_write,
-                async { true },
+                |_| async { true },
                 &mut false,
             )
             .await;
@@ -728,14 +758,11 @@ mod tests {
             link
         };
         h.ctx.links.lock().await.insert(format!("in:{address}"), link);
-        // Seed the evidence first, so the skip proves it stays unconfirmed
-        // rather than that nothing was ever recorded.
-        h.ctx.shutdown_cleanup_failed.lock().await.observe(id);
         h.ctx.links.lock().await.remove(id);
         tx.send(WriteFrame::untracked(vec![1])).await.unwrap();
         h.writer_exited().await;
         assert_eq!(gatt.calls(), (0, 0), "the shared device connection stays with the inbound link");
-        assert!(!h.ctx.shutdown_cleanup_failed.lock().await.confirmed_empty());
+        assert!(h.ctx.shutdown_cleanup_failed.lock().await.confirmed_empty());
     }
 
     #[tokio::test]
@@ -746,10 +773,21 @@ mod tests {
         // disconnects, keeping the release evidence it always produced.
         let h = Harness::new();
         let gatt = FakeGatt::new(Vec::new()).with_disconnects(vec![Ok(())]);
-        let id = "AA:BB";
+        let address = "AA:BB:CC:DD:EE:FF";
+        #[cfg(target_os = "linux")]
+        let id = "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF";
+        #[cfg(not(target_os = "linux"))]
+        let id = address;
         h.run(id, gatt.clone()).await;
         let (inbound_tx, _inbound_rx) = mpsc::channel(LINK_QUEUE);
-        h.ctx.links.lock().await.insert(format!("in:{id}"), Link::inbound(inbound_tx, h.limit.clone()));
+        let link = Link::inbound(inbound_tx, h.limit.clone());
+        #[cfg(target_os = "linux")]
+        let link = {
+            let mut link = link;
+            link.inbound_adapter = Some("hci0".into());
+            link
+        };
+        h.ctx.links.lock().await.insert(format!("in:{address}"), link);
         h.ctx.shutdown_cleanup_failed.lock().await.observe(id);
         h.ctx.write_fence.close();
         h.stop.send_replace(true);

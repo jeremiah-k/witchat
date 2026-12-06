@@ -219,6 +219,10 @@ impl Link {
         self.generation
     }
 
+    pub(crate) fn is_writable(&self) -> bool {
+        !self.tx.is_closed()
+    }
+
     pub(crate) fn is_writer(&self, writer: &mpsc::WeakSender<WriteFrame>) -> bool {
         writer.upgrade().is_some_and(|sender| self.tx.same_channel(&sender))
     }
@@ -300,6 +304,8 @@ pub struct ShutdownReport {
     pub radio_released: bool,
     /// Addresses the OS still reports connected after local release.
     pub os_held_links: Vec<String>,
+    /// Addresses conclusively disconnected on every relevant queried adapter.
+    pub os_disconnected_links: Vec<String>,
     /// True only when every connection the radio owner observed was
     /// queried and answered: a failed query, an omitted peer, or native
     /// operations that may still change the census keep it false.
@@ -496,6 +502,9 @@ impl BleCentral {
         if *scan_owned && !self.scan_alive.load(Ordering::SeqCst) && !self.stop_owned_scan(&mut scan_owned).await {
             return Err("previous BLE scan did not settle".into());
         }
+        if self.stopping.load(Ordering::SeqCst) {
+            return Err("BLE shutting down".into());
+        }
         // Record the potential native owner before the await. A dropped
         // start future does not prove discovery was never started.
         let prior_owner = *scan_owned;
@@ -530,11 +539,19 @@ impl BleCentral {
     }
 
     async fn stop_owned_scan(&self, scan_owned: &mut bool) -> bool {
+        // Discovery is no longer usable even if native ownership is uncertain.
+        // The next start must settle that owner before attempting a new scan.
+        self.scan_alive.store(false, Ordering::SeqCst);
         if !*scan_owned {
             return true;
         }
         match self.adapter.stop_scan().await {
             Ok(()) => {
+                *scan_owned = false;
+                true
+            }
+            #[cfg(target_os = "linux")]
+            Err(err) if crate::scan_error::is_scan_already_stopped(&err.to_string()) => {
                 *scan_owned = false;
                 true
             }
@@ -728,20 +745,22 @@ impl BleCentral {
                 // by the phone's Bluetooth address in both backends.
                 let address = p.address().to_string();
                 {
-                    // A phone already subscribed to our GATT server carries
-                    // traffic both ways on platforms with a per-phone writer.
-                    // A shared BlueZ socket does not establish that binding.
+                    // A live inbound writer can substitute for an outbound
+                    // attachment only on the same adapter and for its observed
+                    // address. Read its current announce capacity each time.
                     let links = self.links.lock().await;
                     let addressed = links.iter().any(|(link_id, link)| {
-                        !link.tx.is_closed()
+                        link.is_writable()
                             && link.limit.accepts_announce()
-                            && link_id.strip_prefix("in:").is_some_and(|suffix| suffix.eq_ignore_ascii_case(&address))
+                            && writer::inbound_address(link_id)
+                                .is_some_and(|suffix| suffix.eq_ignore_ascii_case(&address))
+                            && writer::same_adapter(&id, link)
                     });
                     if addressed
                         || links.contains_key(&id)
-                        || links
-                            .get(&format!("in:{id}"))
-                            .is_some_and(|link| !link.tx.is_closed() && link.limit.accepts_announce())
+                        || links.get(&format!("in:{id}")).is_some_and(|link| {
+                            link.is_writable() && link.limit.accepts_announce() && writer::same_adapter(&id, link)
+                        })
                     {
                         continue;
                     }
@@ -897,7 +916,18 @@ impl BleCentral {
         // deadline still bounds the headless process if the query stalls.
         let fast_only = !characteristic.properties.contains(CharPropFlags::WRITE)
             && characteristic.properties.contains(CharPropFlags::WRITE_WITHOUT_RESPONSE);
-        let limit = Arc::new(LinkLimit::open(&id, fast_only).await);
+        let limit = match LinkLimit::open(&id, fast_only, characteristic.service_uuid).await {
+            Ok(limit) => Arc::new(limit),
+            Err(err) => {
+                self.note_cancelled_attach();
+                self.unsettled_addresses.lock().await.insert(id.clone());
+                return Err(format!("{name}: {err}"));
+            }
+        };
+        #[cfg(target_os = "linux")]
+        if fast_only && !limit.accepts_announce() {
+            return Err(format!("{name}: write-command capacity cannot carry a mesh announce"));
+        }
         let heard = Arc::new(Heard::new());
         if self.stopping.load(Ordering::SeqCst) {
             return Err(format!("{name}: shutting down"));
@@ -1057,18 +1087,23 @@ impl BleCentral {
         let writers = self.link_writers(frame.len(), skip, targets).await;
         let results = futures::future::join_all(writers.into_iter().map(|(link, tx)| async move {
             let deadline = tokio::time::Instant::now() + LINK_STALL;
-            let (write, receipt, admission) = WriteFrame::tracked_until(frame.to_vec(), deadline);
-            if tx.send_timeout(write, LINK_STALL).await.is_err() {
+            let (write, mut receipt, admission) = WriteFrame::tracked_until(frame.to_vec(), deadline);
+            if tx.send_timeout(write, deadline.saturating_duration_since(tokio::time::Instant::now())).await.is_err() {
                 return None;
             }
             self.count_queued(&link, frame.len()).await;
-            match tokio::time::timeout_at(deadline, receipt).await {
+            let result = tokio::select! {
+                biased;
+                result = &mut receipt => result.ok(),
+                _ = tokio::time::sleep_until(deadline) => receipt.try_recv().ok(),
+            };
+            match result {
                 // No handoff entry: the frame was refused without a native
                 // call, so the caller keeps its retry.
-                Ok(Ok(receipt)) if receipt.result == crate::write_frame::WriteResult::Refused => None,
-                Ok(Ok(receipt)) => Some(LinkHandoff { link, handed_off: handoff_on_time(&receipt, deadline) }),
-                _ if admission.cancel_before_start() => None,
-                _ => Some(LinkHandoff { link, handed_off: false }),
+                Some(receipt) if receipt.result == crate::write_frame::WriteResult::Refused => None,
+                Some(receipt) => Some(LinkHandoff { link, handed_off: handoff_on_time(&receipt, deadline) }),
+                None if admission.cancel_before_start() => None,
+                None => Some(LinkHandoff { link, handed_off: false }),
             }
         }))
         .await;
@@ -1211,7 +1246,12 @@ impl BleCentral {
                 let mut held = progress.lock().unwrap_or_else(|p| p.into_inner()).clone();
                 held.sort_unstable();
                 held.dedup();
-                ShutdownReport { radio_released: false, os_held_links: held, os_held_links_known: false }
+                ShutdownReport {
+                    radio_released: false,
+                    os_held_links: held,
+                    os_disconnected_links: Vec::new(),
+                    os_held_links_known: false,
+                }
             }
         }
     }
@@ -1349,7 +1389,7 @@ impl BleCentral {
         #[cfg(target_os = "linux")]
         observed_ids.extend(ids.into_iter().chain(subscribers));
         #[cfg(target_os = "linux")]
-        let (held, held_known) = {
+        let (held, held_known, mut disconnected_links) = {
             let has_notification_adapter = notification_adapter.is_some();
             let inbound = match notification_adapter {
                 Some(adapter) => crate::bluez_server::connected_subscribers(&adapter, &observed_ids, &progress).await,
@@ -1372,7 +1412,13 @@ impl BleCentral {
         };
         #[cfg(not(any(windows, target_os = "linux")))]
         let (held, held_known) = (Vec::<String>::new(), ids.is_empty() && observed_ids.is_empty());
+        #[cfg(not(target_os = "linux"))]
+        let disconnected_links = Vec::new();
         let native_settled = !self.native_operation_unknown.load(Ordering::SeqCst) && self.write_fence.is_settled();
+        #[cfg(target_os = "linux")]
+        if !native_settled || !peripheral_released || !writers_finished || !disconnected || cleanup_incomplete {
+            disconnected_links.clear();
+        }
         // A native operation can still change the census after a query returns.
         let held_known = held_known
             && peripheral_released
@@ -1390,7 +1436,12 @@ impl BleCentral {
             os_held_links_known = held_known,
             "BLE shutdown report"
         );
-        ShutdownReport { radio_released: released, os_held_links: held, os_held_links_known: held_known }
+        ShutdownReport {
+            radio_released: released,
+            os_held_links: held,
+            os_disconnected_links: disconnected_links,
+            os_held_links_known: held_known,
+        }
     }
 
     /// Headless shutdown fences native writes before releasing the links.
@@ -1543,7 +1594,7 @@ async fn linux_held_outbound(
         return Vec::new();
     }
     let Ok(Ok(peripherals)) = tokio::time::timeout(QUERY, adapter.peripherals()).await else {
-        return wanted.into_iter().map(|id| (id, None)).collect();
+        return wanted.into_iter().map(|id| (observation_address(&id), None)).collect();
     };
     let by_id: HashMap<_, _> = peripherals.iter().map(|peripheral| (peripheral.id().to_string(), peripheral)).collect();
     let dual_origin = &dual_origin;
@@ -1561,7 +1612,7 @@ async fn linux_held_outbound(
                     // address separately, so there is nothing to add.
                     return None;
                 }
-                return Some((id, None));
+                return Some((observation_address(&id), None));
             };
             let address = peripheral.address().to_string();
             let connected = tokio::time::timeout(QUERY, peripheral.is_connected()).await.ok().and_then(Result::ok);
@@ -1580,13 +1631,22 @@ async fn linux_held_outbound(
 /// state is known only when every adapter that observed it answered
 /// definitively. Addresses no adapter observed stay unknown.
 #[cfg(target_os = "linux")]
+fn observation_address(id: &str) -> String {
+    let raw = id.strip_prefix("in:bluez:").or_else(|| id.strip_prefix("in:")).unwrap_or(id);
+    raw.rsplit('/')
+        .next()
+        .and_then(|part| part.strip_prefix("dev_"))
+        .map_or_else(|| raw.to_ascii_uppercase(), |part| part.replace('_', ":").to_ascii_uppercase())
+}
+
+#[cfg(target_os = "linux")]
 fn merge_held_observations(
     first: Vec<(String, Option<bool>)>,
     second: Vec<(String, Option<bool>)>,
-) -> (Vec<String>, bool) {
+) -> (Vec<String>, bool, Vec<String>) {
     let mut by_id: HashMap<String, (bool, bool)> = HashMap::new();
     for (id, connected) in first.into_iter().chain(second) {
-        let entry = by_id.entry(id).or_insert((false, true));
+        let entry = by_id.entry(observation_address(&id)).or_insert((false, true));
         match connected {
             Some(true) => entry.0 = true,
             Some(false) => {}
@@ -1597,7 +1657,10 @@ fn merge_held_observations(
     let known = by_id.values().all(|(_, known)| *known);
     held.sort_unstable();
     held.dedup();
-    (held, known)
+    let mut disconnected: Vec<_> =
+        by_id.into_iter().filter(|(_, (held, known))| !held && *known).map(|(id, _)| id).collect();
+    disconnected.sort_unstable();
+    (held, known, disconnected)
 }
 
 /// Retain positive observations without treating failed queries as a negative.
@@ -1719,7 +1782,7 @@ fn publish_silent_removals(
 
 /// A handoff counts against a link's deadline when the writer recorded it
 /// before the deadline, not when the caller's poll happened to read it:
-/// `timeout_at` polls the receipt before the timer, so a frame finishing
+/// a receipt can be ready alongside its timer, so a frame finishing
 /// just after the deadline would otherwise ride an on-time poll, and a frame
 /// finishing before it stays on-time however late the read.
 fn handoff_on_time(receipt: &crate::write_frame::WriteReceipt, deadline: tokio::time::Instant) -> bool {
@@ -1821,23 +1884,31 @@ mod tests {
     fn merged_adapter_observations_held_on_either_adapter_and_known_only_when_all_answered() {
         // A saved phone disconnected on the advertising adapter but still
         // held by the central adapter's adapter must report held.
-        let (held, known) = merge_held_observations(vec![("AA".into(), Some(false))], vec![("AA".into(), Some(true))]);
+        let (held, known, disconnected) =
+            merge_held_observations(vec![("AA".into(), Some(false))], vec![("AA".into(), Some(true))]);
+        assert!(disconnected.is_empty());
         assert_eq!(held, vec!["AA".to_string()]);
         assert!(known);
         // Disconnected on both adapters is a complete negative.
         assert_eq!(
             merge_held_observations(vec![("AA".into(), Some(false))], vec![("AA".into(), Some(false))]),
-            (Vec::<String>::new(), true)
+            (Vec::<String>::new(), true, vec!["AA".to_owned()])
         );
         // An address only the advertising adapter answered stays conclusive.
-        assert_eq!(merge_held_observations(vec![("AA".into(), Some(false))], Vec::new()), (Vec::<String>::new(), true));
+        assert_eq!(
+            merge_held_observations(vec![("AA".into(), Some(false))], Vec::new()),
+            (Vec::<String>::new(), true, vec!["AA".to_owned()])
+        );
         // A failed query on one adapter keeps the address unknown even when
         // the other adapter answered.
         assert_eq!(
             merge_held_observations(vec![("AA".into(), None)], vec![("AA".into(), Some(false))]),
-            (Vec::<String>::new(), false)
+            (Vec::<String>::new(), false, Vec::<String>::new())
         );
-        assert_eq!(merge_held_observations(Vec::new(), vec![("AA".into(), None)]), (Vec::<String>::new(), false));
+        assert_eq!(
+            merge_held_observations(Vec::new(), vec![("AA".into(), None)]),
+            (Vec::<String>::new(), false, Vec::<String>::new())
+        );
     }
 
     #[tokio::test]

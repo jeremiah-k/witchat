@@ -43,6 +43,25 @@ impl BleCentral {
         Ok(())
     }
 
+    #[cfg(windows)]
+    async fn windows_advertising_status(&self) -> Result<String, PeripheralError> {
+        let provider = self
+            .server
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .map(Server::provider)
+            .ok_or_else(|| PeripheralError::Other("Windows peripheral startup produced no server".into()))?;
+        let query = tokio::task::spawn_blocking(move || server::advertising_status(&provider));
+        match tokio::time::timeout(crate::central::SHUTDOWN_DISCONNECT, query).await {
+            Ok(Ok(result)) => result,
+            _ => {
+                self.native_operation_unknown.store(true, std::sync::atomic::Ordering::SeqCst);
+                Err(PeripheralError::Other("Windows advertising status query did not settle".into()))
+            }
+        }
+    }
+
     /// Publish the bitchat service and advertise it. Returns a status line.
     pub async fn start_peripheral(&self) -> Result<String, PeripheralError> {
         #[cfg(any(windows, target_os = "linux"))]
@@ -52,8 +71,13 @@ impl BleCentral {
             if self.write_fence.is_closed() {
                 return Err(PeripheralError::Unsupported("BLE radio is stopping"));
             }
+            #[cfg(target_os = "linux")]
             if let Some(server) = self.server.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
                 return Ok(server.status());
+            }
+            #[cfg(windows)]
+            if self.server.lock().unwrap_or_else(|p| p.into_inner()).is_some() {
+                return self.windows_advertising_status().await;
             }
         }
         #[cfg(any(windows, target_os = "linux"))]
@@ -74,6 +98,7 @@ impl BleCentral {
                     observed_addresses: self.observed_addresses.clone(),
                     resumed_sessions: Default::default(),
                     subscriber_refresh: Default::default(),
+                    subscriber_callbacks: Default::default(),
                     failed_notifiers: Default::default(),
                     pending_announces: Default::default(),
                     refresh_needed: Default::default(),
@@ -87,11 +112,7 @@ impl BleCentral {
             }
             drop(startup);
             self.finish_windows_startup().await?;
-            let server = self.server.lock().unwrap_or_else(|p| p.into_inner());
-            server
-                .as_ref()
-                .map(Server::status)
-                .ok_or_else(|| PeripheralError::Other("Windows peripheral startup produced no server".into()))
+            self.windows_advertising_status().await
         }
         #[cfg(target_os = "linux")]
         {
@@ -180,6 +201,7 @@ mod server {
         pub assemblers: StdMutex<Vec<(String, GattSession, Instant, NotificationStreamAssembler)>>,
         pub subscriber_sessions: StdMutex<HashMap<String, GattSession>>,
         pub subscriber_refresh: StdMutex<()>,
+        pub subscriber_callbacks: StdMutex<bool>,
         // None means unreachable until the native subscription changes.
         pub failed_notifiers: StdMutex<HashMap<String, Option<Instant>>>,
         pub observed_addresses: Arc<Mutex<AddressHistory>>,
@@ -199,8 +221,9 @@ mod server {
         provider: GattServiceProvider,
         characteristic: GattLocalCharacteristic,
         tokens: [i64; 3],
-        status: GattServiceProviderAdvertisementStatus,
         advertising: bool,
+        stop_requested: bool,
+        handlers_removed: bool,
         ctx: Arc<Ctx>,
         refresh_stop: std::sync::mpsc::Sender<()>,
         refresh_done: Option<tokio::sync::oneshot::Receiver<()>>,
@@ -393,6 +416,11 @@ mod server {
                 drop(refresh_ctx);
                 let _ = finished.send(());
             }) {
+                // Advertising was accepted, and a subscriber may already
+                // have arrived before the refresh worker was published.
+                ctx.startup_uncertain.store(true, Ordering::SeqCst);
+                let snapshot = subscriber_snapshot(&characteristic);
+                record_subscribers(&mut ctx.observed_addresses.blocking_lock(), &snapshot);
                 let _ = characteristic.RemoveWriteRequested(tokens[0]);
                 let _ = characteristic.RemoveReadRequested(tokens[1]);
                 let _ = characteristic.RemoveSubscribedClientsChanged(tokens[2]);
@@ -405,8 +433,9 @@ mod server {
                 provider,
                 characteristic,
                 tokens,
-                status,
                 advertising: true,
+                stop_requested: false,
+                handlers_removed: false,
                 ctx,
                 refresh_stop,
                 refresh_done: Some(refresh_done),
@@ -416,17 +445,37 @@ mod server {
         pub(crate) async fn shutdown(mut self) -> bool {
             self.ctx.stopping.send_replace(true);
             let _ = self.refresh_stop.send(());
+            self.stop_requested = true;
+            let provider = self.provider.clone();
+            // The stop must be requested even if subscriber enumeration
+            // never returns. The shutdown task owns both native operations.
+            let stop = tokio::task::spawn_blocking(move || stop_and_confirm(&provider));
             self.observe_current_subscribers().await;
-            let stopped = self.stop_advertising();
+            let stopped = stop.await.unwrap_or(false);
+            if stopped {
+                self.advertising = false;
+            }
             let refresh_joined = match self.refresh_done.take() {
                 Some(done) => done.await.is_ok(),
                 None => true,
             };
             self.observe_current_subscribers().await;
+            let characteristic = self.characteristic.clone();
+            let tokens = self.tokens;
+            let ctx = self.ctx.clone();
+            let handlers = tokio::task::spawn_blocking(move || {
+                let removed = remove_handlers(&characteristic, tokens);
+                // Wait for callbacks that entered before handler removal.
+                *ctx.subscriber_callbacks.lock().unwrap_or_else(|p| p.into_inner()) = true;
+                removed
+            })
+            .await
+            .unwrap_or(false);
+            self.handlers_removed = handlers;
             self.ctx.links.lock().await.retain(|id, _| !id.starts_with("in:"));
             let notifiers = std::mem::take(&mut *self.ctx.notifiers.lock().unwrap_or_else(|p| p.into_inner()));
             let joined = futures::future::join_all(notifiers).await.into_iter().all(|result| result.is_ok());
-            stopped && refresh_joined && joined
+            stopped && refresh_joined && handlers && joined
         }
 
         async fn observe_current_subscribers(&self) {
@@ -439,34 +488,69 @@ mod server {
             }
         }
 
-        fn stop_advertising(&mut self) -> bool {
-            if self.advertising {
-                if let Err(err) = self.provider.StopAdvertising() {
-                    warn!(%err, "could not confirm Windows advertising stopped");
-                    return false;
-                }
-                self.advertising = false;
-            }
-            true
+        pub(super) fn provider(&self) -> GattServiceProvider {
+            self.provider.clone()
         }
+    }
 
-        pub(crate) fn status(&self) -> String {
-            if self.status == GattServiceProviderAdvertisementStatus::StartedWithoutAllAdvertisementData {
-                "advertising bitchat service (Windows trimmed some advertisement data)".into()
-            } else {
-                "advertising bitchat service: phones can connect to this PC".into()
-            }
+    pub(super) fn advertising_status(provider: &GattServiceProvider) -> Result<String, PeripheralError> {
+        let status = provider.AdvertisementStatus().map_err(win("advertising status"))?;
+        if status == GattServiceProviderAdvertisementStatus::Started {
+            Ok("advertising bitchat service: phones can connect to this PC".into())
+        } else if status == GattServiceProviderAdvertisementStatus::StartedWithoutAllAdvertisementData {
+            Ok("advertising bitchat service (Windows trimmed some advertisement data)".into())
+        } else {
+            Err(PeripheralError::Other(format!("GATT server is not advertising (status {})", status.0)))
         }
+    }
+
+    fn stop_and_confirm(provider: &GattServiceProvider) -> bool {
+        if let Err(err) = provider.StopAdvertising() {
+            warn!(%err, "could not confirm Windows advertising stopped");
+            return false;
+        }
+        for _ in 0..20 {
+            if provider.AdvertisementStatus().ok() == Some(GattServiceProviderAdvertisementStatus::Stopped) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        false
+    }
+
+    fn remove_handlers(characteristic: &GattLocalCharacteristic, tokens: [i64; 3]) -> bool {
+        let write = characteristic.RemoveWriteRequested(tokens[0]);
+        let read = characteristic.RemoveReadRequested(tokens[1]);
+        let subscribers = characteristic.RemoveSubscribedClientsChanged(tokens[2]);
+        write.is_ok() && read.is_ok() && subscribers.is_ok()
     }
 
     impl Drop for Server {
         fn drop(&mut self) {
             self.ctx.stopping.send_replace(true);
             let _ = self.refresh_stop.send(());
-            let _ = self.characteristic.RemoveWriteRequested(self.tokens[0]);
-            let _ = self.characteristic.RemoveReadRequested(self.tokens[1]);
-            let _ = self.characteristic.RemoveSubscribedClientsChanged(self.tokens[2]);
-            self.stop_advertising();
+            if !self.advertising && self.handlers_removed {
+                return;
+            }
+            // A dropped shutdown owner cannot certify native settlement.
+            // Never block the async caller, or start a second stop beside
+            // a stop it already requested.
+            self.ctx.startup_uncertain.store(true, Ordering::SeqCst);
+            let stop = self.advertising && !self.stop_requested;
+            let remove = !self.handlers_removed;
+            let provider = self.provider.clone();
+            let characteristic = self.characteristic.clone();
+            let tokens = self.tokens;
+            let ctx = self.ctx.clone();
+            let _ = std::thread::Builder::new().name("witchat-peripheral-cleanup".into()).spawn(move || {
+                if stop {
+                    let _ = stop_and_confirm(&provider);
+                }
+                if remove {
+                    let _ = remove_handlers(&characteristic, tokens);
+                    *ctx.subscriber_callbacks.lock().unwrap_or_else(|p| p.into_inner()) = true;
+                }
+            });
         }
     }
 
@@ -612,7 +696,11 @@ mod server {
     fn on_subscribers(ctx: Arc<Ctx>) -> TypedEventHandler<GattLocalCharacteristic, windows::core::IInspectable> {
         TypedEventHandler::new(move |sender: windows::core::Ref<GattLocalCharacteristic>, _| {
             let Some(characteristic) = sender.as_ref() else { return Ok(()) };
-            if *ctx.stopping.borrow() || ctx.write_fence.is_closed() {
+            let closed = ctx.subscriber_callbacks.lock().unwrap_or_else(|p| p.into_inner());
+            if *closed {
+                return Ok(());
+            }
+            if !ctx.refresh_ready.load(Ordering::Acquire) || *ctx.stopping.borrow() || ctx.write_fence.is_closed() {
                 // This callback may be the only observation of a phone that
                 // unsubscribes as advertising stops. It must not start a writer.
                 let snapshot = subscriber_snapshot(characteristic);
@@ -822,11 +910,23 @@ mod server {
                     frame.refuse();
                     continue;
                 }
-                if !frame.try_start() {
+                let buffer = match buffer_of(&frame.data) {
+                    Ok(buffer) => buffer,
+                    Err(err) => {
+                        warn!(%id, %err, "could not prepare notification buffer");
+                        frame.refuse();
+                        continue;
+                    }
+                };
+                let admitted = {
+                    let links = ctx.links.blocking_lock();
+                    links.get(&id).is_some_and(|link| link.is_writer(&current)) && ctx.write_fence.try_start(&frame)
+                };
+                if !admitted {
                     frame.refuse();
                     continue;
                 }
-                let (handed_off, unreachable) = match notify(&characteristic, &client, &frame.data) {
+                let (handed_off, unreachable) = match notify(&characteristic, &client, &buffer) {
                     Ok(GattCommunicationStatus::Success) => (true, false),
                     Ok(status) => {
                         warn!(%id, status = status.0, "notification refused; retiring writer");
@@ -883,9 +983,9 @@ mod server {
     fn notify(
         characteristic: &GattLocalCharacteristic,
         client: &GattSubscribedClient,
-        chunk: &[u8],
+        buffer: &IBuffer,
     ) -> windows::core::Result<GattCommunicationStatus> {
-        characteristic.NotifyValueForSubscribedClientAsync(&buffer_of(chunk)?, client)?.get()?.Status()
+        characteristic.NotifyValueForSubscribedClientAsync(buffer, client)?.get()?.Status()
     }
 }
 
@@ -924,6 +1024,7 @@ mod tests {
             observed_addresses: Default::default(),
             resumed_sessions: Default::default(),
             subscriber_refresh: Default::default(),
+            subscriber_callbacks: Default::default(),
             failed_notifiers: Default::default(),
             pending_announces: Default::default(),
             refresh_needed: Default::default(),
@@ -935,7 +1036,7 @@ mod tests {
         };
         match Server::start(witchat_protocol::constants::SERVICE_UUID_TESTNET, ctx) {
             Ok(server) => {
-                println!("{}", server.status());
+                println!("{:?}", server::advertising_status(&server.provider()));
                 std::thread::sleep(std::time::Duration::from_secs(5));
             }
             Err(err) => println!("GATT server failed: {err}"),

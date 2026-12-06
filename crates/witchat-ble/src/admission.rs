@@ -1,31 +1,58 @@
 //! Linearize native start against expiration of a tracked frame.
-use std::sync::atomic::{AtomicU8, Ordering};
+#[cfg(target_os = "linux")]
+use std::io;
+use std::sync::Mutex;
 
 const QUEUED: u8 = 0;
 const STARTED: u8 = 1;
 const CANCELLED: u8 = 2;
 
-#[derive(Default)]
-pub(crate) struct Admission(AtomicU8);
+pub(crate) struct Admission(Mutex<u8>);
+
+impl Default for Admission {
+    fn default() -> Self {
+        Self(Mutex::new(QUEUED))
+    }
+}
 
 impl Admission {
     pub(crate) fn start(&self) -> bool {
-        match self.0.compare_exchange(QUEUED, STARTED, Ordering::AcqRel, Ordering::Acquire) {
-            Ok(_) | Err(STARTED) => true,
-            Err(_) => false,
+        let mut state = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        if *state == CANCELLED {
+            return false;
         }
+        *state = STARTED;
+        true
     }
 
     /// True means no native call could have started and none may start later.
     pub(crate) fn cancel_before_start(&self) -> bool {
-        match self.0.compare_exchange(QUEUED, CANCELLED, Ordering::AcqRel, Ordering::Acquire) {
-            Ok(_) | Err(CANCELLED) => true,
-            Err(_) => false,
+        let mut state = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        if *state == STARTED {
+            return false;
         }
+        *state = CANCELLED;
+        true
     }
 
     pub(crate) fn started(&self) -> bool {
-        self.0.load(Ordering::Acquire) == STARTED
+        *self.0.lock().unwrap_or_else(|p| p.into_inner()) == STARTED
+    }
+
+    /// A nonblocking datagram has no outstanding native operation after
+    /// WouldBlock. Serialize the syscall with cancellation so that a caller
+    /// cannot classify a failed readiness probe as an uncertain handoff.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn datagram(&self, send: impl FnOnce() -> io::Result<()>) -> io::Result<Option<()>> {
+        let mut state = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        if *state == CANCELLED {
+            return Ok(None);
+        }
+        let result = send();
+        if !matches!(&result, Err(err) if err.kind() == io::ErrorKind::WouldBlock) {
+            *state = STARTED;
+        }
+        result.map(Some)
     }
 }
 
@@ -60,4 +87,19 @@ mod tests {
             });
         }
     }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn would_block_leaves_the_frame_cancellable() {
+    let admission = Admission::default();
+    assert_eq!(
+        admission.datagram(|| Err(io::ErrorKind::WouldBlock.into())).unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    assert!(admission.cancel_before_start());
+    assert_eq!(admission.datagram(|| panic!("cancelled frame must not submit")).unwrap(), None);
+    let admission = Admission::default();
+    assert_eq!(admission.datagram(|| Ok(())).unwrap(), Some(()));
+    assert!(!admission.cancel_before_start());
 }

@@ -31,7 +31,7 @@ mod server {
     use tracing::{debug, info, warn};
     use uuid::Uuid;
     use witchat_protocol::constants::{CHARACTERISTIC_UUID, SENDER_ID_SIZE, V1_HEADER_SIZE};
-    use witchat_protocol::NotificationStreamAssembler;
+    use witchat_protocol::{NotificationStreamAssembler, Packet};
 
     const MIN_PACKET_BYTES: usize = V1_HEADER_SIZE + SENDER_ID_SIZE;
     const MAX_NOTIFICATION_LINKS: usize = 16;
@@ -47,6 +47,7 @@ mod server {
         generation: u64,
         seen: Instant,
         stream: NotificationStreamAssembler,
+        pending_announce: Option<(Instant, Vec<u8>)>,
         disconnect_watch: AbortHandle,
     }
 
@@ -413,26 +414,46 @@ mod server {
                 if let Some(stream) = map.get_mut(&address) {
                     stream.seen = now;
                     let frames = stream.stream.append(&value).frames;
-                    if !stream.stream.is_pending() {
+                    if !_links.contains_key(&notification_id(address)) {
+                        if let Some(announce) = frames.iter().rev().find(|data| {
+                            Packet::decode(data).is_some_and(|p| p.is_direct_announce() && p.signature.is_some())
+                        }) {
+                            stream.pending_announce = Some((now, announce.clone()));
+                        }
+                    }
+                    if !stream.stream.is_pending() && stream.pending_announce.is_none() {
                         map.remove(&address);
                     }
                     (frames, true)
                 } else {
                     let mut assembler = NotificationStreamAssembler::new();
                     let frames = assembler.append(&value).frames;
-                    let retained = if !assembler.is_pending() {
+                    let announce = if _links.contains_key(&notification_id(address)) {
+                        None
+                    } else {
+                        frames
+                            .iter()
+                            .rev()
+                            .find(|data| {
+                                Packet::decode(data).is_some_and(|p| p.is_direct_announce() && p.signature.is_some())
+                            })
+                            .cloned()
+                    };
+                    let incomplete = assembler.is_pending();
+                    let retained = if !incomplete && announce.is_none() {
                         true
                     } else if map.len() >= MAX_INCOMING_STREAMS {
                         false
                     } else if let Some(mut stream) = self.watch_device(address) {
                         stream.stream = assembler;
+                        stream.pending_announce = announce.map(|data| (now, data));
                         stream.seen = now;
                         map.insert(address, stream);
                         true
                     } else {
                         false
                     };
-                    (frames, retained)
+                    (frames, retained || !incomplete)
                 }
             };
             let (frames, retained) = frames;
@@ -527,6 +548,7 @@ mod server {
                 generation,
                 seen: Instant::now(),
                 stream: NotificationStreamAssembler::default(),
+                pending_announce: None,
                 disconnect_watch: watch.abort_handle(),
             })
         }
@@ -537,6 +559,8 @@ mod server {
             mut stopping: watch::Receiver<bool>,
         ) -> bool {
             let mut serving = JoinSet::new();
+            let mut prune = tokio::time::interval(SOCKET_PRUNE_EVERY);
+            prune.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let mut clean = true;
             loop {
                 tokio::select! {
@@ -566,11 +590,20 @@ mod server {
                             clean = false;
                         }
                     }
+                    _ = prune.tick(), if !serving.is_empty() => {
+                        self.heal_socket_bound_if_due().await;
+                    }
                     event = control.next() => match event {
                         Some(CharacteristicControlEvent::Notify(writer)) => {
                             // Closing the notification socket does not necessarily close the ACL.
                             self.census.lock().unwrap_or_else(|p| p.into_inner()).observe(writer.device_address());
-                            self.observe_capacity(writer.device_address(), writer.mtu());
+                            let overflowed = {
+                                let mut capacities = self.socket_capacities.lock().unwrap_or_else(|p| p.into_inner());
+                                let overflowed = capacities.acquire(writer.device_address(), writer.mtu());
+                                self.socket_bound.store(capacities.bound(), Ordering::Relaxed);
+                                overflowed
+                            };
+                            self.warn_contributor_overflow(overflowed);
                             if serving.len() < MAX_NOTIFICATION_LINKS {
                                 self.start_writer(writer, &mut serving).await;
                             } else {
@@ -628,11 +661,24 @@ mod server {
                 }
                 // A fresh subscription owns a fresh generation, including
                 // when an earlier socket for this address is still closing.
-                let mut link = Link::new(tx, Arc::new(LinkLimit::for_notification(Arc::clone(&self.socket_bound))));
+                let mut link =
+                    Link::new(tx, Arc::new(LinkLimit::for_notification(Arc::clone(&self.socket_bound), capacity)));
                 link.inbound_adapter = Some(writer.adapter_name().to_owned());
                 let generation = link.generation();
                 links.insert(id.clone(), link);
                 let _ = self.ctx.events.send(BleEvent::Connected { name: id.clone(), id: id.clone(), generation });
+                let mut streams = self.assemblers.lock().unwrap_or_else(|p| p.into_inner());
+                if let Some(stream) = streams.get_mut(&writer.device_address()) {
+                    if let Some((_, data)) =
+                        stream.pending_announce.take().filter(|(seen, _)| seen.elapsed() < Duration::from_secs(30))
+                    {
+                        let link = crate::LinkKey { id: id.clone(), generation };
+                        let _ = self.ctx.events.send(BleEvent::BindAnnounce { link, data });
+                    }
+                    if !stream.stream.is_pending() {
+                        streams.remove(&writer.device_address());
+                    }
+                }
             }
             info!(%id, capacity, "phone subscribed to our GATT server");
             // A fresh acquisition is also a chance to heal a socket a
@@ -711,10 +757,12 @@ mod server {
                         return Ok(None);
                     }
                     let capacities = self.socket_capacities.lock().unwrap_or_else(|p| p.into_inner());
-                    if self.ctx.write_fence.is_closed() {
-                        return Ok(None);
-                    }
-                    match try_notification(&frame, capacities.bound().min(writer.mtu()), |data| writer.try_send(data)) {
+                    match try_notification(
+                        &self.ctx.write_fence,
+                        &frame,
+                        capacities.bound().min(writer.mtu()),
+                        |data| writer.try_send(data),
+                    ) {
                         Err(err) if err.kind() == io::ErrorKind::WouldBlock => continue,
                         result => return result,
                     }
@@ -752,14 +800,15 @@ mod server {
 
     /// Validate at the nonblocking datagram submission boundary.
     fn try_notification(
+        fence: &crate::write_frame::WriteFence,
         frame: &WriteFrame,
         capacity: usize,
         send: impl FnOnce(&[u8]) -> io::Result<()>,
     ) -> io::Result<Option<()>> {
-        if frame.data.len() > capacity || !frame.try_start() {
+        if frame.data.len() > capacity {
             return Ok(None);
         }
-        send(&frame.data).map(Some)
+        fence.try_datagram(frame, || send(&frame.data))
     }
 
     #[cfg(test)]
@@ -854,7 +903,7 @@ mod server {
             let mut writes = Vec::new();
             for size in [45, 44] {
                 let (frame, result) = WriteFrame::tracked(vec![1; size]);
-                let sent = try_notification(&frame, 44, |data| {
+                let sent = try_notification(&crate::write_frame::WriteFence::default(), &frame, 44, |data| {
                     writes.push(data.to_vec());
                     Ok(())
                 })
@@ -877,10 +926,24 @@ mod server {
         }
 
         #[tokio::test]
+        async fn a_would_block_notification_can_retry_before_its_deadline() {
+            let fence = crate::write_frame::WriteFence::default();
+            let (frame, result) = WriteFrame::tracked(vec![1; 44]);
+            let first = try_notification(&fence, &frame, 44, |_| Err(io::ErrorKind::WouldBlock.into()));
+            assert_eq!(first.unwrap_err().kind(), io::ErrorKind::WouldBlock);
+            assert_eq!(try_notification(&fence, &frame, 44, |_| Ok(())).unwrap(), Some(()));
+            frame.complete(true);
+            assert_eq!(result.await.unwrap().result, crate::write_frame::WriteResult::HandedOff);
+        }
+
+        #[tokio::test]
         async fn a_native_notification_failure_cannot_confirm_handoff() {
             let (frame, result) = WriteFrame::tracked(vec![1; 44]);
             let send = |_: &[u8]| Err(io::Error::from(io::ErrorKind::BrokenPipe));
-            assert_eq!(try_notification(&frame, 44, send).unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+            assert_eq!(
+                try_notification(&crate::write_frame::WriteFence::default(), &frame, 44, send).unwrap_err().kind(),
+                io::ErrorKind::BrokenPipe
+            );
             frame.fail();
             assert_eq!(result.await.unwrap().result, crate::write_frame::WriteResult::Uncertain);
         }

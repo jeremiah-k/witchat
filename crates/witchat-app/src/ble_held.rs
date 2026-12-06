@@ -95,7 +95,7 @@ pub async fn shutdown(central: &witchat_ble::BleCentral) -> witchat_ble::Shutdow
     }
 }
 
-/// A partial census can add evidence but cannot erase previous observations.
+/// A partial census updates only addresses with conclusive observations.
 pub fn save_report(report: &witchat_ble::ShutdownReport) {
     let Some(path) = path() else { return };
     if let Err(err) = save_report_to(&path, report) {
@@ -113,7 +113,7 @@ fn save_report_to(path: &Path, report: &witchat_ble::ShutdownReport) -> std::io:
             // Preserve the damaged evidence before replacing the active
             // record. The fixed-name archive doubles as an incompleteness
             // marker later censuses read: the hidden line was never queried.
-            if report.os_held_links.is_empty() {
+            if report.os_held_links.is_empty() && report.os_disconnected_links.is_empty() {
                 return Ok(());
             }
             let damaged = fs::read(path)?;
@@ -132,6 +132,7 @@ fn save_report_to(path: &Path, report: &witchat_ble::ShutdownReport) -> std::io:
         }
         Err(err) => return Err(err),
     };
+    phones.retain(|phone| !report.os_disconnected_links.iter().any(|id| phone.eq_ignore_ascii_case(id)));
     phones.extend(report.os_held_links.iter().cloned());
     phones.sort_unstable();
     phones.dedup();
@@ -261,10 +262,28 @@ mod tests {
         let report = witchat_ble::ShutdownReport {
             radio_released: false,
             os_held_links: vec!["22:33:44:55:66:77".into()],
+            os_disconnected_links: Vec::new(),
             os_held_links_known: false,
         };
         save_report_to(&path, &report).unwrap();
         assert_eq!(load_from(&path).unwrap(), ["11:22:33:44:55:66", "22:33:44:55:66:77", "AA:BB:CC:DD:EE:FF"]);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn incomplete_census_removes_only_confirmed_disconnections() {
+        let dir = std::env::temp_dir().join(format!("witchat-ble-held-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(FILE);
+        save_to(&path, &["11:22:33:44:55:66".into(), "AA:BB:CC:DD:EE:FF".into()]).unwrap();
+        let report = witchat_ble::ShutdownReport {
+            radio_released: true,
+            os_held_links: Vec::new(),
+            os_disconnected_links: vec!["11:22:33:44:55:66".into()],
+            os_held_links_known: false,
+        };
+        save_report_to(&path, &report).unwrap();
+        assert_eq!(load_from(&path).unwrap(), ["AA:BB:CC:DD:EE:FF"]);
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -278,6 +297,7 @@ mod tests {
         let mut report = witchat_ble::ShutdownReport {
             radio_released: false,
             os_held_links: Vec::new(),
+            os_disconnected_links: Vec::new(),
             os_held_links_known: false,
         };
         save_report_to(&path, &report).unwrap();
@@ -303,6 +323,7 @@ mod tests {
         let report = witchat_ble::ShutdownReport {
             radio_released: false,
             os_held_links: vec!["AA:BB:CC:DD:EE:FF".into()],
+            os_disconnected_links: Vec::new(),
             os_held_links_known: false,
         };
         save_report_to(&path, &report).unwrap();
@@ -318,7 +339,12 @@ mod tests {
         // hidden line: it clears the active record but not the archive.
         save_report_to(
             &path,
-            &witchat_ble::ShutdownReport { radio_released: true, os_held_links: Vec::new(), os_held_links_known: true },
+            &witchat_ble::ShutdownReport {
+                radio_released: true,
+                os_held_links: Vec::new(),
+                os_disconnected_links: Vec::new(),
+                os_held_links_known: true,
+            },
         )
         .unwrap();
         assert!(!path.exists());
@@ -340,13 +366,19 @@ mod tests {
         let report = witchat_ble::ShutdownReport {
             radio_released: false,
             os_held_links: vec!["22:33:44:55:66:77".into()],
+            os_disconnected_links: Vec::new(),
             os_held_links_known: false,
         };
         save_report_to(&path, &report).unwrap();
         assert_eq!(load_from(&path).unwrap(), ["11:22:33:44:55:66", "22:33:44:55:66:77", "AA:BB:CC:DD:EE:FF"]);
         save_report_to(
             &path,
-            &witchat_ble::ShutdownReport { radio_released: true, os_held_links: Vec::new(), os_held_links_known: true },
+            &witchat_ble::ShutdownReport {
+                radio_released: true,
+                os_held_links: Vec::new(),
+                os_disconnected_links: Vec::new(),
+                os_held_links_known: true,
+            },
         )
         .unwrap();
         assert!(!path.exists());

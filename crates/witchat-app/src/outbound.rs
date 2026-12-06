@@ -320,6 +320,11 @@ impl<S: FrameSink> Outbound<S> {
             }
         }
         let Some((urgent, bulk)) = &self.lanes else {
+            if let Some((recipient, message_id)) = claim.as_ref() {
+                if let Ok(mut spool) = self.spool.lock() {
+                    spool.release(recipient, message_id);
+                }
+            }
             if let Some(id) = progress {
                 let _ = self.evt_tx.send(UiEvent::TransferFailed { id, uncertain: false });
             }
@@ -392,6 +397,7 @@ struct Transfer {
     next: usize,
     delivered: usize,
     accepted_frames: usize,
+    replanned: bool,
     uncertain: bool,
     reported_step: usize,
     started: Instant,
@@ -406,6 +412,7 @@ impl Transfer {
             next: 0,
             delivered: 0,
             accepted_frames: 0,
+            replanned: false,
             uncertain: false,
             reported_step: 0,
             started: Instant::now(),
@@ -576,6 +583,9 @@ async fn step<S: FrameSink>(sink: &S, t: &mut Transfer, evt_tx: &Sender<UiEvent>
             }
             let (frames, selected, spool) = planned;
             if spool && hold(&t.job, stats, evt_tx) {
+                // A re-hold before any frame ends this job, so its claim on
+                // the drained key ends with it.
+                release_claim(&t.job);
                 return true;
             }
             t.targets = Some(selected);
@@ -585,6 +595,7 @@ async fn step<S: FrameSink>(sink: &S, t: &mut Transfer, evt_tx: &Sender<UiEvent>
                 t.job.plan = routing.plan(&t.job.packet, None, &[]);
             }
             if t.job.plan.spool && hold(&t.job, stats, evt_tx) {
+                release_claim(&t.job);
                 return true;
             }
             frames_for_link(&t.job.packet, sink.write_limit().await)
@@ -609,6 +620,7 @@ async fn step<S: FrameSink>(sink: &S, t: &mut Transfer, evt_tx: &Sender<UiEvent>
     // Every fragment stream needs a common exact writer, even when no UI
     // or directed-spool result is requested.
     let tracked = total > 1
+        || t.job.packet.type_id == MessageType::FileTransfer as u8
         || t.job.report
         || t.job.progress.is_some()
         || t.job.spool.is_some()
@@ -623,6 +635,21 @@ async fn step<S: FrameSink>(sink: &S, t: &mut Transfer, evt_tx: &Sender<UiEvent>
         } else {
             sink.broadcast(frame, &skip, t.targets.as_deref()).await
         };
+        // A file cannot enter the directed spool. If its very first frame
+        // was definitely refused, a fresh capacity snapshot may yield a
+        // compatible layout. Never replay after any accepted or uncertain
+        // native submission, and allow only one such replan.
+        if (t.job.progress.is_some() || t.job.packet.type_id == MessageType::FileTransfer as u8)
+            && count == 0
+            && t.next == 0
+            && !t.uncertain
+            && !t.replanned
+        {
+            t.replanned = true;
+            t.frames = None;
+            t.targets = None;
+            return false;
+        }
         t.delivered = if tracked { count } else { t.delivered.max(count) };
         t.accepted_frames += usize::from(count > 0);
         t.next += 1;
@@ -746,6 +773,103 @@ mod tests {
     fn packet(type_id: MessageType, len: usize) -> Packet {
         let payload = (0..len as u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8).collect();
         Packet::new(type_id as u8, [7; 8], payload)
+    }
+
+    #[derive(Default)]
+    struct ShrinkingFileSink {
+        attempts: Mutex<Vec<Vec<u8>>>,
+        uncertain_first: bool,
+        refuse_all: bool,
+    }
+
+    impl FrameSink for ShrinkingFileSink {
+        async fn broadcast(&self, _: &[u8], _: &[String], _: Option<&[LinkKey]>) -> usize {
+            unreachable!("files require native receipts")
+        }
+
+        async fn broadcast_tracked(&self, frame: &[u8], _: &[String], _: Option<&[LinkKey]>) -> Vec<LinkHandoff> {
+            let mut attempts = self.attempts.lock().unwrap();
+            attempts.push(frame.to_vec());
+            let link = LinkKey { id: "peer".into(), generation: 1 };
+            if attempts.len() == 1 {
+                assert!(frame.len() > 64);
+                if self.uncertain_first {
+                    return vec![LinkHandoff { link, handed_off: false }];
+                }
+                return Vec::new();
+            }
+            assert!(frame.len() <= 64, "the fresh plan respects the smaller capacity");
+            if self.refuse_all {
+                Vec::new()
+            } else {
+                vec![LinkHandoff { link, handed_off: true }]
+            }
+        }
+
+        async fn write_limit(&self) -> Option<usize> {
+            unreachable!("snapshot supplies the limit")
+        }
+
+        async fn link_targets(&self) -> Option<Vec<LinkTarget>> {
+            let limit = if self.attempts.lock().unwrap().is_empty() { 244 } else { 64 };
+            Some(vec![LinkTarget {
+                key: LinkKey { id: "peer".into(), generation: 1 },
+                write_limit: Some(limit),
+                packet_capacity: Some(limit),
+                long_write: false,
+            }])
+        }
+    }
+
+    #[tokio::test]
+    async fn file_replans_once_after_a_definite_first_frame_refusal() {
+        for (uncertain_first, refuse_all) in [(false, false), (true, false), (false, true)] {
+            let sink = ShrinkingFileSink { uncertain_first, refuse_all, ..Default::default() };
+            use rand::{Rng, SeedableRng};
+            let mut file = packet(MessageType::FileTransfer, 1_000);
+            rand::rngs::StdRng::seed_from_u64(7).fill(file.payload.as_mut_slice());
+            let expected = file.payload.clone();
+            let mut transfer = Transfer::new(Job {
+                packet: file,
+                plan: Plan::default(),
+                routing: None,
+                spool: None,
+                claim: None,
+                retry_deadline: None,
+                report: true,
+                progress: Some("file".into()),
+            });
+            let (tx, events) = std::sync::mpsc::channel();
+            let stats = Mutex::default();
+            // Cap the number of scheduler steps: a refusal loop is a failure.
+            let mut finished = false;
+            for _ in 0..256 {
+                if step(&sink, &mut transfer, &tx, &stats).await {
+                    finished = true;
+                    break;
+                }
+            }
+            assert!(finished);
+            let attempts = sink.attempts.lock().unwrap();
+            if uncertain_first {
+                assert_eq!(attempts.len(), 1, "uncertain writes must not be replayed");
+            } else if refuse_all {
+                assert_eq!(attempts.len(), 2, "at most one replan is allowed");
+            } else {
+                assert!(attempts.len() > 2);
+                assert_eq!(transfer.accepted_frames, attempts.len() - 1);
+                let mut assembler = witchat_protocol::FragmentAssembler::new();
+                let completed = attempts[1..].iter().find_map(|frame| {
+                    let envelope = Packet::decode(frame).unwrap();
+                    assembler.ingest(Fragment::decode(&envelope.payload).unwrap())
+                });
+                assert_eq!(completed.unwrap().payload, expected);
+            }
+            assert_eq!(
+                events.try_iter().any(|event| matches!(event, UiEvent::Error(_))),
+                uncertain_first || refuse_all
+            );
+        }
     }
 
     #[test]
@@ -1520,6 +1644,33 @@ mod tests {
         let held = spool.lock().unwrap().drain(Instant::now());
         assert_eq!(held.len(), 1);
         assert_eq!(held[0].1, since);
+    }
+
+    #[tokio::test]
+    async fn a_rehold_before_any_frame_ends_the_flushed_claim() {
+        let spool = Arc::new(Mutex::new(RelaySpool::default()));
+        let mut packet = packet(MessageType::NoiseEncrypted, 200);
+        packet.recipient_id = Some([2; 8]);
+        let since = Instant::now();
+        let recipient = fanout::recipient(&packet).unwrap();
+        let message_id = fanout::message_id(&packet);
+        let stats = Mutex::new(SendStats::default());
+        let (tx, _) = std::sync::mpsc::channel();
+
+        assert!(hold(&held_job(packet.clone(), &spool, since, false), &stats, &tx));
+        assert_eq!(spool.lock().unwrap().drain(since + Duration::from_secs(1)).len(), 1);
+        assert!(spool.lock().unwrap().in_flight(&recipient, &message_id), "the flush claims the key");
+
+        // No writer can carry the packet, so planning re-holds it and the job ends.
+        let sink = ReceiptSink { targets: Mutex::new(Vec::new()), receipt: Mutex::new(None) };
+        let mut job = held_job_claimed(packet, &spool, since, true, true);
+        job.plan.spool = true;
+        let mut transfer = Transfer::new(job);
+        assert!(step(&sink, &mut transfer, &tx, &stats).await);
+        assert!(
+            !spool.lock().unwrap().in_flight(&recipient, &message_id),
+            "the claim ends with the job, so the re-held packet can be flushed again"
+        );
     }
 
     #[tokio::test]

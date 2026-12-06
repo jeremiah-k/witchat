@@ -63,8 +63,11 @@ impl Worker {
                 }
                 tracing::info!(bytes = file.content.len(), frames, "file: broadcasting");
                 let id = format!("local-file-{}", uuid::Uuid::new_v4());
+                // Echo the line before queuing the send: a refusal with no
+                // radio is emitted while queuing, and it must not arrive
+                // before the line it marks.
+                self.echo_file(None, id.clone(), &file, path);
                 self.out.send_file(&packet, &id);
-                self.echo_file(None, id, &file, path);
             }
             Err(err) => send(&self.evt_tx, UiEvent::Error(format!("send file: {err:#}"))),
         }
@@ -95,8 +98,9 @@ impl Worker {
                 }
                 tracing::info!(peer = %peer.hex, bytes = file.content.len(), frames, encrypted = sent.encrypted, "file: sending privately");
                 let id = sent.message_id.unwrap_or_else(|| format!("local-file-{}", uuid::Uuid::new_v4()));
+                // Echo the line before queuing the send, as in the public path.
+                self.echo_file(Some(peer.clone()), id.clone(), &file, path);
                 self.out.send_file(&sent.packet, &id);
-                self.echo_file(Some(peer.clone()), id, &file, path);
                 if !sent.encrypted {
                     send(&self.evt_tx, UiEvent::Status("file sent signed but NOT end-to-end encrypted".into()));
                 }

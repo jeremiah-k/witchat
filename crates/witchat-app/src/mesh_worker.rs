@@ -101,6 +101,9 @@ pub enum UiEvent {
         name: String,
     },
     LinkLost(String),
+    /// Linking finished: the link became writable. Clear pending state, but
+    /// this is not a departure.
+    LinkSettled(String),
     Line(ChatLine),
     /// An image, voice note or file saved at `path` (received or sent).
     File {
@@ -137,6 +140,11 @@ pub enum UiEvent {
     Progress {
         id: String,
         percent: u8,
+    },
+    /// A file stopped without a complete local handoff.
+    TransferFailed {
+        id: String,
+        uncertain: bool,
     },
     /// A peer is (or stopped) talking live (push-to-talk), to us or in `#mesh`.
     Talking {
@@ -190,9 +198,8 @@ pub struct MeshHandle {
     pub rx: Receiver<UiEvent>,
 }
 
-/// Long enough to stop advertising and close a few links; short enough
-/// that quitting never feels stuck.
-const STOP_WAIT: Duration = Duration::from_secs(3);
+/// Cover radio teardown plus the worker's recovery-record write.
+const STOP_WAIT: Duration = Duration::from_secs(witchat_ble::central::DESKTOP_SHUTDOWN_TIMEOUT.as_secs() + 1);
 
 impl MeshHandle {
     /// Have the worker release Bluetooth (`BleCentral::shutdown`) and wait
@@ -262,6 +269,8 @@ pub fn spawn(radio: Radio, nickname: Option<String>, transport: Transport) -> Re
         if let Err(err) = rt.block_on(mesh_loop(radio, nickname, transport, cmd_rx, evt_tx.clone())) {
             let _ = evt_tx.send(UiEvent::Error(err.to_string()));
         }
+        // A cancelled blocking OS query cannot hold the desktop worker at exit.
+        rt.shutdown_timeout(Duration::from_millis(100));
     })?;
     Ok(MeshHandle { tx: cmd_tx, rx: evt_rx })
 }
@@ -396,8 +405,8 @@ impl Worker {
         self.apply_ingest_from(ingest, None);
     }
 
-    /// `ingress`: the link the ingested packet arrived on.
-    fn apply_ingest_from(&mut self, mut ingest: Ingest, ingress: Option<&str>) {
+    /// Relays retain the source link and generation from the ingress event.
+    fn apply_ingest_from(&mut self, mut ingest: Ingest, ingress: Option<crate::outbound::RelayIngress>) {
         // Drained before the events loop consumes the ingest; the relays
         // keep their place after the duplicate cancellation below.
         let relays: Vec<_> = ingest.drain_relays().collect();
@@ -414,8 +423,8 @@ impl Worker {
             }
         }
         for relay in relays {
-            match ingress {
-                Some(link) => self.schedule_relay(relay, link),
+            match &ingress {
+                Some(link) => self.schedule_relay(relay, link.clone()),
                 None => self.out.send(&relay),
             }
         }
@@ -431,14 +440,13 @@ impl Worker {
         self.stay_awake.set(want);
     }
 
-    fn schedule_relay(&mut self, relay: witchat_protocol::Packet, ingress: &str) {
+    fn schedule_relay(&mut self, relay: witchat_protocol::Packet, ingress: crate::outbound::RelayIngress) {
         use rand::Rng;
         let range = witchat_core::relay_policy::relay_delay_ms(&relay, self.router.link_degree);
         let delay = Duration::from_millis(rand::thread_rng().gen_range(range));
         let key = MeshRouter::dedup_key(&relay);
         let out = self.out.clone();
-        let ingress = ingress.to_string();
-        self.relays.schedule(key, delay, async move { out.relay(&relay, &ingress) });
+        self.relays.schedule(key, delay, async move { out.relay_from(&relay, ingress) });
     }
 
     pub(crate) fn save_courier_state(&mut self) {
@@ -478,7 +486,7 @@ impl Worker {
         send(&self.evt_tx, UiEvent::GeoLine { geohash: msg.geohash, line });
     }
 
-    fn handle_ble(&mut self, event: BleEvent) {
+    async fn handle_ble(&mut self, event: BleEvent) {
         let evt_tx = &self.evt_tx;
         match event {
             BleEvent::Adapter(info) => {
@@ -503,53 +511,99 @@ impl Worker {
                 tracing::debug!(%name, "radio saw a bitchat advertiser");
                 send(evt_tx, UiEvent::Linking { id, name });
             }
-            BleEvent::Connected { id, name } => {
+            BleEvent::Connected { id, name, generation } => {
                 tracing::info!(%name, "BLE link up");
-                self.out.links().up(&id, std::time::Instant::now());
-                send(evt_tx, UiEvent::LinkLost(id));
-                // Phones list us as soon as they hear an announce; do not
-                // make a returning peer wait for the 15 s timer.
-                if let Some(announce) = self.announce_packet() {
-                    self.out.send(&announce);
-                }
-                self.out.flush_spool();
+                // Use the native attachment clock for both observations
+                // and lag recovery, and ignore superseded generations.
+                // LinkSettled comes from the reconciled transition, so a
+                // link that reaches the table by another path reports once.
+                self.reconcile_ble_links().await;
+                tracing::debug!(%id, generation, "reconciled link observation");
             }
-            BleEvent::Disconnected(id) => {
-                self.out.links().down(&id);
-                send(evt_tx, UiEvent::LinkLost(id));
-            }
+            BleEvent::Disconnected(id) => self.report_departure(&id).await,
             BleEvent::Error(err) => send(evt_tx, UiEvent::Error(err)),
             BleEvent::NeedsReset(hint) => send(evt_tx, UiEvent::NeedsReset(hint)),
-            BleEvent::Frame { from, data } => {
+            BleEvent::BindAnnounce { link, data } => {
+                if let Some(peer) = self.router.direct_announcer(&data) {
+                    self.bind_link(&link.id, Some(link.generation), &peer.hex).await;
+                }
+            }
+            BleEvent::Frame { from, generation, data } => {
                 self.diag.frame_in(&from, data.len());
                 if let Some(peer) = self.router.direct_announcer(&data) {
-                    self.bind_link(&from, &peer.hex);
+                    self.bind_link(&from, generation, &peer.hex).await;
                 }
                 self.router.link_degree = self.out.links().degree();
                 let ingest = self.router.ingest(&data);
-                self.apply_ingest_from(ingest, Some(&from));
+                let ingress = self.out.relay_ingress(&from, generation);
+                self.apply_ingest_from(ingest, Some(ingress));
             }
         }
     }
 
-    fn bind_link(&mut self, link: &str, peer: &str) {
-        let (first, retire, bound) = {
+    /// Reconcile the authoritative writer snapshot, then report the
+    /// departure only when no writer for the id survived it: a replacement
+    /// generation keeps the id live, and a delayed departure event for a
+    /// still-writable address must not report a loss.
+    async fn report_departure(&mut self, id: &str) {
+        self.reconcile_ble_links().await;
+        if !self.out.links().holds(id) {
+            send(&self.evt_tx, UiEvent::LinkLost(id.to_owned()));
+        }
+    }
+
+    async fn reconcile_ble_links(&mut self) {
+        let Some(central) = self.out.central() else { return };
+        let known = central.writable_link_snapshot().await;
+        let (settled, removed) = self.out.links().reconcile(&known);
+        for id in settled.iter().filter(|id| !id.starts_with("in:")) {
+            send(&self.evt_tx, UiEvent::LinkSettled(id.clone()));
+        }
+        if !settled.is_empty() {
+            if let Some(announce) = self.announce_packet() {
+                self.out.send(&announce);
+            }
+        }
+        if !settled.is_empty() || removed {
+            self.out.flush_spool();
+        }
+    }
+
+    async fn bind_link(&mut self, link: &str, generation: Option<u64>, peer: &str) {
+        let Some(generation) = generation else { return };
+        let Some(central) = self.out.central().cloned() else { return };
+        let known = central.writable_link_snapshot().await;
+        // Reconcile before retirement pairs are chosen: a departed link that
+        // still lingers in the table would win the replacement vote and veto
+        // every pair, so an older writer would survive a valid replacement.
+        let (settled, removed, changed, retire) = {
             let mut links = self.out.links();
-            let first = links.peer_of(link).is_none();
-            let retire = links.bind(link, peer);
-            (first, retire, links.peer_of(link).is_some())
+            let (settled, removed) = links.reconcile(&known);
+            let (changed, retire) = if known.iter().any(|(key, _)| key.id == link && key.generation == generation) {
+                let previous = links.peer_of(link).map(str::to_owned);
+                let retire = links.bind_current(link, generation, peer);
+                (previous.as_deref() != links.peer_of(link), retire)
+            } else {
+                (false, Vec::new())
+            };
+            (settled, removed, changed, retire)
         };
-        if first && bound {
+        if !settled.is_empty() {
+            if let Some(announce) = self.announce_packet() {
+                self.out.send(&announce);
+            }
+        }
+        if changed {
             tracing::info!(link = %link, peer = %peer, "BLE link bound to peer");
         }
-        let Some(central) = self.out.central().cloned() else { return };
-        for old in retire {
-            self.out.links().down(&old);
-            self.diag.retired_links += 1;
-            let central = central.clone();
-            tokio::spawn(async move {
-                central.retire_duplicate(&old).await;
-            });
+        // Binding a known writer may make directed work viable.
+        if !settled.is_empty() || removed || changed {
+            self.out.flush_spool();
+        }
+        for (old, replacement) in retire {
+            if central.retire_duplicate_if_current(&old, &replacement).await {
+                self.diag.retired_links += 1;
+            }
         }
     }
 }
@@ -662,6 +716,8 @@ async fn mesh_loop(
                 tick.outbox.extend(w.router.resync_fragments());
                 w.router.courier.store.prune(witchat_protocol::packet::now_millis());
                 w.out.prune_spool();
+                // Cover a route change that arrived before the worker could hold the packet.
+                w.out.flush_spool();
                 w.apply_ingest(tick);
                 w.expire_outbox();
             }
@@ -680,9 +736,12 @@ async fn mesh_loop(
                 }
             } => {
                 match event {
-                    Ok(event) => w.handle_ble(event),
+                    Ok(event) => w.handle_ble(event).await,
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
                         tracing::warn!(skipped = n, "BLE event channel lagged; frames dropped");
+                        // Replayed up/down events reconcile and report from
+                        // the reconciled snapshot like any other event.
+                        w.reconcile_ble_links().await;
                     }
                     Err(_) => ble_rx = None,
                 }
@@ -698,7 +757,7 @@ async fn mesh_loop(
             Some(cmd) = cmd_rx.recv() => match cmd {
                 Command::Shutdown(done) => {
                     if let Some(central) = w.out.central() {
-                        crate::ble_held::save(&central.shutdown().await);
+                        crate::ble_held::save_report(&crate::ble_held::shutdown(central).await);
                     }
                     let _ = done.send(());
                     return Ok(());
@@ -803,7 +862,27 @@ pub(crate) fn send(tx: &Sender<UiEvent>, event: UiEvent) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Instant;
+    use std::time::{Duration, Instant};
+
+    /// The sequence `bind_link` runs against the authoritative writer
+    /// snapshot: reconcile first, so a departed link lingering in the table
+    /// cannot win the replacement vote and veto every retirement pair.
+    #[test]
+    fn retirement_chooses_a_replacement_from_the_reconciled_snapshot() {
+        let key = |id: &'static str, generation: u64| witchat_ble::LinkKey { id: id.into(), generation };
+        let now = Instant::now();
+        let mut links = crate::link_bindings::LinkBindings::default();
+        for (id, generation, age) in [("a", 1, 0), ("b", 2, 1), ("c", 3, 2)] {
+            links.observe(&key(id, generation), now + Duration::from_secs(age));
+            links.bind_current(id, generation, "peer");
+        }
+        let known = [(key("a", 1), now), (key("b", 2), now + Duration::from_secs(1))];
+        let (settled, removed) = links.reconcile(&known);
+        assert!(settled.is_empty());
+        assert!(removed, "the departed link leaves the table before retirement is chosen");
+        let retire = links.bind_current("b", 2, "peer");
+        assert_eq!(retire, [(key("a", 1), key("b", 2))], "the replacement is the surviving newest writer");
+    }
 
     #[test]
     fn stop_waits_for_the_worker_once_then_returns_at_once() {

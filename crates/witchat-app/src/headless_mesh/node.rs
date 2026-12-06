@@ -541,6 +541,7 @@ impl<S: HeadlessRadio> Node<S> {
             os_held_links: Vec::new(),
             os_held_links_known: false,
             os_disconnected_links: Vec::new(),
+            os_unknown_links: Vec::new(),
         };
         if let Some(radio) = self.out.central().cloned() {
             if let Ok(release) = tokio::time::timeout_at(deadline, radio.release()).await {
@@ -554,6 +555,7 @@ impl<S: HeadlessRadio> Node<S> {
             "radio_released": report.radio_released,
             "os_held_links": report.os_held_links,
             "os_held_links_known": report.os_held_links_known,
+            "os_unknown_links": report.os_unknown_links,
         }));
         reason
     }

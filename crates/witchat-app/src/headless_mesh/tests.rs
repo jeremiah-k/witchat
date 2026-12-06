@@ -188,6 +188,7 @@ impl HeadlessRadio for FakeRadio {
             os_held_links: Vec::new(),
             os_held_links_known: true,
             os_disconnected_links: Vec::new(),
+            os_unknown_links: Vec::new(),
         })
     }
 

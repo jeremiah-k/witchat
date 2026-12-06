@@ -118,12 +118,14 @@ async fn goodbye_keeps_census_uncertainty_separate_from_radio_release() {
             os_held_links: vec!["AA:BB:CC:DD:EE:FF".into()],
             os_held_links_known: known,
             os_disconnected_links: Vec::new(),
+            os_unknown_links: vec!["11:22:33:44:55:66".into()],
         });
         h.line(r#"{"v":1,"type":"shutdown"}"#).await;
         let goodbye = h.wait_for("goodbye").await;
         assert_eq!(goodbye["radio_released"], released);
         assert_eq!(goodbye["os_held_links_known"], known);
         assert_eq!(goodbye["os_held_links"], json!(["AA:BB:CC:DD:EE:FF"]));
+        assert_eq!(goodbye["os_unknown_links"], json!(["11:22:33:44:55:66"]));
         h.finish().await;
     }
 }

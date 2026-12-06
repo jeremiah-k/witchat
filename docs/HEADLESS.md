@@ -151,6 +151,15 @@ original request active. A send that entered the lane carries its message
 | `too_large` | body over 32 KiB; not admitted |
 | `invalid` | empty body; not admitted |
 
+Every result carries `request_id` and `state`, `key` from `queued` on (null for
+the refusals that never built a packet: `invalid`, `too_large`, `overflow`,
+`no_radio`), and `frames` with `links`, null until a terminal radio outcome
+exists (`sent_local`, `partial`, `no_link`). `frames` is the packet's frame
+count; `links` names the link IDs that carried every frame — the whole send's
+links on `sent_local`, empty on `partial` and `no_link`. `detail` gives a
+human-readable reason on every state except `queued` and `sent_local`;
+`partial` alone adds `uncertain` and `links_per_frame` from the state table.
+
 The evidence for `sent_local` comes from native write or notify completion
 on the same writer generation for every frame. A reconnect at the same address
 has a new generation. On Linux, each BlueZ notification socket reports its

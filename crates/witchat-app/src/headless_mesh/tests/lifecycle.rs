@@ -54,7 +54,7 @@ async fn a_down_radio_reports_honest_reasons_and_send_states() {
 
 #[cfg(unix)]
 #[test]
-fn process_stays_alive_past_the_former_shutdown_budget() {
+fn process_with_stdin_open_outlives_the_shutdown_budget() {
     use std::io::{BufRead, BufReader, Write};
     use std::os::unix::net::UnixStream;
 

@@ -234,7 +234,7 @@ mod server {
     use crate::link_limit::LinkLimit;
     use crate::write_frame::WriteFrame;
     use crate::writer::LINK_QUEUE;
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex as StdMutex};
     use std::time::{Duration, Instant};
@@ -261,7 +261,6 @@ mod server {
 
     pub(super) struct PendingAnnounce {
         id: String,
-        session: GattSession,
         seen: Instant,
         data: Vec<u8>,
     }
@@ -270,15 +269,16 @@ mod server {
     pub(crate) struct Ctx {
         pub links: Arc<Mutex<HashMap<String, Link>>>,
         pub events: broadcast::Sender<BleEvent>,
-        pub assemblers: StdMutex<Vec<(String, GattSession, Instant, NotificationStreamAssembler)>>,
+        pub assemblers: StdMutex<Vec<(String, Instant, NotificationStreamAssembler)>>,
         pub subscriber_sessions: StdMutex<HashMap<String, GattSession>>,
         pub subscriber_refresh: StdMutex<()>,
         pub subscriber_callbacks: StdMutex<bool>,
         // None means unreachable until the native subscription changes.
         pub failed_notifiers: StdMutex<HashMap<String, Option<Instant>>>,
         pub observed_addresses: Arc<Mutex<AddressHistory>>,
-        // A write on a silently retired session permits writer recreation.
-        pub resumed_sessions: StdMutex<HashMap<String, GattSession>>,
+        // A write on an address whose writer was retired permits writer
+        // recreation at the next reconciliation.
+        pub resumed_sessions: StdMutex<HashSet<String>>,
         pub(super) pending_announces: StdMutex<Vec<PendingAnnounce>>,
         pub refresh_needed: AtomicBool,
         pub refresh_ready: AtomicBool,
@@ -469,7 +469,7 @@ mod server {
                         .assemblers
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())
-                        .retain(|(_, _, seen, _)| seen.elapsed() < STREAM_TIMEOUT);
+                        .retain(|(_, seen, _)| seen.elapsed() < STREAM_TIMEOUT);
                     refresh_ctx
                         .pending_announces
                         .lock()
@@ -633,9 +633,11 @@ mod server {
         }
     }
 
-    /// A phone wrote to us. Retain only incomplete streams, scoped to the
-    /// native session rather than its reusable address. Complete requests
-    /// after the local admission decision, including refused writes.
+    /// A phone wrote to us. Retain only incomplete streams, keyed by the
+    /// phone's address: a WinRT session object may be re-created for one
+    /// connection, so object identity must not decide stream continuity.
+    /// Complete requests after the local admission decision, including
+    /// refused writes.
     fn on_write(ctx: Arc<Ctx>) -> TypedEventHandler<GattLocalCharacteristic, GattWriteRequestedEventArgs> {
         TypedEventHandler::new(
             move |sender: windows::core::Ref<GattLocalCharacteristic>,
@@ -671,19 +673,20 @@ mod server {
                             return Ok(());
                         }
                         ctx.observed_addresses.blocking_lock().observe(&from);
-                        let sessions = ctx.subscriber_sessions.lock().unwrap_or_else(|p| p.into_inner());
-                        let owner =
-                            sessions.get(&from).filter(|owner| **owner == session).and_then(|_| links.get(&from));
-                        let generation = owner.map(Link::generation);
+                        // The generation comes from the live link for this
+                        // address, not from a session comparison: an
+                        // identity mismatch must degrade to "same address,
+                        // continue", never to "never binds".
+                        let generation = links.get(&from).map(Link::generation);
                         let mut streams = ctx.assemblers.lock().unwrap_or_else(|p| p.into_inner());
                         let now = Instant::now();
-                        streams.retain(|(_, _, seen, _)| now.duration_since(*seen) < STREAM_TIMEOUT);
-                        let existing = streams.iter().position(|(id, owner, _, _)| *id == from && *owner == session);
+                        streams.retain(|(_, seen, _)| now.duration_since(*seen) < STREAM_TIMEOUT);
+                        let existing = streams.iter().position(|(id, _, _)| *id == from);
                         let (frames, retained) = if let Some(index) = existing {
                             if with_response {
                                 request.Respond()?;
                             }
-                            let (_, _, seen, stream) = &mut streams[index];
+                            let (_, seen, stream) = &mut streams[index];
                             *seen = now;
                             let frames = stream.append(&data).frames;
                             if !stream.is_pending() {
@@ -699,21 +702,18 @@ mod server {
                                     request.Respond()?;
                                 }
                                 if stream.is_pending() {
-                                    streams.push((from.clone(), session.clone(), now, stream));
+                                    streams.push((from.clone(), now, stream));
                                 }
                             }
                             (frames, retained)
                         };
                         // Publish under the links lock shared by begin_shutdown.
                         if retained {
-                            if let Some(owner) = owner {
-                                owner.touch();
+                            if let Some(link) = links.get(&from) {
+                                link.touch();
                             }
-                            if !frames.is_empty() && generation.is_none() && sessions.get(&from) == Some(&session) {
-                                ctx.resumed_sessions
-                                    .lock()
-                                    .unwrap_or_else(|p| p.into_inner())
-                                    .insert(from.clone(), session.clone());
+                            if !frames.is_empty() && generation.is_none() {
+                                ctx.resumed_sessions.lock().unwrap_or_else(|p| p.into_inner()).insert(from.clone());
                             }
                             for data in frames {
                                 if generation.is_none()
@@ -722,13 +722,10 @@ mod server {
                                 {
                                     let mut pending = ctx.pending_announces.lock().unwrap_or_else(|p| p.into_inner());
                                     if pending.len() < STREAM_CAPACITY
-                                        && !pending.iter().any(|announce| {
-                                            announce.id == from && announce.session == session && announce.data == data
-                                        })
+                                        && !pending.iter().any(|announce| announce.id == from && announce.data == data)
                                     {
                                         pending.push(PendingAnnounce {
                                             id: from.clone(),
-                                            session: session.clone(),
                                             seen: now,
                                             data: data.clone(),
                                         });
@@ -882,17 +879,21 @@ mod server {
             |id: &str| current.get(id).map_or(!complete, |(session, _)| sessions.get(id) == Some(session));
         failed.retain(|id, _| same_session(id));
         let gone: Vec<String> = links.keys().filter(|id| id.starts_with("in:") && !same_session(id)).cloned().collect();
-        for id in gone {
-            ctx.observed_addresses.blocking_lock().observe(&id);
-            links.remove(&id);
-            info!(%id, "phone unsubscribed from our GATT server");
-            let _ = ctx.events.send(BleEvent::Disconnected(id));
-        }
-        // Subscription changes are not write-session boundaries. Keep
-        // session-scoped prefixes until the idle sweep; an old session can
-        // never supply a prefix to a different session.
-        resumed.retain(|id, session| current.get(id).map_or(!complete, |(known, _)| known == session));
+        // A subscriber removal, or an observed session change, ends the
+        // retained state kept for that address.
+        let mut streams = ctx.assemblers.lock().unwrap_or_else(|p| p.into_inner());
         let mut pending = ctx.pending_announces.lock().unwrap_or_else(|p| p.into_inner());
+        for id in &gone {
+            ctx.observed_addresses.blocking_lock().observe(id);
+            streams.retain(|(stream_id, _, _)| stream_id != id);
+            resumed.remove(id);
+            pending.retain(|announce| &announce.id != id);
+            links.remove(id);
+            info!(%id, "phone unsubscribed from our GATT server");
+            let _ = ctx.events.send(BleEvent::Disconnected(id.clone()));
+        }
+        drop(streams);
+        resumed.retain(|id| current.contains_key(id.as_str()) || !complete);
         pending.retain(|announce| announce.seen.elapsed() < STREAM_TIMEOUT);
         sessions.retain(|id, session| current.get(id).map_or(!complete, |(known, _)| known == session));
         for (id, (session, client)) in current {
@@ -900,14 +901,14 @@ mod server {
                 continue;
             }
             match failed.get(&id) {
-                Some(None) if resumed.get(&id) != Some(&session) => continue,
+                Some(None) if !resumed.contains(&id) => continue,
                 Some(None) => {}
                 Some(Some(retry)) if Instant::now() < *retry => {
                     ctx.refresh_needed.store(true, Ordering::Release);
                     continue;
                 }
                 Some(Some(_)) => {}
-                None if sessions.get(&id) == Some(&session) && resumed.get(&id) != Some(&session) => {
+                None if sessions.get(&id) == Some(&session) && !resumed.contains(&id) => {
                     // A silent sweep removed this writer. Unrelated refreshes
                     // must not block the outbound attach it was retired for.
                     continue;
@@ -927,7 +928,7 @@ mod server {
             links.insert(id.clone(), link);
             info!(%id, "phone subscribed to our GATT server");
             let _ = ctx.events.send(BleEvent::Connected { name: id.clone(), id: id.clone(), generation });
-            for announce in pending.extract_if(.., |announce| announce.id == id && announce.session == session) {
+            for announce in pending.extract_if(.., |announce| announce.id == id) {
                 let link = crate::LinkKey { id: id.clone(), generation };
                 let _ = ctx.events.send(BleEvent::BindAnnounce { link, data: announce.data });
             }

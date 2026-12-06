@@ -101,6 +101,9 @@ pub enum UiEvent {
         name: String,
     },
     LinkLost(String),
+    /// Linking finished: the link became writable. Clear pending state, but
+    /// this is not a departure.
+    LinkSettled(String),
     Line(ChatLine),
     /// An image, voice note or file saved at `path` (received or sent).
     File {
@@ -511,7 +514,7 @@ impl Worker {
                 // and lag recovery, and ignore superseded generations.
                 self.reconcile_ble_links().await;
                 tracing::debug!(%id, generation, "reconciled link observation");
-                send(&self.evt_tx, UiEvent::LinkLost(id));
+                send(&self.evt_tx, UiEvent::LinkSettled(id));
             }
             BleEvent::Disconnected(id) => {
                 // An address-only departure can arrive after a replacement
@@ -547,7 +550,7 @@ impl Worker {
             for (key, _) in &known {
                 let id = &key.id;
                 if !id.starts_with("in:") {
-                    let _ = self.evt_tx.send(UiEvent::LinkLost(id.clone()));
+                    let _ = self.evt_tx.send(UiEvent::LinkSettled(id.clone()));
                 }
             }
             if let Some(announce) = self.announce_packet() {
@@ -730,7 +733,10 @@ async fn mesh_loop(
                     Ok(event) => {
                         if reconciling && matches!(&event, BleEvent::Connected { .. } | BleEvent::Disconnected(_)) {
                             match &event {
-                                BleEvent::Connected { id, .. } | BleEvent::Disconnected(id) => {
+                                BleEvent::Connected { id, .. } => {
+                                    send(&w.evt_tx, UiEvent::LinkSettled(id.clone()));
+                                }
+                                BleEvent::Disconnected(id) => {
                                     send(&w.evt_tx, UiEvent::LinkLost(id.clone()));
                                 }
                                 _ => {}

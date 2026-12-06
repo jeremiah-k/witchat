@@ -108,6 +108,7 @@ fn print_event(event: &UiEvent) {
         UiEvent::FavoritedBy { id, on, .. } => println!("* {id} {} you", if *on { "favorited" } else { "unfavorited" }),
         UiEvent::Linking { name, .. } => println!("* radio saw {name}"),
         UiEvent::LinkLost(id) => println!("* link lost {id}"),
+        UiEvent::LinkSettled(id) => println!("* link up {id}"),
         UiEvent::Session { id, state } => println!("* {id}: {state}"),
         UiEvent::Receipt { message_id, state } => {
             let label = match state {

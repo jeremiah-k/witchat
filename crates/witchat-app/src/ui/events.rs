@@ -138,7 +138,7 @@ impl App {
                     self.linking.push((id, Instant::now()));
                 }
             }
-            UiEvent::LinkLost(id) => self.linking.retain(|(p, _)| p != &id),
+            UiEvent::LinkLost(id) | UiEvent::LinkSettled(id) => self.linking.retain(|(p, _)| p != &id),
             UiEvent::Line(line) => return self.on_line(line, None),
             UiEvent::File { line, path, kind } => {
                 if let Some(peer) = &line.peer_id {

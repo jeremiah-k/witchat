@@ -43,8 +43,13 @@ impl BleCentral {
         Ok(())
     }
 
+    /// Read the advertising status of the running server. `strict` is for
+    /// the initial read right after startup, where a confirmed status is
+    /// required. A later read that does not settle leaves the advertising
+    /// state unknown — but the server still accepts subscribers, so the
+    /// caller must not report `central-only` for it.
     #[cfg(windows)]
-    async fn windows_advertising_status(&self) -> Result<String, PeripheralError> {
+    async fn windows_advertising_status(&self, strict: bool) -> Result<String, PeripheralError> {
         let provider = self
             .server
             .lock()
@@ -57,7 +62,11 @@ impl BleCentral {
             Ok(Ok(result)) => result,
             _ => {
                 self.native_operation_unknown.store(true, std::sync::atomic::Ordering::SeqCst);
-                Err(PeripheralError::Other("Windows advertising status query did not settle".into()))
+                if strict {
+                    Err(PeripheralError::Other("Windows advertising status query did not settle".into()))
+                } else {
+                    Ok("advertising bitchat service (status unknown; phones may still connect)".into())
+                }
             }
         }
     }
@@ -77,7 +86,7 @@ impl BleCentral {
             }
             #[cfg(windows)]
             if self.server.lock().unwrap_or_else(|p| p.into_inner()).is_some() {
-                return self.windows_advertising_status().await;
+                return self.windows_advertising_status(false).await;
             }
         }
         #[cfg(any(windows, target_os = "linux"))]
@@ -112,7 +121,7 @@ impl BleCentral {
             }
             drop(startup);
             self.finish_windows_startup().await?;
-            self.windows_advertising_status().await
+            self.windows_advertising_status(true).await
         }
         #[cfg(target_os = "linux")]
         {

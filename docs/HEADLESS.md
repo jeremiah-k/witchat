@@ -221,7 +221,7 @@ The single-instance lock uses mode name `headless`.
 `crates/witchat-app/src/headless_mesh/tests.rs` and its child modules drive
 the node with a fake radio. They cover stable keys, packet provenance,
 handoff evidence, admission limits, and shutdown. The Unix process test
-keeps stdin open past the former lifetime limit, sends a shutdown command,
+keeps stdin open well past the shutdown budget, sends a shutdown command,
 and checks that the process supervisor exits with the pipe still open.
 The process tests also exercise bounded input and blocked stdout.
 

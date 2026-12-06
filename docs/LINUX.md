@@ -17,7 +17,7 @@ Add your user to the `bluetooth` group, then log out and back in:
 sudo usermod -aG bluetooth "$USER"
 ```
 
-Witchat scans for phones and publishes the Bitchat GATT service through BlueZ (`GattManager1` and `LEAdvertisingManager1`) so phones can connect to the PC. The status line reads `advertising bitchat service via BlueZ…` or `central-only: <reason>` if peripheral setup fails. The debug log records `accepted GATT write` for complete packets and partial writes. BlueZ notification sockets acquired through AcquireNotify log `phone subscribed to our GATT server` and appear as `in:bluez:<acquisition-address>` links, distinct from `in:<address>` write ingress. A socket can serve multiple subscribers; relay selection does not exclude the socket solely because its acquisition address matches ingress. Each successful local socket write hands BlueZ one complete packet or fragment within the socket’s capacity. `--no-advertise` turns off the peripheral role.
+Witchat scans for phones and publishes the Bitchat GATT service through BlueZ (`GattManager1` and `LEAdvertisingManager1`) so phones can connect to the PC. The status line reads `advertising bitchat service via BlueZ…` or `central-only: <reason>` if peripheral setup fails. The debug log records `accepted GATT write` for complete packets and partial writes. Admitted BlueZ notification sockets log `phone subscribed to our GATT server` and appear as `in:bluez:<acquisition-address>` links, distinct from `in:<address>` write ingress. A socket can serve multiple subscribers; relay selection does not exclude the socket solely because its acquisition address matches ingress. Each successful local socket write hands BlueZ one complete packet or fragment within the socket’s capacity. `--no-advertise` turns off the peripheral role.
 
 Packet-oriented notification writers require at least the minimum mesh packet size. Do not split a packet into arbitrary 20-byte notifications: peers that decode each notification independently cannot reconstruct that stream. BlueZ versions differ in socket fanout and can share a socket across subscribers; a successful send describes the socket, not any phone's receipt. Qualify concurrent subscribers and mixed MTUs separately. A daemon that does not support notification acquisition may leave the peripheral receive-only; use the central path in that case.
 
@@ -70,19 +70,16 @@ successful local datagram write describes the socket, not any phone's
 receipt. Check the receiving phone to establish delivery. The socket's
 frame limit conservatively reflects all known capacity evidence: each
 AcquireNotify acquisition and each incoming write contributes its observed
-payload limit. A revision-matched disconnect observation may remove a
+payload limit. A later acquisition may replace the acquiring peer's pre-exchange write limit. Each socket retains its own immutable capacity ceiling. A revision-matched disconnect observation may remove a
 contribution; socket closure alone does not prove departure from a shared
-connection. Writes and acquisitions can trigger checks while a smaller
-capacity pins the limit, at most once every 30 seconds. They are not a
-periodic timer. The bounded ledger retains the minimum of any overflow
+connection. While a writer remains live, a timer also checks a pinned lower bound even when no phone writes. Checks from the timer, writes and acquisitions share the same 30-second rate limit. The bounded ledger retains the minimum of any overflow
 observations until the radio owner ends. A capacity below the minimum frame
 size prevents transmission; it is never rounded upward. Delivery to subscribers whose
 capacity Witchat never observed, and multi-phone delivery with mixed
 MTUs, still require native qualification. The peripheral notification
 path requires an AcquireNotify socket. A phone that negotiates a capacity
 smaller than a complete packet or fragment needs an outbound central
-path. The subscription log records acquisition, which can occur before
-the phone sends a write.
+path. The subscription log records link admission, not every acquisition. A socket that cannot carry a minimum mesh frame is not admitted. On BlueZ releases with per-ATT sockets, the scope is still conservatively treated as unknown unless the API proves exclusivity; a smaller observed peer may therefore constrain a dedicated socket. The remote GATT StartNotify operation configures the remote CCC; local BlueZ then uses AcquireNotify when supported. A daemon that falls back to local StartNotify cannot use this socket-only notification method.
 
 During shutdown Witchat joins its notification tasks and drops the
 advertisement and GATT handles. The BlueZ library requests unregistration
@@ -94,7 +91,7 @@ separate from that release: an advertised run remains incomplete because BlueR m
 acquisition after the notification control receiver closes. A central-only
 run can report a complete census if all recorded candidates were queried and
 answered. A completed census preserves
-the connections it observed; a census that had to replace a damaged
+the connections it observed. A partial census can remove a saved address only when every relevant queried adapter confirms it disconnected and native cleanup is settled. Unknown addresses remain. A census that had to replace a damaged
 connection record stays incomplete until a radio cycle clears the
 archived damaged bytes; an expired shutdown deadline retains positive connection observations that
 completed before the timeout.

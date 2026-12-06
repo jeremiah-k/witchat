@@ -28,7 +28,7 @@ A stale outbound central GATT object retires the whole writer generation;
 a replacement must connect, discover and subscribe again. An inbound peripheral
 notifier may recover with a new generation from a still-live subscription. A timed-out native operation does not
 establish that Windows cancelled it. An incomplete shutdown census preserves
-previously recorded connection evidence. If a partial census has to replace a
+previously recorded connection evidence. Advertising release requires a `Stopped` status readback, not only a successful stop request. The stop is requested independently of subscriber enumeration; an uncompleted native operation keeps the release unconfirmed. If a partial census has to replace a
 damaged connection record, it first archives the damaged bytes as
 `ble-held.damaged` beside it; later damaged versions are archived under unique sibling names. That archive keeps every later shutdown census
 incomplete, because the line the damage hid was never queried; only "reset

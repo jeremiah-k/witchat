@@ -350,7 +350,6 @@ impl AddressHistory {
         self.addresses.is_empty() && !self.incomplete
     }
 
-    #[cfg(windows)]
     pub(crate) fn mark_incomplete(&mut self) {
         self.incomplete = true;
     }

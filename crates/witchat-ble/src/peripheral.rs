@@ -323,6 +323,50 @@ impl NotifierRetry {
     }
 }
 
+/// Wait for one blocking snapshot within `bound` and record
+/// it in the address history; return whether it settled within the bound.
+/// A snapshot that outlives the bound marks the history incomplete so the
+/// census never claims a complete answer, and records nothing further
+/// itself: the blocking task cannot be cancelled, so a detached task
+/// records the result when it arrives, provided the history is still
+/// alive then.
+#[cfg_attr(not(windows), allow(dead_code))]
+async fn bounded_snapshot<T, R>(
+    snapshot: tokio::task::JoinHandle<T>,
+    record: R,
+    history: &std::sync::Arc<tokio::sync::Mutex<crate::central::AddressHistory>>,
+    bound: Duration,
+) -> bool
+where
+    R: Fn(&mut crate::central::AddressHistory, &T) + Send + 'static,
+    T: Send + 'static,
+{
+    let mut snapshot = snapshot;
+    match tokio::time::timeout(bound, &mut snapshot).await {
+        Ok(recorded) => {
+            let mut history = history.lock().await;
+            match recorded {
+                Ok(value) => record(&mut history, &value),
+                Err(_) => history.mark_incomplete(),
+            }
+            true
+        }
+        Err(_) => {
+            history.lock().await.mark_incomplete();
+            let history = std::sync::Arc::downgrade(history);
+            tokio::spawn(async move {
+                if let Ok(value) = snapshot.await {
+                    if let Some(history) = history.upgrade() {
+                        let mut history = history.lock().await;
+                        record(&mut history, &value);
+                    }
+                }
+            });
+            false
+        }
+    }
+}
+
 #[cfg(target_os = "linux")]
 pub(crate) use crate::bluez_server::Server;
 #[cfg(windows)]
@@ -330,7 +374,7 @@ pub(crate) use server::Server;
 
 #[cfg(windows)]
 mod server {
-    use super::{adapter_peripheral_support, inbound_link_id, NotifierRetry, PeripheralError};
+    use super::{adapter_peripheral_support, bounded_snapshot, inbound_link_id, NotifierRetry, PeripheralError};
     use crate::central::{AddressHistory, BleEvent, Link};
     use crate::link_limit::LinkLimit;
     use crate::write_frame::WriteFrame;
@@ -614,20 +658,28 @@ mod server {
             })
         }
 
+        /// Tear the Windows server down and report whether every step
+        /// settled. Each of the seven waits inside is bounded at
+        /// `SHUTDOWN_DISCONNECT`, so the whole teardown can take up to
+        /// seven times that bound; a caller bounded tighter, as
+        /// `settle_shutdown` is at one bound, then reads the shutdown as
+        /// not released while the detached completion records its outcome
+        /// for a later report. `true` still means everything settled.
         pub(crate) async fn shutdown(mut self) -> bool {
             self.ctx.stopping.send_replace(true);
             let _ = self.refresh_stop.send(());
             self.stop_requested = true;
             let provider = self.provider.clone();
-            // Every wait below is bounded: a stalled native call must not
-            // park the remaining teardown. A step that outlives its bound
-            // leaves the rest to Drop's detached cleanup — the unsettled
-            // fields keep their values, so Drop stops or removes exactly
-            // what never settled — and the `false` return reports it.
-            // The stop must be requested even if subscriber enumeration
-            // never returns. The shutdown task owns both native operations.
+            // Every wait below is bounded at SHUTDOWN_DISCONNECT: a stalled
+            // native call must not park the remaining teardown. A step that
+            // outlives its bound leaves the rest to Drop's detached cleanup
+            // — the unsettled fields keep their values, so Drop stops or
+            // removes exactly what never settled — and the `false` return
+            // reports it. The stop must be requested even if subscriber
+            // enumeration never returns. The shutdown task owns both native
+            // operations.
             let stop = tokio::task::spawn_blocking(move || stop_and_confirm(&provider));
-            self.observe_current_subscribers().await;
+            let mut snapshots = self.observe_current_subscribers().await;
             let stopped = tokio::time::timeout(crate::central::SHUTDOWN_DISCONNECT, stop)
                 .await
                 .is_ok_and(|joined| joined.unwrap_or(false));
@@ -640,7 +692,7 @@ mod server {
                     .is_ok_and(|joined| joined.is_ok()),
                 None => true,
             };
-            self.observe_current_subscribers().await;
+            snapshots = self.observe_current_subscribers().await && snapshots;
             let characteristic = self.characteristic.clone();
             let tokens = self.tokens;
             let ctx = self.ctx.clone();
@@ -668,17 +720,24 @@ mod server {
                 tokio::time::timeout(crate::central::SHUTDOWN_DISCONNECT, futures::future::join_all(notifiers))
                     .await
                     .is_ok_and(|results| results.into_iter().all(|result| result.is_ok()));
-            stopped && refresh_joined && handlers && joined && drained
+            stopped && refresh_joined && handlers && joined && drained && snapshots
         }
 
-        async fn observe_current_subscribers(&self) {
+        /// One subscriber snapshot for the shutdown census, bounded like
+        /// every wait in `shutdown`. A snapshot that does not settle within
+        /// the bound leaves the history incomplete and reports the wait
+        /// unsettled; the blocking task itself is not cancellable, so its
+        /// result still reaches the history when it arrives.
+        async fn observe_current_subscribers(&self) -> bool {
             let characteristic = self.characteristic.clone();
-            let snapshot = tokio::task::spawn_blocking(move || subscriber_snapshot(&characteristic)).await;
-            let mut history = self.ctx.observed_addresses.lock().await;
-            match snapshot {
-                Ok(snapshot) => record_subscribers(&mut history, &snapshot),
-                Err(_) => history.mark_incomplete(),
-            }
+            let snapshot = tokio::task::spawn_blocking(move || subscriber_snapshot(&characteristic));
+            bounded_snapshot(
+                snapshot,
+                record_subscribers,
+                &self.ctx.observed_addresses,
+                crate::central::SHUTDOWN_DISCONNECT,
+            )
+            .await
         }
 
         pub(super) fn provider(&self) -> GattServiceProvider {
@@ -1204,6 +1263,88 @@ mod server {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    type History = std::sync::Arc<tokio::sync::Mutex<crate::central::AddressHistory>>;
+
+    #[tokio::test]
+    async fn a_snapshot_within_the_bound_records_its_result() {
+        let history = History::default();
+        let settled = bounded_snapshot(
+            tokio::task::spawn_blocking(|| "AA".to_string()),
+            |history, address| history.observe(address),
+            &history,
+            Duration::from_millis(250),
+        )
+        .await;
+        assert!(settled, "a snapshot that settles within the bound reports settled");
+        assert!(history.lock().await.blocks_attach("AA"));
+    }
+
+    #[tokio::test]
+    async fn a_snapshot_past_the_bound_marks_the_history_incomplete_and_records_when_it_lands() {
+        let history = History::default();
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let snapshot = tokio::task::spawn_blocking(move || {
+            // Park until the test lets go; the dropped sender ends the wait.
+            let _ = held.recv();
+            "BB".to_string()
+        });
+        let settled = bounded_snapshot(
+            snapshot,
+            |history, address| history.observe(address),
+            &history,
+            Duration::from_millis(250),
+        )
+        .await;
+        assert!(!settled, "a snapshot that outlives the bound does not report settled");
+        assert!(!history.lock().await.confirmed_empty(), "the bound expiry marks the history incomplete");
+        drop(release);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !history.lock().await.blocks_attach("BB") {
+            assert!(Instant::now() < deadline, "the late snapshot was never recorded");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(!history.lock().await.confirmed_empty(), "the history stays incomplete after a late record");
+    }
+
+    #[tokio::test]
+    async fn a_snapshot_that_settles_after_the_history_is_gone_records_nothing() {
+        let history = History::default();
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let snapshot = tokio::task::spawn_blocking(move || {
+            let _ = held.recv();
+            "CC".to_string()
+        });
+        let settled = bounded_snapshot(
+            snapshot,
+            |history, address| history.observe(address),
+            &history,
+            Duration::from_millis(250),
+        )
+        .await;
+        assert!(!settled);
+        drop(release);
+        drop(history);
+        // The detached record must not panic or resurrect the dropped
+        // history; give the runtime a bounded chance to run it.
+        tokio::time::timeout(Duration::from_millis(100), tokio::task::yield_now())
+            .await
+            .expect("the runtime runs the detached record");
+    }
+
+    #[tokio::test]
+    async fn a_panicking_snapshot_marks_the_history_incomplete_and_reports_settled() {
+        let history = History::default();
+        let settled = bounded_snapshot(
+            tokio::task::spawn_blocking(|| -> u32 { panic!("the snapshot crashed") }),
+            |history, _| history.observe("never"),
+            &history,
+            Duration::from_millis(250),
+        )
+        .await;
+        assert!(settled, "a settled wait reports settled even when the snapshot failed");
+        assert!(!history.lock().await.confirmed_empty(), "the failed snapshot marks the history incomplete");
+    }
 
     #[test]
     fn inbound_ids_use_the_remote_address() {

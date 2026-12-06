@@ -121,13 +121,16 @@ pub(crate) fn possibly_shared(id: &str) -> bool {
 }
 
 /// One exclusive link per bound peer: the newest outbound link (we write, and Windows
-/// paces writes per link), else the oldest inbound one. Unbound links pass.
+/// paces writes per link), else the oldest inbound one. Equal ages break by
+/// link id — greater outbound, smaller inbound — so one writer survives a
+/// tie and `link_bindings::bind` still retires nothing at equal ages.
+/// Unbound links pass.
 fn collapse<'a, 'b>(links: &[&'b LinkView<'a>]) -> Vec<&'b LinkView<'a>> {
     let better = |a: &LinkView<'_>, b: &LinkView<'_>| match (a.inbound(), b.inbound()) {
         (false, true) => true,
         (true, false) => false,
-        (false, false) => a.up_at > b.up_at,
-        (true, true) => a.up_at < b.up_at,
+        (false, false) => a.up_at > b.up_at || (a.up_at == b.up_at && a.id > b.id),
+        (true, true) => a.up_at < b.up_at || (a.up_at == b.up_at && a.id < b.id),
     };
     links
         .iter()
@@ -207,6 +210,23 @@ mod tests {
         let links = [link("AA", Some("p1"), 10, t0), link("in:CC", Some("p1"), 10, t0), link("BB", Some("p3"), 10, t0)];
         let plan = plan(&packet(MessageType::Message, None), &links, Some("in:CC"));
         assert_eq!(plan.skip, ["AA", "in:CC"]);
+    }
+
+    #[test]
+    fn equal_attachment_ages_keep_one_exclusive_writer_per_peer() {
+        let t0 = Instant::now();
+        let links = [link("AA", Some("p1"), 10, t0), link("BB", Some("p1"), 10, t0)];
+        let broadcast = plan(&packet(MessageType::Message, None), &links, None);
+        assert_eq!(broadcast.skip, ["AA"], "the greater outbound id wins the tie");
+
+        let links = [link("in:AA", Some("p1"), 10, t0), link("in:BB", Some("p1"), 10, t0)];
+        let inbound = plan(&packet(MessageType::Message, None), &links, None);
+        assert_eq!(inbound.skip, ["in:BB"], "the smaller inbound id wins the tie");
+
+        let recipient = packet(MessageType::NoiseEncrypted, Some([2; 8]));
+        let links = [link("AA", Some(P2_HEX), 10, t0), link("BB", Some(P2_HEX), 10, t0)];
+        let directed = plan(&recipient, &links, None);
+        assert_eq!(directed.skip, ["AA"], "directed sends collapse the same way");
     }
 
     #[test]

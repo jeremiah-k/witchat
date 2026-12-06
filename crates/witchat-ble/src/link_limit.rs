@@ -146,6 +146,19 @@ impl LinkLimit {
         #[cfg(not(any(windows, target_os = "linux")))]
         None
     }
+
+    /// Whether this link's writer can hand off a frame larger than one ATT
+    /// payload natively. Only an outbound Windows write-with-response turns
+    /// into a prepared long write; notification links carry one payload per
+    /// frame, and BlueZ's `request` write stays within one ATT payload — a
+    /// long write would need the `reliable` type, which btleplug never
+    /// issues.
+    pub(crate) fn long_writes(&self) -> bool {
+        #[cfg(windows)]
+        return self.packet_capacity().is_none();
+        #[cfg(not(windows))]
+        return false;
+    }
 }
 
 /// The three bytes of one write command before its value: the opcode and

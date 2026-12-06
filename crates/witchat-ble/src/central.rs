@@ -283,6 +283,11 @@ pub struct LinkTarget {
     pub key: LinkKey,
     pub write_limit: Option<usize>,
     pub packet_capacity: Option<usize>,
+    /// Whether the writer can hand off a frame larger than its
+    /// `write_limit` natively. Windows turns write-with-response into a
+    /// prepared long write; Linux writes carry one ATT payload per call,
+    /// so a stream writer above its measured limit cannot be planned for.
+    pub long_write: bool,
 }
 
 #[derive(Debug)]
@@ -1092,7 +1097,12 @@ impl BleCentral {
             .into_iter()
             .map(|(key, limit)| {
                 let packet_capacity = limit.packet_capacity();
-                LinkTarget { key, write_limit: packet_capacity.or_else(|| limit.stream_limit()), packet_capacity }
+                LinkTarget {
+                    key,
+                    write_limit: packet_capacity.or_else(|| limit.stream_limit()),
+                    packet_capacity,
+                    long_write: limit.long_writes(),
+                }
             })
             .collect();
         targets.sort_by(|a, b| a.key.cmp(&b.key));

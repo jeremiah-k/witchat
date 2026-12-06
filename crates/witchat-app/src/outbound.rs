@@ -507,6 +507,25 @@ fn plan_frames(
                 continue;
             }
         }
+        // A stream writer without a native long write cannot carry a frame
+        // the raised chunk pushed past its limit: its writer refuses (or the
+        // OS write fails) frame by frame. Eliminate the smallest incapable
+        // class, as the packet-capacity path does, and recompute.
+        if let Some(limit) = selected
+            .iter()
+            .filter(|target| !target.long_write)
+            .filter_map(|target| target.write_limit)
+            .filter(|limit| frames.iter().any(|frame| frame.len() > *limit))
+            .min()
+        {
+            excluded.extend(
+                selected
+                    .iter()
+                    .filter(|target| !target.long_write && target.write_limit == Some(limit))
+                    .map(|target| target.key.id.clone()),
+            );
+            continue;
+        }
         let one_frame = frames.len() == 1;
         let keys = selected
             .into_iter()
@@ -755,6 +774,7 @@ mod tests {
             key: LinkKey { id: id.into(), generation: 1 },
             write_limit: capacity,
             packet_capacity: capacity,
+            long_write: false,
         };
         let (frames, selected, _) = plan_frames(
             &packet,
@@ -774,6 +794,106 @@ mod tests {
     }
 
     #[test]
+    fn a_raised_chunk_excludes_stream_writers_without_a_long_write() {
+        use rand::{Rng, SeedableRng};
+        // 32 KiB at a 100-byte preference: chunk_for_link raises the chunk so
+        // the piece count fits MAX_FRAGMENTS, and the frames it yields are
+        // larger than the smaller writer's limit. Without a native long write
+        // that writer would refuse (or fail at the OS) frame by frame.
+        let mut packet = packet(MessageType::Message, 32 * 1024);
+        rand::rngs::StdRng::seed_from_u64(17).fill(packet.payload.as_mut_slice());
+        let target = |id: &str, limit| LinkTarget {
+            key: LinkKey { id: id.into(), generation: 1 },
+            write_limit: Some(limit),
+            packet_capacity: None,
+            long_write: false,
+        };
+        let (frames, selected, _) =
+            plan_frames(&packet, vec![target("small", 100), target("central", 244)], &Plan::default(), None);
+        assert_eq!(selected.iter().map(|key| key.id.as_str()).collect::<Vec<_>>(), ["central"]);
+        assert!(frames.iter().all(|frame| frame.len() <= 244));
+        let mut assembler = witchat_protocol::FragmentAssembler::new();
+        let rebuilt = frames.iter().find_map(|frame| {
+            let part = Packet::decode(frame).unwrap();
+            assembler.ingest(Fragment::decode(&part.payload).unwrap())
+        });
+        assert_eq!(rebuilt.unwrap().payload, packet.payload);
+    }
+
+    #[test]
+    fn a_raised_chunk_stays_plannable_for_long_write_stream_writers() {
+        use rand::{Rng, SeedableRng};
+        let mut packet = packet(MessageType::Message, 32 * 1024);
+        rand::rngs::StdRng::seed_from_u64(17).fill(packet.payload.as_mut_slice());
+        let target = |id: &str, limit| LinkTarget {
+            key: LinkKey { id: id.into(), generation: 1 },
+            write_limit: Some(limit),
+            packet_capacity: None,
+            long_write: true,
+        };
+        let (frames, selected, _) =
+            plan_frames(&packet, vec![target("small", 100), target("central", 244)], &Plan::default(), None);
+        assert_eq!(
+            selected.iter().map(|key| key.id.as_str()).collect::<Vec<_>>(),
+            ["small", "central"],
+            "a writer that can long-write keeps a raised-chunk sequence"
+        );
+        assert!(frames.iter().any(|frame| frame.len() > 100), "the sequence genuinely needs the long write");
+        let mut assembler = witchat_protocol::FragmentAssembler::new();
+        let rebuilt = frames.iter().find_map(|frame| {
+            let part = Packet::decode(frame).unwrap();
+            assembler.ingest(Fragment::decode(&part.payload).unwrap())
+        });
+        assert_eq!(rebuilt.unwrap().payload, packet.payload);
+    }
+
+    #[test]
+    fn a_packet_writer_mixed_with_incapable_stream_writers_keeps_capacity_planning() {
+        use rand::{Rng, SeedableRng};
+        let mut packet = packet(MessageType::Message, 32 * 1024);
+        rand::rngs::StdRng::seed_from_u64(17).fill(packet.payload.as_mut_slice());
+        let stream = |id: &str, limit| LinkTarget {
+            key: LinkKey { id: id.into(), generation: 1 },
+            write_limit: Some(limit),
+            packet_capacity: None,
+            long_write: false,
+        };
+        let (frames, selected, _) = plan_frames(
+            &packet,
+            vec![
+                LinkTarget {
+                    key: LinkKey { id: "in:tiny".into(), generation: 1 },
+                    write_limit: Some(64),
+                    packet_capacity: Some(64),
+                    long_write: false,
+                },
+                stream("small", 100),
+                stream("central", 244),
+            ],
+            &Plan::default(),
+            None,
+        );
+        assert_eq!(selected.iter().map(|key| key.id.as_str()).collect::<Vec<_>>(), ["central"]);
+        assert!(frames.iter().all(|frame| frame.len() <= 244));
+    }
+
+    #[test]
+    fn only_stream_writers_without_a_long_write_yield_an_empty_plan() {
+        use rand::{Rng, SeedableRng};
+        let mut packet = packet(MessageType::Message, 32 * 1024);
+        rand::rngs::StdRng::seed_from_u64(17).fill(packet.payload.as_mut_slice());
+        let targets = vec![LinkTarget {
+            key: LinkKey { id: "small".into(), generation: 1 },
+            write_limit: Some(100),
+            packet_capacity: None,
+            long_write: false,
+        }];
+        let (frames, selected, _) = plan_frames(&packet, targets, &Plan::default(), None);
+        assert!(frames.is_empty());
+        assert!(selected.is_empty(), "an unusable writer is excluded, never handed an oversized frame");
+    }
+
+    #[test]
     fn a_large_public_transfer_falls_back_to_a_stream_writer() {
         use rand::{Rng, SeedableRng};
         let mut packet = packet(MessageType::Message, 32 * 1024);
@@ -783,11 +903,13 @@ mod tests {
                 key: LinkKey { id: "in:tiny".into(), generation: 1 },
                 write_limit: Some(64),
                 packet_capacity: Some(64),
+                long_write: false,
             },
             LinkTarget {
                 key: LinkKey { id: "central".into(), generation: 2 },
                 write_limit: Some(244),
                 packet_capacity: None,
+                long_write: true,
             },
         ];
         let (frames, selected, _) = plan_frames(&packet, targets, &Plan::default(), None);
@@ -810,6 +932,7 @@ mod tests {
             key: LinkKey { id: id.into(), generation },
             write_limit: Some(capacity),
             packet_capacity: Some(capacity),
+            long_write: false,
         };
         let targets = vec![target("in:small", 1, 64), target("in:large", 2, 244)];
         let mut bindings = LinkBindings::default();
@@ -838,6 +961,7 @@ mod tests {
             key: LinkKey { id: id.into(), generation },
             write_limit: Some(capacity),
             packet_capacity: Some(capacity),
+            long_write: false,
         };
         let targets = vec![target("in:small", 1, 64), target("in:large", 2, 244), target("other", 3, 244)];
         let mut bindings = LinkBindings::default();
@@ -866,7 +990,12 @@ mod tests {
     fn relay_ingress_is_excluded_only_for_its_original_unbound_generation() {
         let packet = packet(MessageType::Message, 32);
         let targets = |generation| {
-            [LinkTarget { key: LinkKey { id: "in:peer".into(), generation }, write_limit: None, packet_capacity: None }]
+            [LinkTarget {
+                key: LinkKey { id: "in:peer".into(), generation },
+                write_limit: None,
+                packet_capacity: None,
+                long_write: false,
+            }]
         };
         let mut routing = Routing {
             links: Default::default(),
@@ -883,6 +1012,7 @@ mod tests {
             key: LinkKey { id: "in:peer".into(), generation: 2 },
             write_limit: None,
             packet_capacity: None,
+            long_write: true,
         }];
         let mut bindings = LinkBindings::default();
         bindings.observe(&LinkKey { id: "out:peer".into(), generation: 1 }, Instant::now());
@@ -901,6 +1031,7 @@ mod tests {
             key: LinkKey { id: "in:peer".into(), generation: 3 },
             write_limit: None,
             packet_capacity: None,
+            long_write: true,
         }];
         assert!(routing.plan(&packet, Some(&replacement), &[]).skip.is_empty());
         // An unversioned observation cannot bind a native replacement.
@@ -916,6 +1047,7 @@ mod tests {
             key: LinkKey { id: "in:bluez:AA".into(), generation: 1 },
             write_limit: Some(244),
             packet_capacity: Some(244),
+            long_write: false,
         }];
         let mut routing = Routing {
             links: Arc::new(Mutex::new(LinkBindings::default())),
@@ -933,6 +1065,7 @@ mod tests {
             key: LinkKey { id: id.into(), generation: 1 },
             write_limit: Some(244),
             packet_capacity: None,
+            long_write: true,
         });
         let mut bindings = LinkBindings::default();
         bindings.observe(&targets[0].key, Instant::now());
@@ -949,6 +1082,7 @@ mod tests {
             key: LinkKey { id: id.into(), generation: 1 },
             write_limit: Some(244),
             packet_capacity: None,
+            long_write: true,
         });
         let mut bindings = LinkBindings::default();
         let current = LinkKey { generation: 2, ..targets[0].key.clone() };
@@ -968,6 +1102,7 @@ mod tests {
             key: LinkKey { id: id.into(), generation: 1 },
             write_limit: Some(capacity),
             packet_capacity: Some(capacity),
+            long_write: false,
         });
         let mut bindings = LinkBindings::default();
         bindings.observe(&targets[0].key, Instant::now());
@@ -1030,6 +1165,7 @@ mod tests {
                 key: key.clone(),
                 write_limit: Some(64),
                 packet_capacity: Some(64),
+                long_write: false,
             }]),
             ..Default::default()
         };
@@ -1067,6 +1203,7 @@ mod tests {
                 key: key.clone(),
                 write_limit: Some(32),
                 packet_capacity: Some(32),
+                long_write: false,
             }]),
             ..Default::default()
         };
@@ -1172,7 +1309,12 @@ mod tests {
     async fn an_uncertain_handoff_never_reholds_the_packet() {
         let key = LinkKey { id: "peer".into(), generation: 1 };
         let sink = ReceiptSink {
-            targets: Mutex::new(vec![LinkTarget { key: key.clone(), write_limit: Some(244), packet_capacity: None }]),
+            targets: Mutex::new(vec![LinkTarget {
+                key: key.clone(),
+                write_limit: Some(244),
+                packet_capacity: None,
+                long_write: false,
+            }]),
             receipt: Mutex::new(Some(false)),
         };
         let mut packet = packet(MessageType::NoiseEncrypted, 200);
@@ -1189,7 +1331,12 @@ mod tests {
     async fn a_second_arrival_while_the_flushed_key_is_in_flight_is_dropped_and_counted() {
         let key = LinkKey { id: "peer".into(), generation: 1 };
         let sink = ChangingSink {
-            targets: Mutex::new(vec![LinkTarget { key: key.clone(), write_limit: Some(244), packet_capacity: None }]),
+            targets: Mutex::new(vec![LinkTarget {
+                key: key.clone(),
+                write_limit: Some(244),
+                packet_capacity: None,
+                long_write: false,
+            }]),
             ..Default::default()
         };
         let mut packet = packet(MessageType::NoiseEncrypted, 200);
@@ -1214,7 +1361,12 @@ mod tests {
     async fn an_uncertain_settle_releases_the_key_without_a_rehold() {
         let key = LinkKey { id: "peer".into(), generation: 1 };
         let sink = ReceiptSink {
-            targets: Mutex::new(vec![LinkTarget { key: key.clone(), write_limit: Some(244), packet_capacity: None }]),
+            targets: Mutex::new(vec![LinkTarget {
+                key: key.clone(),
+                write_limit: Some(244),
+                packet_capacity: None,
+                long_write: false,
+            }]),
             receipt: Mutex::new(Some(false)),
         };
         let mut packet = packet(MessageType::NoiseEncrypted, 200);
@@ -1233,7 +1385,12 @@ mod tests {
     async fn a_definite_refusal_releases_the_key_for_a_rehold() {
         let key = LinkKey { id: "peer".into(), generation: 1 };
         let sink = ReceiptSink {
-            targets: Mutex::new(vec![LinkTarget { key: key.clone(), write_limit: Some(244), packet_capacity: None }]),
+            targets: Mutex::new(vec![LinkTarget {
+                key: key.clone(),
+                write_limit: Some(244),
+                packet_capacity: None,
+                long_write: false,
+            }]),
             receipt: Mutex::new(None),
         };
         let mut packet = packet(MessageType::NoiseEncrypted, 200);
@@ -1253,7 +1410,12 @@ mod tests {
     async fn a_complete_settle_clears_the_guard() {
         let key = LinkKey { id: "peer".into(), generation: 1 };
         let sink = ReceiptSink {
-            targets: Mutex::new(vec![LinkTarget { key: key.clone(), write_limit: Some(244), packet_capacity: None }]),
+            targets: Mutex::new(vec![LinkTarget {
+                key: key.clone(),
+                write_limit: Some(244),
+                packet_capacity: None,
+                long_write: false,
+            }]),
             receipt: Mutex::new(Some(true)),
         };
         let mut packet = packet(MessageType::NoiseEncrypted, 200);
@@ -1274,7 +1436,12 @@ mod tests {
         // A refusal proves no native call started, and central reports it as no
         // handoff at all; the packet must stay eligible for the retry window.
         let sink = ReceiptSink {
-            targets: Mutex::new(vec![LinkTarget { key: key.clone(), write_limit: Some(244), packet_capacity: None }]),
+            targets: Mutex::new(vec![LinkTarget {
+                key: key.clone(),
+                write_limit: Some(244),
+                packet_capacity: None,
+                long_write: false,
+            }]),
             receipt: Mutex::new(None),
         };
         let mut packet = packet(MessageType::NoiseEncrypted, 200);
@@ -1294,7 +1461,12 @@ mod tests {
     async fn a_partial_directed_send_with_definite_refusal_reholds_the_whole_packet() {
         let key = LinkKey { id: "peer".into(), generation: 1 };
         let sink = ReceiptSink {
-            targets: Mutex::new(vec![LinkTarget { key, write_limit: Some(64), packet_capacity: Some(64) }]),
+            targets: Mutex::new(vec![LinkTarget {
+                key,
+                write_limit: Some(64),
+                packet_capacity: Some(64),
+                long_write: false,
+            }]),
             receipt: Mutex::new(Some(true)),
         };
         let mut packet = packet(MessageType::NoiseEncrypted, 2_000);
@@ -1334,6 +1506,7 @@ mod tests {
             key: LinkKey { id: id.into(), generation: 1 },
             write_limit: Some(64),
             packet_capacity: Some(64),
+            long_write: false,
         };
         let sink = ChangingSink { targets: Mutex::new(vec![target("first"), target("second")]), ..Default::default() };
         let mut transfer = Transfer::new(Job {
@@ -1363,7 +1536,12 @@ mod tests {
     async fn file_progress_requires_one_writer_to_accept_every_frame() {
         let key = LinkKey { id: "peer".into(), generation: 1 };
         let sink = ChangingSink {
-            targets: Mutex::new(vec![LinkTarget { key, write_limit: Some(64), packet_capacity: Some(64) }]),
+            targets: Mutex::new(vec![LinkTarget {
+                key,
+                write_limit: Some(64),
+                packet_capacity: Some(64),
+                long_write: false,
+            }]),
             ..Default::default()
         };
         let mut transfer = Transfer::new(Job {

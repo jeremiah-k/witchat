@@ -226,12 +226,13 @@ impl Gossip {
         let have = Membership::new(req.p, req.m, &req.data);
         let mut out = Vec::new();
         if req.wants(MessageType::Announce) {
-            out.extend(
-                self.announces
-                    .values()
-                    .filter(|p| Gossip::fresh(p, now_ms, ANNOUNCE_FRESH_MS) && !have.might_contain(&gcs::packet_id(p)))
-                    .cloned(),
-            );
+            let mut serving: Vec<&Packet> = self
+                .announces
+                .values()
+                .filter(|p| Gossip::fresh(p, now_ms, ANNOUNCE_FRESH_MS) && !have.might_contain(&gcs::packet_id(p)))
+                .collect();
+            serving.sort_unstable_by_key(|p| (std::cmp::Reverse(p.timestamp), gcs::packet_id(p)));
+            out.extend(serving.into_iter().cloned());
         }
         if req.wants(MessageType::Message) {
             out.extend(
@@ -242,8 +243,9 @@ impl Gossip {
             );
         }
         if req.wants(MessageType::PrekeyBundle) {
-            let serving: Vec<&Packet> =
+            let mut serving: Vec<&Packet> =
                 self.bundles.values().filter(|p| !have.might_contain(&gcs::packet_id(p))).collect();
+            serving.sort_unstable_by_key(|p| (std::cmp::Reverse(p.timestamp), gcs::packet_id(p)));
             // A bundle binds only against its owner's announce-bound signing
             // key (`handle_prekey_bundle` parks one that arrives first), so
             // the owners of the bundles being served ride along: the filter

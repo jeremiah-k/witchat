@@ -128,11 +128,11 @@ pub(crate) async fn run_link<G: NativeGatt>(
         let mut native_in_progress = false;
         let result = tokio::time::timeout_at(deadline, async {
             if tokio::time::Instant::now() >= deadline {
-                return Err("frame deadline expired before write".into());
+                return Err(WriteAttempt::LocalRefusal);
             }
             let result =
                 write_frame(&gatt, &characteristic, kind, &frame, &limit, admit, &mut native_in_progress).await;
-            if matches!(&result, Err(msg) if is_transient_write_error(msg)) {
+            if matches!(&result, Err(WriteAttempt::Native(msg)) if is_transient_write_error(msg)) {
                 debug!(%id, "transient GATT write error; retrying once");
                 tokio::time::sleep(Duration::from_millis(150)).await;
                 if may_retry().await {
@@ -168,7 +168,13 @@ pub(crate) async fn run_link<G: NativeGatt>(
                 }
                 continue;
             }
-            Err(msg) => msg,
+            Err(WriteAttempt::LocalRefusal) => {
+                // Nothing reached the radio, so the refusal is evidence the
+                // sender can retry on and the writer keeps serving.
+                frame.refuse();
+                continue;
+            }
+            Err(WriteAttempt::Native(msg)) => msg,
         };
         let size = frame.data.len();
         frame.fail();
@@ -317,6 +323,14 @@ fn admission_allows(limit: &LinkLimit, len: usize, mode: WriteType) -> bool {
         && (mode != WriteType::WithoutResponse || limit.single_write_capacity().is_none_or(|capacity| len <= capacity))
 }
 
+/// One attempted frame. A local refusal proves no native call started, so it
+/// settles the frame as refused evidence instead of reporting a radio error.
+#[derive(Debug, PartialEq, Eq)]
+enum WriteAttempt {
+    LocalRefusal,
+    Native(String),
+}
+
 async fn write_frame<F: std::future::Future<Output = bool>>(
     gatt: &dyn NativeGatt,
     characteristic: &Characteristic,
@@ -325,10 +339,10 @@ async fn write_frame<F: std::future::Future<Output = bool>>(
     limit: &LinkLimit,
     admit: impl Fn(WriteType) -> F,
     native_in_progress: &mut bool,
-) -> Result<WriteType, String> {
+) -> Result<WriteType, WriteAttempt> {
     let write = |kind| gatt.write(characteristic, &frame.data, kind);
     if !admit(preferred).await {
-        return Err("frame admission expired before native write".into());
+        return Err(WriteAttempt::LocalRefusal);
     }
     *native_in_progress = true;
     let result = write(preferred).await;
@@ -338,7 +352,7 @@ async fn write_frame<F: std::future::Future<Output = bool>>(
         Err(err) => {
             // A retired object or closed link needs a fresh attachment.
             if is_stale_object_error(&err) || is_closed_link_error(&err) {
-                return Err(err);
+                return Err(WriteAttempt::Native(err));
             }
             let (other, capability) = match preferred {
                 WriteType::WithResponse => (WriteType::WithoutResponse, CharPropFlags::WRITE_WITHOUT_RESPONSE),
@@ -350,10 +364,10 @@ async fn write_frame<F: std::future::Future<Output = bool>>(
             if !characteristic.properties.contains(capability)
                 || (other == WriteType::WithoutResponse && !admission_allows(limit, frame.data.len(), other))
             {
-                return Err(err);
+                return Err(WriteAttempt::Native(err));
             }
             if !admit(other).await {
-                return Err(err);
+                return Err(WriteAttempt::Native(err));
             }
             *native_in_progress = true;
             let alternate = write(other).await;
@@ -361,9 +375,9 @@ async fn write_frame<F: std::future::Future<Output = bool>>(
             match alternate {
                 Ok(()) => Ok(other),
                 Err(alternate) if is_stale_object_error(&alternate) || is_closed_link_error(&alternate) => {
-                    Err(alternate)
+                    Err(WriteAttempt::Native(alternate))
                 }
-                Err(_) => Err(err),
+                Err(_) => Err(WriteAttempt::Native(err)),
             }
         }
     }
@@ -912,6 +926,48 @@ mod tests {
         h.stop.send_replace(true);
         h.writer_exited().await;
         assert_eq!(gatt.calls(), (0, 1), "the frame was never offered to the radio");
+    }
+
+    #[tokio::test]
+    async fn a_locally_refused_frame_reports_no_error_event() {
+        let mut h = Harness::new();
+        let gatt = FakeGatt::new(vec![Ok(())]);
+        let tx = h.run("AA:BB", gatt.clone()).await;
+        // Park the writer before admission, then let the tracked caller give
+        // up: cancellation is the refusal evidence, not a radio error, and
+        // the writer must stay available.
+        let links = h.ctx.links.lock().await;
+        let (frame, receipt, admission) =
+            WriteFrame::tracked_until(vec![1], tokio::time::Instant::now() + Duration::from_secs(30));
+        tx.send(frame).await.unwrap();
+        assert!(admission.cancel_before_start());
+        drop(links);
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), receipt).await.unwrap().unwrap().result,
+            crate::write_frame::WriteResult::Refused
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), h.events.recv()).await.is_err(),
+            "a local refusal must not emit an error event"
+        );
+        let (frame, receipt) = WriteFrame::tracked(vec![2]);
+        tx.send(frame).await.unwrap();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), receipt).await.unwrap().unwrap().result,
+            crate::write_frame::WriteResult::HandedOff,
+            "the writer keeps serving after a local refusal"
+        );
+        assert_eq!(gatt.calls(), (1, 0));
+    }
+
+    #[tokio::test]
+    async fn a_native_failure_still_reports_its_error() {
+        let mut h = Harness::new();
+        let gatt = FakeGatt::new(vec![Err("permission denied".into()), Err("permission denied".into())]);
+        let tx = h.run("AA:BB", gatt.clone()).await;
+        tx.send(WriteFrame::untracked(vec![1])).await.unwrap();
+        let event = tokio::time::timeout(Duration::from_secs(2), h.events.recv()).await.unwrap().unwrap();
+        assert!(matches!(event, BleEvent::Error(_)), "a failed native write surfaces its error: {event:?}");
     }
 
     #[test]

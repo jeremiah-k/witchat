@@ -663,7 +663,7 @@ mod server {
                     }
                     let session = args.Session()?;
                     let from = session_link_id(&session)?;
-                    let (retained, known) = {
+                    let (retained, known, respond) = {
                         let links = ctx.links.blocking_lock();
                         if *ctx.stopping.borrow() || ctx.write_fence.is_closed() {
                             drop(links);
@@ -682,10 +682,10 @@ mod server {
                         let now = Instant::now();
                         streams.retain(|(_, seen, _)| now.duration_since(*seen) < STREAM_TIMEOUT);
                         let existing = streams.iter().position(|(id, _, _)| *id == from);
+                        // The reply is decided here and sent after the lock
+                        // is released: a slow WinRT Respond must not block
+                        // the other phones' writers or begin_shutdown.
                         let (frames, retained) = if let Some(index) = existing {
-                            if with_response {
-                                request.Respond()?;
-                            }
                             let (_, seen, stream) = &mut streams[index];
                             *seen = now;
                             let frames = stream.append(&data).frames;
@@ -697,13 +697,8 @@ mod server {
                             let mut stream = NotificationStreamAssembler::new();
                             let frames = stream.append(&data).frames;
                             let retained = !stream.is_pending() || streams.len() < STREAM_CAPACITY;
-                            if retained {
-                                if with_response {
-                                    request.Respond()?;
-                                }
-                                if stream.is_pending() {
-                                    streams.push((from.clone(), now, stream));
-                                }
+                            if retained && stream.is_pending() {
+                                streams.push((from.clone(), now, stream));
                             }
                             (frames, retained)
                         };
@@ -735,8 +730,11 @@ mod server {
                                 let _ = ctx.events.send(BleEvent::Frame { from: from.clone(), generation, data });
                             }
                         }
-                        (retained, generation.is_some())
+                        (retained, generation.is_some(), with_response)
                     };
+                    if respond {
+                        request.Respond()?;
+                    }
                     if !retained {
                         let _ = ctx.events.send(BleEvent::Error("incoming BLE stream capacity exhausted".into()));
                     }

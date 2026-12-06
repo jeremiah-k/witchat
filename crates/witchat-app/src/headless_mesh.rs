@@ -38,6 +38,10 @@ mod tests;
 
 use process::{CommandLine, ProtocolOutput};
 
+/// Profile folder for this mode's own identity. `main` installs it before
+/// any path is read, so `identity_store::load_or_create` and the `hello`
+/// identity path both resolve here — never to the chat identity of the
+/// unprofiled data directory.
 pub const PROFILE: &str = "headless";
 /// Bumped when a line of this contract changes meaning; see docs/HEADLESS.md.
 pub const PROTOCOL_VERSION: u32 = 1;

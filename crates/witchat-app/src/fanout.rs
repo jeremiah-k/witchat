@@ -1,6 +1,7 @@
 //! Which links a packet goes out on (iOS `BLEFanoutSelector`). A phone
-//! linked both ways (we write to it, it subscribes to us) gets one copy,
-//! not two; a relayed packet never goes back to the peer it came from; a
+//! linked both ways (we write to it, it subscribes to us) gets one copy
+//! on exclusive links; shared notification sockets can reach other peers
+//! and remain eligible. A relayed packet skips its exclusive ingress; a
 //! directed packet goes only to its recipient when the recipient is linked;
 //! other broadcasts go to a deterministic subset once a role has more than
 //! three links.
@@ -42,8 +43,8 @@ pub fn plan_from(
     let allowed: Vec<&LinkView<'_>> = links
         .iter()
         .filter(|link| {
-            Some(link.id) != ingress
-                && (ingress_peer.is_none() || link.peer != ingress_peer)
+            (possibly_shared(link.id)
+                || (Some(link.id) != ingress && (ingress_peer.is_none() || link.peer != ingress_peer)))
                 && !excluded.iter().any(|id| id == link.id)
         })
         .collect();
@@ -74,7 +75,12 @@ pub fn plan_from(
         let (inbound, outbound): (Vec<&str>, Vec<&str>) =
             chosen.iter().map(|l| l.id).partition(|id| id.starts_with("in:"));
         let keep: HashSet<&str> = subset(&outbound, &seed).into_iter().chain(subset(&inbound, &seed)).collect();
-        plan.skip_single = chosen.iter().map(|l| l.id).filter(|id| !keep.contains(id)).map(str::to_string).collect();
+        plan.skip_single = chosen
+            .iter()
+            .map(|l| l.id)
+            .filter(|id| !possibly_shared(id) && !keep.contains(id))
+            .map(str::to_string)
+            .collect();
     }
     plan
 }
@@ -106,7 +112,13 @@ fn subsets(type_id: u8) -> bool {
     ![MessageType::Fragment as u8, MessageType::Announce as u8, MessageType::RequestSync as u8].contains(&type_id)
 }
 
-/// One link per bound peer: the newest outbound link (we write, and Windows
+/// The acquisition address does not identify every subscriber of a BlueZ
+/// socket. Treat its fanout scope as unknown until a native API can prove it.
+pub(crate) fn possibly_shared(id: &str) -> bool {
+    id.starts_with("in:bluez:")
+}
+
+/// One exclusive link per bound peer: the newest outbound link (we write, and Windows
 /// paces writes per link), else the oldest inbound one. Unbound links pass.
 fn collapse<'a, 'b>(links: &[&'b LinkView<'a>]) -> Vec<&'b LinkView<'a>> {
     let better = |a: &LinkView<'_>, b: &LinkView<'_>| match (a.inbound(), b.inbound()) {
@@ -118,9 +130,13 @@ fn collapse<'a, 'b>(links: &[&'b LinkView<'a>]) -> Vec<&'b LinkView<'a>> {
     links
         .iter()
         .copied()
-        .filter(|l| match l.peer {
-            None => true,
-            Some(peer) => !links.iter().any(|o| o.id != l.id && o.peer == Some(peer) && better(o, l)),
+        .filter(|l| {
+            possibly_shared(l.id)
+                || l.peer.is_none_or(|peer| {
+                    !links
+                        .iter()
+                        .any(|o| !possibly_shared(o.id) && o.id != l.id && o.peer == Some(peer) && better(o, l))
+                })
         })
         .collect()
 }
@@ -189,6 +205,15 @@ mod tests {
         let links = [link("AA", Some("p1"), 10, t0), link("in:CC", Some("p1"), 10, t0), link("BB", Some("p3"), 10, t0)];
         let plan = plan(&packet(MessageType::Message, None), &links, Some("in:CC"));
         assert_eq!(plan.skip, ["AA", "in:CC"]);
+    }
+
+    #[test]
+    fn a_shared_socket_remains_eligible_for_relay_to_other_subscribers() {
+        let t0 = Instant::now();
+        let links = [link("in:bluez:AA", Some("p1"), 10, t0), link("AA", Some("p1"), 10, t0)];
+        let plan = plan(&packet(MessageType::Message, None), &links, Some("in:bluez:AA"));
+        assert_eq!(plan.skip, ["AA"]);
+        assert!(!plan.skip_single.contains(&"in:bluez:AA".to_owned()));
     }
 
     #[test]

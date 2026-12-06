@@ -66,6 +66,7 @@ pub struct Inbox {
     delivery: HashMap<String, Delivery>,
     /// Percent of an outgoing file handed to the radio, by line id.
     sending: HashMap<String, u8>,
+    transfer_failed: HashMap<String, bool>,
     read_sent: HashSet<String>,
     /// Bumped whenever lines change, so saved history knows when to write.
     revision: u64,
@@ -179,7 +180,17 @@ impl Inbox {
     }
 
     pub fn set_sending(&mut self, line_id: String, percent: u8) {
+        self.transfer_failed.remove(&line_id);
         self.sending.insert(line_id, percent.min(100));
+    }
+
+    pub fn set_transfer_failed(&mut self, line_id: String, uncertain: bool) {
+        self.sending.remove(&line_id);
+        self.transfer_failed.insert(line_id, uncertain);
+    }
+
+    pub fn transfer_failed(&self, line_id: &str) -> Option<bool> {
+        self.transfer_failed.get(line_id).copied()
     }
 
     pub fn sending(&self, line_id: &str) -> Option<u8> {
@@ -209,6 +220,7 @@ impl Inbox {
     /// `/clear`: forget everything shown in `conv`.
     pub fn clear(&mut self, conv: &Conversation) {
         self.lines.retain(|e| e.conv != *conv);
+        self.prune_transfer_failures();
         self.unread.remove(conv);
         self.revision += 1;
     }
@@ -216,7 +228,13 @@ impl Inbox {
     /// Drop non-system lines matching `pred` (used when blocking a sender).
     pub fn remove_where(&mut self, pred: impl Fn(&Entry) -> bool) {
         self.lines.retain(|e| e.system || !pred(e));
+        self.prune_transfer_failures();
         self.revision += 1;
+    }
+
+    fn prune_transfer_failures(&mut self) {
+        let lines = &self.lines;
+        self.transfer_failed.retain(|id, _| lines.iter().any(|e| e.line.id == *id));
     }
 
     /// Received DMs in `conv` that still need a read receipt; marks them sent.

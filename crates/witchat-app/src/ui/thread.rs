@@ -145,10 +145,13 @@ impl App {
     fn status_spans(&self, line: &witchat_core::ChatLine) -> Vec<Span<'static, Message>> {
         let mut spans = Vec::new();
         let sending = if line.is_self { self.inbox.sending(&line.id) } else { None };
-        if let Some(percent) = sending.filter(|p| *p < 100) {
+        if let Some(uncertain) = self.inbox.transfer_failed(&line.id).filter(|_| line.is_self) {
+            let mark = if uncertain { " ! handoff unconfirmed" } else { " ! no handoff" };
+            spans.push(span(mark).color(theme::ALERT).size(11));
+        } else if let Some(percent) = sending.filter(|p| *p < 100) {
             spans.push(span(format!(" sending {percent}%")).color(theme::GRAY).size(11));
         } else if line.is_self && !line.is_private && sending == Some(100) {
-            spans.push(span(" sent").color(theme::GREEN_DIM).size(11));
+            spans.push(span(" handed off").color(theme::GREEN_DIM).size(11));
         } else if line.is_self && line.is_private {
             let (mark, color) = match self.inbox.delivery(&line.id) {
                 Some(Delivery::Read) => (" ✓✓", theme::GREEN),

@@ -191,9 +191,13 @@ mod tests {
     fn a_retained_wire_form_is_charged_to_the_budget() {
         let t0 = Instant::now();
         let mut spool = RelaySpool::default();
-        // 1.1 MiB decoded body with a ~1.05 MiB retained compressed stream:
+        // 1.1 MB decoded body with its slightly larger retained stored-block stream:
         // over the whole budget on its own, while `payload.len()` alone is not.
-        let heavy = compressed_packet(1_100_000, 1_050_000);
+        let decoded = 1_100_000;
+        let wire = decoded + decoded.div_ceil(u16::MAX as usize) * 5 + 4;
+        let gate = witchat_protocol::payload_limits::MAX_FRAMED_FILE_BYTES;
+        assert!(decoded < gate && wire < gate);
+        let heavy = compressed_packet(decoded, wire - 4);
         assert!(heavy.retained_payload_bytes() > BYTE_BUDGET);
         assert!(heavy.payload.len() < BYTE_BUDGET);
         assert!(!spool.hold(&heavy, "p".into(), "h".into(), t0, None), "retained bytes refuse the packet");

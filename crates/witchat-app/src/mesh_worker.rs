@@ -138,6 +138,11 @@ pub enum UiEvent {
         id: String,
         percent: u8,
     },
+    /// A file stopped without a complete local handoff.
+    TransferFailed {
+        id: String,
+        uncertain: bool,
+    },
     /// A peer is (or stopped) talking live (push-to-talk), to us or in `#mesh`.
     Talking {
         id: String,
@@ -561,29 +566,28 @@ impl Worker {
         // Reconcile before retirement pairs are chosen: a departed link that
         // still lingers in the table would win the replacement vote and veto
         // every pair, so an older writer would survive a valid replacement.
-        let (added, removed) = self.out.links().reconcile(&known);
+        let (added, removed, changed, retire) = {
+            let mut links = self.out.links();
+            let (added, removed) = links.reconcile(&known);
+            let (changed, retire) = if known.iter().any(|(key, _)| key.id == link && key.generation == generation) {
+                let previous = links.peer_of(link).map(str::to_owned);
+                let retire = links.bind_current(link, generation, peer);
+                (previous.as_deref() != links.peer_of(link), retire)
+            } else {
+                (false, Vec::new())
+            };
+            (added, removed, changed, retire)
+        };
         if added {
             if let Some(announce) = self.announce_packet() {
                 self.out.send(&announce);
             }
         }
-        if added || removed {
-            self.out.flush_spool();
-        }
-        if !known.iter().any(|(key, _)| key.id == link && key.generation == generation) {
-            return;
-        }
-        let (changed, retire) = {
-            let mut links = self.out.links();
-            let previous = links.peer_of(link).map(str::to_owned);
-            let retire = links.bind_current(link, generation, peer);
-            (previous.as_deref() != links.peer_of(link), retire)
-        };
         if changed {
             tracing::info!(link = %link, peer = %peer, "BLE link bound to peer");
         }
         // Binding a known writer may make directed work viable.
-        if changed {
+        if added || removed || changed {
             self.out.flush_spool();
         }
         for (old, replacement) in retire {

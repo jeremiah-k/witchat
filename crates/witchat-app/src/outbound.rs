@@ -155,7 +155,7 @@ impl Routing {
         });
         let mut plan = fanout::plan_from(packet, &views, ingress_link, ingress_peer, excluded);
         if let Some(id) = ingress_link {
-            if !plan.skip.iter().any(|skip| skip == id) {
+            if !fanout::possibly_shared(id) && !plan.skip.iter().any(|skip| skip == id) {
                 plan.skip.push(id.to_owned());
             }
         }
@@ -300,6 +300,9 @@ impl<S: FrameSink> Outbound<S> {
             }
         }
         let Some((urgent, bulk)) = &self.lanes else {
+            if let Some(id) = progress {
+                let _ = self.evt_tx.send(UiEvent::TransferFailed { id, uncertain: false });
+            }
             if report {
                 report_undelivered(&self.evt_tx);
             }
@@ -316,7 +319,14 @@ impl<S: FrameSink> Outbound<S> {
             report,
             progress,
         };
-        let _ = lane.send(job);
+        if let Err(err) = lane.send(job) {
+            if let Some(id) = err.0.progress {
+                let _ = self.evt_tx.send(UiEvent::TransferFailed { id, uncertain: false });
+            }
+            if report {
+                report_undelivered(&self.evt_tx);
+            }
+        }
     }
 }
 
@@ -450,6 +460,9 @@ fn plan_frames(
             .iter()
             .filter(|target| !plan.skip.contains(&target.key.id) && !excluded.contains(&target.key.id))
             .collect();
+        if selected.is_empty() {
+            return (Vec::new(), Vec::new(), plan.spool);
+        }
         let preferred = selected.iter().filter_map(|target| target.write_limit).min();
         let strict = selected.iter().filter_map(|target| target.packet_capacity).min();
         let mut frames = frames_for_link(packet, preferred);
@@ -497,7 +510,13 @@ async fn step<S: FrameSink>(sink: &S, t: &mut Transfer, evt_tx: &Sender<UiEvent>
     if t.frames.is_none() {
         let targets = sink.link_targets().await;
         let frames = if let Some(targets) = targets {
-            let (frames, selected, spool) = plan_frames(&t.job.packet, targets, &t.job.plan, t.job.routing.as_mut());
+            let mut planned = plan_frames(&t.job.packet, targets, &t.job.plan, t.job.routing.as_mut());
+            if planned.1.is_empty() && fanout::recipient(&t.job.packet).is_some() {
+                if let Some(refreshed) = sink.link_targets().await {
+                    planned = plan_frames(&t.job.packet, refreshed, &t.job.plan, t.job.routing.as_mut());
+                }
+            }
+            let (frames, selected, spool) = planned;
             if spool && hold(&t.job, stats, evt_tx) {
                 return true;
             }
@@ -528,7 +547,13 @@ async fn step<S: FrameSink>(sink: &S, t: &mut Transfer, evt_tx: &Sender<UiEvent>
     }
     let frames = t.frames.as_deref().unwrap_or_default();
     let total = frames.len();
-    let tracked = t.job.report || t.job.progress.is_some() || t.job.spool.is_some() || t.job.retry_deadline.is_some();
+    // Every fragment stream needs a common exact writer, even when no UI
+    // or directed-spool result is requested.
+    let tracked = total > 1
+        || t.job.report
+        || t.job.progress.is_some()
+        || t.job.spool.is_some()
+        || t.job.retry_deadline.is_some();
     if let Some(frame) = frames.get(t.next).filter(|_| !t.targets.as_ref().is_some_and(Vec::is_empty)) {
         let skip = if t.targets.is_some() { Vec::new() } else { t.job.skip(total) };
         let count = if tracked {
@@ -557,20 +582,27 @@ async fn step<S: FrameSink>(sink: &S, t: &mut Transfer, evt_tx: &Sender<UiEvent>
             let secs = t.started.elapsed().as_secs_f32();
             tracing::info!(frames = total, links = t.delivered, secs, "file: transfer finished");
         }
+        let complete = total > 0 && t.next == total && t.delivered > 0 && t.accepted_frames == total;
+        if !complete && !t.uncertain && hold(&t.job, stats, evt_tx) {
+            return true;
+        }
         if t.accepted_frames == 0 && !t.uncertain {
-            if hold(&t.job, stats, evt_tx) {
-                return true;
-            }
             if let Ok(mut stats) = stats.lock() {
                 stats.no_link += 1;
             }
-        } else if t.job.retry_deadline.is_some() && t.accepted_frames == total && total > 0 {
+        } else if t.job.retry_deadline.is_some() && complete {
             if let Ok(mut stats) = stats.lock() {
                 stats.spool_sent += 1;
             }
         }
-        if t.job.report && (t.next != total || t.delivered == 0) {
-            report_undelivered(evt_tx);
+        if !complete {
+            if let Some(id) = &t.job.progress {
+                let _ = evt_tx
+                    .send(UiEvent::TransferFailed { id: id.clone(), uncertain: t.uncertain || t.accepted_frames > 0 });
+            }
+            if t.job.report {
+                report_undelivered(evt_tx);
+            }
         }
     }
     done
@@ -929,6 +961,12 @@ mod tests {
 
     #[tokio::test]
     async fn a_replacement_generation_does_not_receive_a_fragment_tail() {
+        for report in [false, true] {
+            check_replacement_generation(report).await;
+        }
+    }
+
+    async fn check_replacement_generation(report: bool) {
         let key = LinkKey { id: "peer".into(), generation: 1 };
         let sink = ChangingSink {
             targets: Mutex::new(vec![LinkTarget {
@@ -944,7 +982,7 @@ mod tests {
             routing: None,
             spool: None,
             retry_deadline: None,
-            report: true,
+            report,
             progress: None,
         });
         let (evt_tx, events) = std::sync::mpsc::channel();
@@ -959,7 +997,7 @@ mod tests {
         while !step(&sink, &mut transfer, &evt_tx, &stats).await {}
         let seen = sink.seen.lock().unwrap();
         assert_eq!(seen.len(), 2);
-        assert!(events.try_iter().any(|event| matches!(event, UiEvent::Error(_))));
+        assert_eq!(events.try_iter().any(|event| matches!(event, UiEvent::Error(_))), report);
         assert!(seen.iter().all(|targets| targets == std::slice::from_ref(&key)));
     }
 
@@ -1081,6 +1119,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_partial_directed_send_with_definite_refusal_reholds_the_whole_packet() {
+        let key = LinkKey { id: "peer".into(), generation: 1 };
+        let sink = ReceiptSink {
+            targets: Mutex::new(vec![LinkTarget { key, write_limit: Some(64), packet_capacity: Some(64) }]),
+            receipt: Mutex::new(Some(true)),
+        };
+        let mut packet = packet(MessageType::NoiseEncrypted, 2_000);
+        packet.recipient_id = Some([2; 8]);
+        let spool = Arc::new(Mutex::new(RelaySpool::default()));
+        let since = Instant::now();
+        let mut transfer = Transfer::new(held_job(packet, &spool, since, false));
+        let (tx, _) = std::sync::mpsc::channel();
+        let stats = Mutex::new(SendStats::default());
+        assert!(!step(&sink, &mut transfer, &tx, &stats).await);
+        *sink.receipt.lock().unwrap() = None;
+        assert!(step(&sink, &mut transfer, &tx, &stats).await);
+        let held = spool.lock().unwrap().drain(Instant::now());
+        assert_eq!(held.len(), 1);
+        assert_eq!(held[0].1, since);
+    }
+
+    #[tokio::test]
     async fn a_fruitless_flush_rehold_does_not_count_another_packet() {
         let spool = Arc::new(Mutex::new(RelaySpool::default()));
         let stats = Mutex::new(SendStats::default());
@@ -1150,6 +1210,9 @@ mod tests {
         let events: Vec<_> = events.try_iter().collect();
         assert!(events.iter().any(|event| matches!(event, UiEvent::Error(_))));
         assert!(!events.iter().any(|event| matches!(event, UiEvent::Progress { percent: 100, .. })));
+        assert!(events
+            .iter()
+            .any(|event| matches!(event, UiEvent::TransferFailed { id, uncertain: true } if id == "file")));
     }
 
     #[tokio::test]
@@ -1174,7 +1237,8 @@ mod tests {
         let skips = sink.1.lock().unwrap().clone();
         assert!(skips.len() > 2, "the long one went out in fragments");
         assert_eq!(skips[0], ["in:A", "B"]);
-        assert!(skips[1..].iter().all(|s| s == &["in:A"]), "every fragment reaches every chosen link");
+        assert_eq!(skips[1], ["in:A"], "the initial fragment uses the complete eligible set");
+        assert!(skips[2..].iter().all(Vec::is_empty), "later fragments use the confirmed exact writer set");
     }
 
     #[tokio::test]

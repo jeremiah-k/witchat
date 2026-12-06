@@ -151,6 +151,7 @@ impl App {
                 return self.on_line(line, Some(Media::load(path, kind)));
             }
             UiEvent::Progress { id, percent } => self.inbox.set_sending(id, percent),
+            UiEvent::TransferFailed { id, uncertain } => self.inbox.set_transfer_failed(id, uncertain),
             UiEvent::Talking { id, on, public } => {
                 let talking = if public { &mut self.mesh_talking } else { &mut self.talking };
                 if on {

@@ -924,7 +924,9 @@ impl BleCentral {
                 return Err(format!("{name}: {err}"));
             }
         };
-        #[cfg(target_os = "linux")]
+        // A command-only link that cannot carry a mesh announce would publish a
+        // writer the planner can never use, and the published address blocks a
+        // fresh attach. Refuse it on every platform.
         if fast_only && !limit.accepts_announce() {
             return Err(format!("{name}: write-command capacity cannot carry a mesh announce"));
         }

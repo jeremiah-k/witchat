@@ -284,9 +284,16 @@ fn stale_or_repeated_public_voice_frames_do_not_refresh_liveness() {
     let replay = b.ingest_packet(repaired);
     assert!(replay.events.is_empty() && replay.relay.is_none() && replay.duplicate.is_none());
     assert!(!b.peers.get(&alice).unwrap().connected);
-    let live = b.ingest_packet(packet);
+    let live = b.ingest_packet(packet.clone());
     assert!(live.relay.is_some(), "an admitted frame still relays");
     assert!(b.peers.get(&alice).unwrap().connected, "an admitted frame is liveness evidence");
+
+    // The link drops; the same still-fresh frame arrives again.
+    b.peers.mark_disconnected(&alice);
+    let repeat = b.ingest_packet(packet);
+    assert!(repeat.duplicate.is_some(), "the repeat is duplicate evidence");
+    assert!(repeat.events.is_empty() && repeat.relay.is_none());
+    assert!(!b.peers.get(&alice).unwrap().connected, "a duplicate frame is not liveness evidence");
 }
 
 #[test]

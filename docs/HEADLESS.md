@@ -29,6 +29,9 @@ bad input.
 | sends in flight | 16 | `send_result` state `overflow` |
 | shared outbound queue | 128 jobs | `overflow` for sends, counted drop for mesh traffic |
 | pending relay copies | 256 | oldest dropped |
+| retained sync replies | 512 packets and 4 MiB of retained payload | dropped and counted in `sync_reply_drops` |
+| sync reply lifetime | 60 s from arrival | expired reply dropped and counted in `sync_reply_drops` |
+| sync reply replay | one tracked replay at a time; retry every 100 ms | a reply refused past its 60 s lifetime is dropped and counted in `sync_reply_drops` |
 | recent public message keys | 4096 | oldest evicted |
 | shutdown | 3 s shutdown plus 1 s process slack | exit code 3 if exceeded |
 
@@ -45,7 +48,10 @@ Router-level dedup and fragment tables keep their existing caps. Clients must fi
   and `stats`: `frames_in`, `messages_in`, `relay_scheduled`,
   `relay_cancelled`, `dedup_drops`, `channel_lagged`, `sends_admitted`,
   `sends_sent_local`, `sends_partial`, `sends_uncertain`, `sends_no_link`,
-  `sends_refused`, `outbound_drops`.
+  `sends_refused`, `outbound_drops`, `sync_reply_drops`.
+  `sync_reply_drops` counts retained replies dropped at a retention bound,
+  expired past their lifetime, or refused by the outbound queue; a full
+  queue keeps the reply for the next retry tick.
   A working idle radio and a controller or registration failure differ in
   `ready`/`reason`. `hello` can arrive while peripheral setup is pending. A later
   `radio_state` reports whether advertising started or failed.
@@ -219,7 +225,4 @@ keeps stdin open past the former lifetime limit, sends a shutdown command,
 and checks that the process supervisor exits with the pipe still open.
 The process tests also exercise bounded input and blocked stdout.
 
-Sync replies use a bounded continuation (512 packets, 4 MiB of retained payload,
-one tracked replay at a time). Refused queue admission is retried until the
-original 60-second allowance expires. `sync_reply_drops` counts overflow and
-expired or otherwise refused entries; peer repair remains best-effort.
+Peer repair remains best-effort.

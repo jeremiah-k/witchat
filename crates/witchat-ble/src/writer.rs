@@ -269,14 +269,12 @@ pub(crate) async fn run_link<G: NativeGatt>(
     debug!(%id, "link writer stopped");
 }
 
-/// The address an inbound link id carries: `in:<address>` on Windows,
-/// `in:bluez:<address>` on BlueZ.
+/// An outbound writer id and an inbound link belong on the same adapter:
+/// the writer id is a BlueZ device path, the inbound link names its
+/// advertising adapter.
 #[cfg(target_os = "linux")]
 pub(crate) fn same_adapter(id: &str, link: &Link) -> bool {
-    id.rsplit_once('/')
-        .and_then(|(path, _)| path.rsplit('/').next())
-        .zip(link.inbound_adapter.as_deref())
-        .is_some_and(|(central, inbound)| central == inbound)
+    writer_adapter(id).zip(link.inbound_adapter.as_deref()).is_some_and(|(central, inbound)| central == inbound)
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -307,6 +305,44 @@ async fn drop_dead_link(id: &str, current: &mpsc::WeakSender<WriteFrame>, ctx: &
         ctx.backoff.lock().await.dropped(id, Instant::now());
         let _ = ctx.events.send(BleEvent::Disconnected(id.to_string()));
     }
+}
+
+/// How long an inbound publication may wait for an outbound teardown of the
+/// same device to clear. The teardown's own disconnect is bounded by
+/// `NATIVE_DISCONNECT`; the extra slack covers the writer's remaining exit
+/// path before it drops the reservation.
+#[cfg(target_os = "linux")]
+#[allow(dead_code)] // read by the BlueZ server once it carries the writers reservation
+pub(crate) const INBOUND_PUBLICATION_PATIENCE: Duration =
+    Duration::from_secs(crate::central::NATIVE_DISCONNECT.as_secs() + 1);
+
+/// True while an outbound writer for the same device still holds its
+/// address reservation with no live link entry: it has lost the link and is
+/// tearing the device down, and its native disconnect would close the shared
+/// connection a fresh inbound publication is about to join. The caller
+/// compares under the link table lock so the verdict cannot age past a
+/// publication.
+#[cfg(target_os = "linux")]
+#[allow(dead_code)] // read by the BlueZ server once it carries the writers reservation
+pub(crate) fn outbound_teardown_pending(
+    writers: &HashSet<String>,
+    links: &HashMap<String, Link>,
+    id: &str,
+    inbound_adapter: Option<&str>,
+) -> bool {
+    let Some(address) = inbound_address(id) else { return false };
+    writers.iter().any(|writer| {
+        !links.contains_key(writer)
+            && same_device_address(writer, address)
+            && inbound_adapter.is_none_or(|adapter| writer_adapter(writer) == Some(adapter))
+    })
+}
+
+/// The adapter segment of a BlueZ device path, `hci0` in
+/// `/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF`.
+#[cfg(target_os = "linux")]
+fn writer_adapter(id: &str) -> Option<&str> {
+    id.rsplit_once('/').and_then(|(path, _)| path.rsplit('/').next())
 }
 
 /// Unacknowledged when the frame fits one ATT packet, else the reliable type.
@@ -1037,6 +1073,30 @@ mod tests {
         frame.fail();
         assert_eq!(receipt.await.unwrap().result, crate::write_frame::WriteResult::Uncertain);
         assert_eq!(gatt.calls().0, 1, "exactly the first write started");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn inbound_publication_waits_only_for_a_teardown_on_the_same_device() {
+        let writers =
+            HashSet::from(["/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF".to_string(), "AA:BB:CC:11:22:33".to_string()]);
+        let links = HashMap::new();
+        assert!(outbound_teardown_pending(&writers, &links, "in:bluez:AA:BB:CC:DD:EE:FF", Some("hci0")));
+        // The same device on another adapter is not this publication's
+        // teardown.
+        assert!(!outbound_teardown_pending(&writers, &links, "in:bluez:AA:BB:CC:DD:EE:FF", Some("hci1")));
+        // An unrelated writer does not block the publication.
+        assert!(!outbound_teardown_pending(&writers, &links, "in:bluez:11:22:33:44:55:66", Some("hci0")));
+        // A writer whose link entry is still live owns the device; it is not
+        // tearing it down.
+        let (tx, _rx) = mpsc::channel(LINK_QUEUE);
+        let live = HashMap::from([(
+            "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF".to_string(),
+            Link::new(tx, Arc::new(LinkLimit::unknown())),
+        )]);
+        assert!(!outbound_teardown_pending(&writers, &live, "in:bluez:AA:BB:CC:DD:EE:FF", Some("hci0")));
+        // A writer id without an adapter path matches on the address alone.
+        assert!(outbound_teardown_pending(&writers, &links, "in:AA:BB:CC:11:22:33", None));
     }
 
     #[test]

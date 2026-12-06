@@ -719,7 +719,7 @@ fn an_answer_names_its_announces_and_bundles_newest_first() {
     let now = now_millis();
     let mut routers = Vec::new();
     for k in 0..12u64 {
-        let router = MeshRouter::new(Identity::generate(&format!("peer{k}")));
+        let router = MeshRouter::new(Identity::generate(format!("peer{k}")));
         let mut announce = router.build_announce().unwrap();
         announce.timestamp = now - 1_000 * (k + 1);
         holder.remember_public(&announce);
@@ -734,17 +734,17 @@ fn an_answer_names_its_announces_and_bundles_newest_first() {
     assert_eq!(announces, newest_first, "announces are served newest first");
     // Distinct owners, so every bundle serves; the owner's Noise key is
     // what the ride-along announce lookup matches on.
-    for k in 0..12usize {
+    for (k, router) in routers.iter().enumerate() {
         let bundle = PrekeyBundle {
-            noise_static: routers[k].identity.noise_public(),
+            noise_static: router.identity.noise_public(),
             prekeys: vec![witchat_protocol::Prekey { id: 1, public: [k as u8; 32] }],
             generated_at: 0,
             signature: [0; 64],
         };
         let mut packet =
-            Packet::new(MessageType::PrekeyBundle as u8, routers[k].identity.sender_id(), bundle.encode().unwrap());
+            Packet::new(MessageType::PrekeyBundle as u8, router.identity.sender_id(), bundle.encode().unwrap());
         packet.timestamp = now - 1_000 * (k as u64 + 1);
-        holder.gossip.bundles.insert(routers[k].identity.noise_public(), packet);
+        holder.gossip.bundles.insert(router.identity.noise_public(), packet);
     }
     let req = RequestSync { types: Some(bundle_types()), ..RequestSync::empty_ask() };
     let served = holder.gossip.answer(&req, now);

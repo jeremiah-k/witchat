@@ -104,7 +104,11 @@ slow transfer. An observed disconnect or 30 seconds without writes clears it,
 and a partial frame is abandoned ten minutes after its first byte even while
 writes keep arriving, so traffic behind an abandoned prefix cannot keep it
 alive indefinitely. Both bounds are evaluated when the next write arrives;
-neither evicts an idle prefix on its own.
+neither evicts an idle prefix on its own — except that `watch_device` runs an
+independent timer for the device it watches: if no further write arrives, it
+evicts an idle partial stream once 30 seconds pass without one. That idle
+eviction is distinct from the ten-minute frame-age check, which only runs
+when the assembler receives more bytes.
 A header that declares more payload than the decoder could ever accept
 resets the stream at once instead of waiting for those recoveries.
 While a notification link is live for the write's address, Witchat
@@ -140,5 +144,9 @@ or disconnect on the same device proves only itself. A radio reset or app
 restart starts a fresh radio owner with an empty quarantine. Quarantine
 membership is per address: a full address history makes the shutdown census
 incomplete but never blocks addresses that produced no unsettled operation.
-A BlueZ notification socket send that times out is separate: the writer reports
-an uncertain handoff and keeps the socket for later frames.
+A BlueZ notification socket send that times out is separate from those GATT
+quarantines and keeps the socket for later frames. What the send reports
+depends on where it stopped: a socket that never becomes writable before the
+frame deadline submits no datagram, keeps the socket, and reports `Refused`
+(the retry stays eligible), while a native send failure after submission can
+report `Uncertain` because the packet may still have reached the socket.

@@ -81,6 +81,10 @@ const LINK_STALL: Duration = Duration::from_secs(5);
 const SILENT_LINK: Duration = Duration::from_secs(75);
 const DUPLICATE_HOLD: Duration = Duration::from_secs(10 * 60);
 pub(crate) const SHUTDOWN_DISCONNECT: Duration = Duration::from_secs(2);
+/// Longest one wait on the Windows GATT session query; the tracker keeps
+/// the query itself registered past it.
+#[cfg(windows)]
+const SESSION_QUERY_BOUND: Duration = Duration::from_secs(5);
 #[cfg(target_os = "linux")]
 pub(crate) const NATIVE_DISCONNECT: Duration = Duration::from_secs(4);
 #[cfg(not(target_os = "linux"))]
@@ -883,6 +887,54 @@ impl BleCentral {
         result.map_err(|err| if held && err.contains("timed out") { format!("{err}{LEFTOVER}") } else { err })
     }
 
+    /// The Windows limit for one attach: the GATT session query is a
+    /// blocking native call, so it runs through the tracker; elsewhere the
+    /// constructor owns its own bounded queries.
+    async fn link_limit(&self, id: &str, fast_only: bool, service_uuid: Uuid) -> Result<LinkLimit, String> {
+        #[cfg(windows)]
+        {
+            let _ = service_uuid;
+            Ok(LinkLimit::from_source(self.tracked_session(id).await?, fast_only))
+        }
+        #[cfg(not(windows))]
+        LinkLimit::open(id, fast_only, service_uuid).await
+    }
+
+    /// The Windows GATT session query, tracked: a timed-out wait reserves
+    /// the address only until the query thread returns, and never latches
+    /// the owner for its lifetime. A thread that failed outright
+    /// quarantines nothing.
+    #[cfg(windows)]
+    async fn tracked_session(&self, id: &str) -> Result<Option<crate::link_limit::Source>, String> {
+        let Some(address) = crate::link_limit::parse_address(id) else {
+            return Ok(None);
+        };
+        let task = self.native_tasks.spawn(move || crate::link_limit::Source::open(address));
+        match task.wait(SESSION_QUERY_BOUND).await {
+            crate::native_tasks::NativeWait::Settled(outcome) => match &*outcome {
+                crate::native_tasks::NativeOutcome::Done(source) => Ok(source.clone()),
+                crate::native_tasks::NativeOutcome::Panic(err) => {
+                    Err(format!("native GATT session query failed: {err}"))
+                }
+            },
+            crate::native_tasks::NativeWait::TimedOut => {
+                {
+                    let mut unsettled = self.unsettled_addresses.lock().await;
+                    update_session_reservation(&mut unsettled, id, false);
+                }
+                let unsettled = self.unsettled_addresses.clone();
+                let waiter = task.clone();
+                let reserved = id.to_owned();
+                tokio::spawn(async move {
+                    waiter.settled().await;
+                    let mut unsettled = unsettled.lock().await;
+                    update_session_reservation(&mut unsettled, &reserved, true);
+                });
+                Err("native GATT session query timed out".into())
+            }
+        }
+    }
+
     /// Quarantine evidence for a dropped async native future: no pinned
     /// backend offers a settlement signal for it — WinRT cancels a dropped
     /// `IAsyncOperation` without acknowledgment and btleplug keeps no
@@ -921,19 +973,12 @@ impl BleCentral {
             Some(found) => found?,
             None => return Err(format!("{name}: shutting down")),
         };
-        // On Windows this may own a blocking native session query. Do not
-        // abandon it and then report successful release; the outer shutdown
-        // deadline still bounds the headless process if the query stalls.
+        // On Windows the GATT session query is a blocking native call: the
+        // tracker keeps it registered until its thread returns, so a
+        // timed-out wait never reports successful release.
         let fast_only = !characteristic.properties.contains(CharPropFlags::WRITE)
             && characteristic.properties.contains(CharPropFlags::WRITE_WITHOUT_RESPONSE);
-        let limit = match LinkLimit::open(&id, fast_only, characteristic.service_uuid).await {
-            Ok(limit) => Arc::new(limit),
-            Err(err) => {
-                self.note_cancelled_attach();
-                self.unsettled_addresses.lock().await.insert(id.clone());
-                return Err(format!("{name}: {err}"));
-            }
-        };
+        let limit = Arc::new(self.link_limit(&id, fast_only, characteristic.service_uuid).await?);
         // A command-only link that cannot carry a mesh announce would publish a
         // writer the planner can never use, and the published address blocks a
         // fresh attach. Refuse it on every platform.
@@ -1730,6 +1775,17 @@ fn scan_owner_after_start_failure(prior_owner: bool, err: &str) -> bool {
     prior_owner || !is_definitive_scan_rejection(err)
 }
 
+/// A session query whose thread outlived its wait keeps the address
+/// reserved exactly while that thread may still be running.
+#[cfg(any(windows, test))]
+fn update_session_reservation(unsettled: &mut HashSet<String>, id: &str, thread_returned: bool) {
+    if thread_returned {
+        unsettled.remove(id);
+    } else {
+        unsettled.insert(id.to_owned());
+    }
+}
+
 /// Waits for a spawned peripheral stop to record its outcome and returns it.
 /// `None` means the stop has not settled: a later report reuses this record
 /// instead of claiming release without a stop that finished.
@@ -1887,6 +1943,16 @@ mod tests {
         assert!(!handoff_on_time(&late, deadline), "a late completion is not an on-time handoff");
         assert!(!handoff_on_time(&settled_late_but_before_deadline, deadline));
         assert!(!handoff_on_time(&refused, deadline));
+    }
+
+    #[cfg(any(windows, test))]
+    #[test]
+    fn a_session_query_reservation_tracks_its_thread() {
+        let mut unsettled = HashSet::new();
+        update_session_reservation(&mut unsettled, "AA:BB", false);
+        assert!(unsettled.contains("AA:BB"), "an outstanding thread reserves the address");
+        update_session_reservation(&mut unsettled, "AA:BB", true);
+        assert!(!unsettled.contains("AA:BB"), "a returned thread releases the reservation");
     }
 
     #[test]

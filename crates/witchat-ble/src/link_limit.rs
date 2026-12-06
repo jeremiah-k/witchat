@@ -33,22 +33,8 @@ pub(crate) struct LinkLimit {
 
 impl LinkLimit {
     /// `id` is the btleplug peripheral id, `AA:BB:CC:DD:EE:FF` on Windows.
+    #[cfg(not(windows))]
     pub(crate) async fn open(id: &str, fast_only: bool, service_uuid: uuid::Uuid) -> Result<Self, String> {
-        #[cfg(windows)]
-        {
-            let _ = service_uuid;
-            let session = match parse_address(id) {
-                Some(addr) => tokio::time::timeout(
-                    std::time::Duration::from_secs(5),
-                    tokio::task::spawn_blocking(move || platform::Source::open(addr)),
-                )
-                .await
-                .map_err(|_| "native GATT session query timed out".to_owned())?
-                .map_err(|err| format!("native GATT session query failed: {err}"))?,
-                None => None,
-            };
-            Ok(Self { source: session, fast_only })
-        }
         #[cfg(target_os = "linux")]
         {
             let command_capacity =
@@ -63,6 +49,14 @@ impl LinkLimit {
             let _ = (id, fast_only, service_uuid);
             Ok(Self::unknown())
         }
+    }
+
+    /// Build the Windows limit from an already-opened GATT session query.
+    /// The blocking call lives with the caller, which runs it through the
+    /// native task tracker instead of abandoning it on a timed-out wait.
+    #[cfg(windows)]
+    pub(crate) fn from_source(source: Option<platform::Source>, fast_only: bool) -> Self {
+        Self { source, fast_only }
     }
 
     #[cfg_attr(windows, allow(dead_code))]
@@ -180,17 +174,18 @@ pub(crate) fn parse_address(id: &str) -> Option<u64> {
 }
 
 #[cfg(windows)]
-mod platform {
+pub(crate) mod platform {
     use windows::Devices::Bluetooth::BluetoothLEDevice;
     use windows::Devices::Bluetooth::GenericAttributeProfile::{GattSession, GattSubscribedClient};
 
-    pub(super) enum Source {
+    #[derive(Clone)]
+    pub(crate) enum Source {
         Session { _device: BluetoothLEDevice, session: GattSession },
         Client(GattSubscribedClient),
     }
 
     impl Source {
-        pub(super) fn open(address: u64) -> Option<Self> {
+        pub(crate) fn open(address: u64) -> Option<Self> {
             let device = BluetoothLEDevice::FromBluetoothAddressAsync(address).ok()?.get().ok()?;
             let device_id = device.BluetoothDeviceId().ok()?;
             let session = GattSession::FromDeviceIdAsync(&device_id).ok()?.get().ok()?;
@@ -205,6 +200,9 @@ mod platform {
         }
     }
 }
+
+#[cfg(windows)]
+pub(crate) use platform::Source;
 
 #[cfg(test)]
 mod tests {

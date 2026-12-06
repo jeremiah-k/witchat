@@ -43,13 +43,16 @@ impl BleCentral {
         Ok(())
     }
 
-    /// Read the advertising status of the running server. `strict` is for
-    /// the initial read right after startup, where a confirmed status is
-    /// required. A later read that does not settle leaves the advertising
-    /// state unknown — but the server still accepts subscribers, so the
-    /// caller must not report `central-only` for it.
+    /// Read the advertising status of the running server. Returns `Ok(Some)`
+    /// with the status line while advertising, `Ok(None)` when the provider
+    /// confirmed the advertisement stopped, and `Err` when the read failed
+    /// or did not settle within the bound — the state is then unknown, and
+    /// the caller must not report `central-only` for a server that still
+    /// accepts subscribers. Only one query is outstanding: one whose thread
+    /// has not returned is reused, only the wait is bounded, and a
+    /// timed-out wait stays tracked without latching the owner.
     #[cfg(windows)]
-    async fn windows_advertising_status(&self, strict: bool) -> Result<String, PeripheralError> {
+    async fn windows_advertising_status(&self) -> Result<Option<String>, PeripheralError> {
         let provider = self
             .server
             .lock()
@@ -57,16 +60,30 @@ impl BleCentral {
             .as_ref()
             .map(Server::provider)
             .ok_or_else(|| PeripheralError::Other("Windows peripheral startup produced no server".into()))?;
-        let query = tokio::task::spawn_blocking(move || server::advertising_status(&provider));
-        match tokio::time::timeout(crate::central::SHUTDOWN_DISCONNECT, query).await {
-            Ok(Ok(result)) => result,
-            _ => {
-                self.native_operation_unknown.store(true, std::sync::atomic::Ordering::SeqCst);
-                if strict {
-                    Err(PeripheralError::Other("Windows advertising status query did not settle".into()))
-                } else {
-                    Ok("advertising bitchat service (status unknown; phones may still connect)".into())
+        let task = {
+            let mut query = self.advertising_status_query.lock().unwrap_or_else(|p| p.into_inner());
+            match query.as_ref() {
+                Some(task) if !task.is_settled() => task.clone(),
+                _ => {
+                    let task = self.native_tasks.spawn(move || server::advertising_status(&provider));
+                    *query = Some(task.clone());
+                    task
                 }
+            }
+        };
+        match task.wait(crate::central::SHUTDOWN_DISCONNECT).await {
+            crate::native_tasks::NativeWait::Settled(outcome) => match &*outcome {
+                crate::native_tasks::NativeOutcome::Done(Ok(Some(line))) => Ok(Some((*line).to_owned())),
+                crate::native_tasks::NativeOutcome::Done(Ok(None)) => Ok(None),
+                crate::native_tasks::NativeOutcome::Done(Err(err)) => {
+                    Err(PeripheralError::Other(format!("advertising status: {err}")))
+                }
+                crate::native_tasks::NativeOutcome::Panic(err) => {
+                    Err(PeripheralError::Other(format!("advertising status: {err}")))
+                }
+            },
+            crate::native_tasks::NativeWait::TimedOut => {
+                Err(PeripheralError::Other("Windows advertising status query did not settle".into()))
             }
         }
     }
@@ -86,7 +103,26 @@ impl BleCentral {
             }
             #[cfg(windows)]
             if self.server.lock().unwrap_or_else(|p| p.into_inner()).is_some() {
-                return self.windows_advertising_status(false).await;
+                match self.windows_advertising_status().await {
+                    Ok(Some(line)) => return Ok(line),
+                    // The provider confirmed the advertisement stopped while
+                    // the server stayed installed: shut the dead server down
+                    // and fall through to start a fresh one.
+                    Ok(None) => {
+                        let server = self.server.lock().unwrap_or_else(|p| p.into_inner()).take();
+                        if let Some(server) = server {
+                            let released = server.shutdown().await;
+                            if !released {
+                                tracing::warn!("the replaced Windows server did not confirm advertising stopped");
+                            }
+                        }
+                    }
+                    // A failed read is like a timed-out one: the server still
+                    // accepts subscribers, so this must not report central-only.
+                    Err(_) => {
+                        return Ok("advertising bitchat service (status unknown; phones may still connect)".into())
+                    }
+                }
             }
         }
         #[cfg(any(windows, target_os = "linux"))]
@@ -121,7 +157,11 @@ impl BleCentral {
             }
             drop(startup);
             self.finish_windows_startup().await?;
-            self.windows_advertising_status(true).await
+            match self.windows_advertising_status().await {
+                Ok(Some(line)) => Ok(line),
+                Ok(None) => Err(PeripheralError::Other("GATT server is not advertising".into())),
+                Err(err) => Err(err),
+            }
         }
         #[cfg(target_os = "linux")]
         {
@@ -502,14 +542,21 @@ mod server {
         }
     }
 
-    pub(super) fn advertising_status(provider: &GattServiceProvider) -> Result<String, PeripheralError> {
-        let status = provider.AdvertisementStatus().map_err(win("advertising status"))?;
-        if status == GattServiceProviderAdvertisementStatus::Started {
-            Ok("advertising bitchat service: phones can connect to this PC".into())
-        } else if status == GattServiceProviderAdvertisementStatus::StartedWithoutAllAdvertisementData {
-            Ok("advertising bitchat service (Windows trimmed some advertisement data)".into())
-        } else {
-            Err(PeripheralError::Other(format!("GATT server is not advertising (status {})", status.0)))
+    /// One blocking advertising status read: `Ok(Some)` carries the status
+    /// line while the provider advertises, `Ok(None)` means it confirmed
+    /// the advertisement stopped, and `Err` is a failed read.
+    pub(super) fn advertising_status(provider: &GattServiceProvider) -> Result<Option<&'static str>, String> {
+        match provider.AdvertisementStatus() {
+            Err(err) => Err(err.to_string()),
+            Ok(status) => match status {
+                GattServiceProviderAdvertisementStatus::Started => {
+                    Ok(Some("advertising bitchat service: phones can connect to this PC"))
+                }
+                GattServiceProviderAdvertisementStatus::StartedWithoutAllAdvertisementData => {
+                    Ok(Some("advertising bitchat service (Windows trimmed some advertisement data)"))
+                }
+                _ => Ok(None),
+            },
         }
     }
 

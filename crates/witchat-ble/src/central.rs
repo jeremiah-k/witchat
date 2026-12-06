@@ -374,7 +374,7 @@ pub struct BleCentral {
     pub(crate) native_operation_unknown: Arc<AtomicBool>,
     /// Blocking native calls whose thread may still be running (see
     /// `native_tasks`).
-    native_tasks: crate::native_tasks::NativeTasks,
+    pub(crate) native_tasks: crate::native_tasks::NativeTasks,
     unsettled_addresses: Arc<Mutex<HashSet<String>>>,
     backoff: Arc<Mutex<AttachBackoff>>,
     denials: Mutex<DenialWatch>,
@@ -396,6 +396,11 @@ pub struct BleCentral {
     pub(crate) server: std::sync::Mutex<Option<crate::peripheral::Server>>,
     #[cfg(windows)]
     pub(crate) peripheral_startup: Mutex<Option<crate::peripheral::Startup>>,
+    /// The outstanding Windows advertising status query, reused until it
+    /// settles (see `windows_advertising_status`).
+    #[cfg(windows)]
+    pub(crate) advertising_status_query:
+        std::sync::Mutex<Option<crate::native_tasks::NativeTask<Result<Option<&'static str>, String>>>>,
     #[cfg(windows)]
     peripheral_shutdown: Mutex<Option<watch::Receiver<Option<bool>>>>,
     #[cfg(target_os = "linux")]
@@ -456,6 +461,8 @@ impl BleCentral {
             server: std::sync::Mutex::new(None),
             #[cfg(windows)]
             peripheral_startup: Mutex::new(None),
+            #[cfg(windows)]
+            advertising_status_query: std::sync::Mutex::new(None),
             #[cfg(windows)]
             peripheral_shutdown: Mutex::new(None),
             #[cfg(target_os = "linux")]

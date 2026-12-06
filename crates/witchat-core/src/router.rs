@@ -540,6 +540,15 @@ pub struct Ingest {
     pub duplicate: Option<String>,
 }
 
+impl Ingest {
+    /// Every packet this ingest hands to the relay scheduler: the immediate
+    /// relay first, then the deferred ones. Both go through the scheduler's
+    /// jitter and duplicate cancellation rather than the outbound path.
+    pub fn drain_relays(&mut self) -> impl Iterator<Item = Packet> {
+        self.relay.take().into_iter().chain(std::mem::take(&mut self.relays))
+    }
+}
+
 fn hex_id(bytes: &[u8]) -> String {
     witchat_protocol::hexutil::encode(bytes)
 }
@@ -649,6 +658,18 @@ mod tests {
     use super::*;
     use witchat_crypto::Identity;
     use witchat_protocol::RequestSync;
+
+    #[test]
+    fn an_ingest_yields_the_immediate_relay_then_the_deferred_ones() {
+        let mut immediate = Packet::new(MessageType::Message as u8, [1; 8], b"immediate".to_vec());
+        immediate.timestamp = 1;
+        let mut deferred = Packet::new(MessageType::Message as u8, [2; 8], b"deferred".to_vec());
+        deferred.timestamp = 2;
+        let mut ingest = Ingest { relay: Some(immediate.clone()), relays: vec![deferred.clone()], ..Ingest::default() };
+        assert_eq!(ingest.drain_relays().collect::<Vec<_>>(), vec![immediate, deferred]);
+        assert!(ingest.relay.is_none() && ingest.relays.is_empty(), "the relays drain once");
+        assert!(ingest.drain_relays().next().is_none(), "an ingest without relays yields none");
+    }
 
     #[test]
     fn public_router_excludes_private_handshakes_and_directed_text() {

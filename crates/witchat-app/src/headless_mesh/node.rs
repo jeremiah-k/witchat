@@ -258,7 +258,7 @@ impl<S: HeadlessRadio> Node<S> {
             }
         }
         self.flush_sync_replies();
-        if let Some(relay) = ingest.relay.take() {
+        for relay in ingest.drain_relays() {
             self.schedule_relay(relay, from, generation);
         }
         for event in ingest.events {

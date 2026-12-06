@@ -406,7 +406,10 @@ impl Worker {
     }
 
     /// Relays retain the source link and generation from the ingress event.
-    fn apply_ingest_from(&mut self, ingest: Ingest, ingress: Option<crate::outbound::RelayIngress>) {
+    fn apply_ingest_from(&mut self, mut ingest: Ingest, ingress: Option<crate::outbound::RelayIngress>) {
+        // Drained before the events loop consumes the ingest; the relays
+        // keep their place after the duplicate cancellation below.
+        let relays: Vec<_> = ingest.drain_relays().collect();
         for event in ingest.events {
             let Some(event) = self.through_outbox(event) else { continue };
             match event {
@@ -419,7 +422,7 @@ impl Worker {
                 self.relays.cancel(key);
             }
         }
-        for relay in ingest.relay.into_iter().chain(ingest.relays) {
+        for relay in relays {
             match &ingress {
                 Some(link) => self.schedule_relay(relay, link.clone()),
                 None => self.out.send(&relay),

@@ -566,6 +566,11 @@ fn public_file_repair_is_cached_only_after_sender_verification() {
         content: (0..1024).map(|i| (i % 251) as u8).collect(),
     };
     let packet = sender.build_public_file(&file).unwrap();
+    // A relayed stream no longer carries the builder's default TTL, so the
+    // cached identity has to come from the stream itself, not a default.
+    let mut packet = packet;
+    packet.ttl = 5;
+    assert!(witchat_crypto::sign_packet(&mut packet, sender.identity.signing_key()));
     let fragments = split_packet(&packet, Some(180)).unwrap();
     assert!(fragments.len() > 1);
     for fragment in &fragments {
@@ -577,6 +582,19 @@ fn public_file_repair_is_cached_only_after_sender_verification() {
         fragments.iter().filter(|fragment| holder.ingest_packet((**fragment).clone()).public_file.is_some()).count();
     assert_eq!(accepted, 1);
     assert_eq!(holder.sync_stats().held_fragments, fragments.len());
+    // Each cached piece keeps the original stream's signed envelope —
+    // sender, recipient, timestamp and TTL — so a served repair replay is
+    // indistinguishable from the stream it rebuilds.
+    let (stream_sender, stream_recipient, stream_timestamp, stream_ttl) =
+        (packet.sender_id, packet.recipient_id, packet.timestamp, packet.ttl);
+    let cached: Vec<&Packet> = holder.gossip.fragments.iter().map(|(_, piece)| piece).collect();
+    assert_eq!(cached.len(), fragments.len());
+    for piece in cached {
+        assert_eq!(piece.sender_id, stream_sender);
+        assert_eq!(piece.recipient_id, stream_recipient);
+        assert_eq!(piece.timestamp, stream_timestamp);
+        assert_eq!(piece.ttl, stream_ttl);
+    }
     for fragment in fragments {
         assert!(holder.ingest_packet(fragment).public_file.is_none());
     }

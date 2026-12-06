@@ -393,6 +393,10 @@ mod server {
             if value.is_empty() {
                 return Ok(());
             }
+            // Shutdown ordering: the fence is closed under `links` and the
+            // lock is released before shutdown waits for permits, so this
+            // permit cannot deadlock it. Nothing awaits a permit while
+            // holding `links`.
             let Some(_permit) = self.ctx.write_fence.enter() else { return Err(ReqError::NotPermitted) };
             let address = request.device_address;
             let from = inbound_id(address);
@@ -708,6 +712,10 @@ mod server {
                 if frame.abandoned() {
                     continue;
                 }
+                // Shutdown ordering: the fence is closed under `links` and
+                // the lock is released before shutdown waits for permits,
+                // so this permit cannot deadlock it. Nothing awaits a
+                // permit while holding `links`.
                 let Some(_permit) = self.ctx.write_fence.enter() else {
                     frame.refuse();
                     break;

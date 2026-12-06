@@ -48,7 +48,7 @@ impl WriteFrame {
 
     pub fn tracked_until(data: Vec<u8>, deadline: Instant) -> (Self, oneshot::Receiver<WriteReceipt>, Arc<Admission>) {
         let (tx, rx) = oneshot::channel();
-        let admission = Arc::new(Admission::default());
+        let admission = Arc::new(Admission::until(deadline));
         (Self { data, result: Some(tx), deadline: Some(deadline), admission: Some(admission.clone()) }, rx, admission)
     }
 

@@ -78,6 +78,9 @@ struct Job {
     plan: Plan,
     routing: Option<Routing>,
     spool: Option<(Arc<Mutex<RelaySpool>>, Instant)>,
+    /// The drained key this job owns from a flush: it stays in flight until
+    /// the job settles, and arrivals without it are duplicates.
+    claim: Option<(String, String)>,
     retry_deadline: Option<Instant>,
     /// Tell the user when no live link accepted the packet.
     report: bool,
@@ -195,6 +198,9 @@ pub struct SendStats {
     pub spooled: u64,
     /// Held packets handed off in full by one or more writer generations.
     pub spool_sent: u64,
+    /// Duplicate arrivals of a directed packet whose flushed retry is still
+    /// under way: dropped instead of dispatched twice.
+    pub spool_dropped: u64,
 }
 
 pub struct Outbound<S: FrameSink = BleCentral> {
@@ -279,7 +285,8 @@ impl<S: FrameSink> Outbound<S> {
         let (held, expired) = self.spool.lock().map(|mut s| s.drain_reported(Instant::now())).unwrap_or_default();
         report_expired(&self.evt_tx, expired);
         for (packet, since, ingress, report) in held {
-            self.enqueue_at(&packet, ingress, report, None, Some(since));
+            let claim = fanout::recipient(&packet).map(|recipient| (recipient, fanout::message_id(&packet)));
+            self.enqueue_at(&packet, ingress, report, None, Some(since), claim);
         }
     }
 
@@ -290,7 +297,7 @@ impl<S: FrameSink> Outbound<S> {
     }
 
     fn enqueue(&self, packet: &Packet, ingress: Option<RelayIngress>, report: bool, progress: Option<String>) {
-        self.enqueue_at(packet, ingress, report, progress, None);
+        self.enqueue_at(packet, ingress, report, progress, None, None);
     }
 
     fn enqueue_at(
@@ -300,6 +307,7 @@ impl<S: FrameSink> Outbound<S> {
         report: bool,
         progress: Option<String>,
         since: Option<Instant>,
+        claim: Option<(String, String)>,
     ) {
         let type_name = MessageType::from_u8(packet.type_id).map_or("unknown", |t| t.as_str());
         let routing = Routing { links: self.links.clone(), ingress };
@@ -327,6 +335,7 @@ impl<S: FrameSink> Outbound<S> {
             plan: Plan::default(),
             routing: Some(routing),
             spool,
+            claim,
             retry_deadline: since.map(|at| at + crate::relay_spool::WINDOW),
             report,
             progress,
@@ -510,7 +519,22 @@ fn plan_frames(
 
 /// Send one fragment of a transfer. Returns true when it is finished.
 async fn step<S: FrameSink>(sink: &S, t: &mut Transfer, evt_tx: &Sender<UiEvent>, stats: &Mutex<SendStats>) -> bool {
+    // A fresh arrival of a key whose flushed retry has not settled yet is
+    // dropped: the flushed job owns the packet, and running both would
+    // dispatch it twice. The key is held in the spool's in-flight set until
+    // its job settles, whichever way that goes.
+    if t.job.claim.is_none() && is_in_flight(&t.job) {
+        tracing::debug!(
+            recipient = ?fanout::recipient(&t.job.packet),
+            "directed packet already being retried from the spool; duplicate dropped"
+        );
+        if let Ok(mut stats) = stats.lock() {
+            stats.spool_dropped += 1;
+        }
+        return true;
+    }
     if t.job.retry_deadline.is_some_and(|at| Instant::now() > at) && t.next == 0 {
+        release_claim(&t.job);
         tracing::debug!(
             type = MessageType::from_u8(t.job.packet.type_id).map_or("unknown", |t| t.as_str()),
             recipient = ?fanout::recipient(&t.job.packet),
@@ -554,6 +578,7 @@ async fn step<S: FrameSink>(sink: &S, t: &mut Transfer, evt_tx: &Sender<UiEvent>
             recipient = ?fanout::recipient(&t.job.packet),
             "directed retry expired after planning; no frame was dispatched"
         );
+        release_claim(&t.job);
         report_expired(evt_tx, usize::from(t.job.report));
         return true;
     }
@@ -595,6 +620,10 @@ async fn step<S: FrameSink>(sink: &S, t: &mut Transfer, evt_tx: &Sender<UiEvent>
             tracing::info!(frames = total, links = t.delivered, secs, "file: transfer finished");
         }
         let complete = total > 0 && t.next == total && t.delivered > 0 && t.accepted_frames == total;
+        // The claim ends before any re-hold: an uncertain result releases
+        // the key without one, a definite refusal releases it so the
+        // re-hold below succeeds, and a complete send just clears it.
+        release_claim(&t.job);
         if !complete && !t.uncertain && hold(&t.job, stats, evt_tx) {
             return true;
         }
@@ -627,6 +656,22 @@ fn retain_successful_writers(targets: &mut Option<Vec<LinkKey>>, receipts: &[Lin
     } else {
         *targets =
             Some(receipts.iter().filter(|receipt| receipt.handed_off).map(|receipt| receipt.link.clone()).collect());
+    }
+}
+
+/// Whether the spool still holds an unsettled claim on this job's drained
+/// key. Only arrivals without a claim can be duplicates.
+fn is_in_flight(job: &Job) -> bool {
+    let (Some((spool, _)), Some(recipient)) = (&job.spool, fanout::recipient(&job.packet)) else { return false };
+    let message_id = fanout::message_id(&job.packet);
+    spool.lock().map(|spool| spool.in_flight(&recipient, &message_id)).unwrap_or(false)
+}
+
+/// End the flushed job's claim on its key (see `RelaySpool::release`).
+fn release_claim(job: &Job) {
+    let (Some((spool, _)), Some((recipient, message_id))) = (&job.spool, &job.claim) else { return };
+    if let Ok(mut spool) = spool.lock() {
+        spool.release(recipient, message_id);
     }
 }
 
@@ -993,6 +1038,7 @@ mod tests {
             plan: Plan::default(),
             routing: None,
             spool: None,
+            claim: None,
             retry_deadline: None,
             report,
             progress: None,
@@ -1037,6 +1083,7 @@ mod tests {
             plan: Plan::default(),
             routing: Some(routing),
             spool: Some((spool.clone(), since)),
+            claim: None,
             retry_deadline: None,
             report: false,
             progress: None,
@@ -1080,15 +1127,45 @@ mod tests {
     }
 
     fn held_job(packet: Packet, spool: &Arc<Mutex<RelaySpool>>, since: Instant, retried: bool) -> Job {
+        held_job_claimed(packet, spool, since, retried, false)
+    }
+
+    /// A spool-lane job; `claimed` marks the job a flush created from a
+    /// drained key, which owns the retry until it settles.
+    fn held_job_claimed(
+        packet: Packet,
+        spool: &Arc<Mutex<RelaySpool>>,
+        since: Instant,
+        retried: bool,
+        claimed: bool,
+    ) -> Job {
+        let claim = if claimed {
+            fanout::recipient(&packet).map(|recipient| (recipient, fanout::message_id(&packet)))
+        } else {
+            None
+        };
         Job {
             packet,
             plan: Plan::default(),
             routing: None,
             spool: Some((spool.clone(), since)),
+            claim,
             retry_deadline: retried.then(|| since + crate::relay_spool::WINDOW),
             report: false,
             progress: None,
         }
+    }
+
+    /// Hold `packet` under its own key, then drain the spool the way a link
+    /// event does: the drained key is in flight until the flushed job
+    /// settles.
+    fn flushed_job(packet: Packet, spool: &Arc<Mutex<RelaySpool>>, since: Instant) -> Job {
+        let recipient = fanout::recipient(&packet).expect("directed packet");
+        let message_id = fanout::message_id(&packet);
+        spool.lock().unwrap().hold_reported(&packet, recipient.clone(), message_id.clone(), since, None, false);
+        let (held, _) = spool.lock().unwrap().drain_reported(since + Duration::from_millis(1));
+        assert_eq!(held.len(), 1);
+        held_job_claimed(packet, spool, since, true, true)
     }
 
     #[tokio::test]
@@ -1106,6 +1183,89 @@ mod tests {
         let stats = Mutex::new(SendStats::default());
         assert!(step(&sink, &mut transfer, &tx, &stats).await, "one frame finishes the send");
         assert!(spool.lock().unwrap().drain(Instant::now()).is_empty(), "uncertain native work never replays");
+    }
+
+    #[tokio::test]
+    async fn a_second_arrival_while_the_flushed_key_is_in_flight_is_dropped_and_counted() {
+        let key = LinkKey { id: "peer".into(), generation: 1 };
+        let sink = ChangingSink {
+            targets: Mutex::new(vec![LinkTarget { key: key.clone(), write_limit: Some(244), packet_capacity: None }]),
+            ..Default::default()
+        };
+        let mut packet = packet(MessageType::NoiseEncrypted, 200);
+        packet.recipient_id = Some([2; 8]);
+        let spool = Arc::new(Mutex::new(RelaySpool::default()));
+        let since = Instant::now();
+        let mut flushed = Transfer::new(flushed_job(packet.clone(), &spool, since));
+        // The duplicate arrives as a fresh spool-lane job before the flushed
+        // job settles: dropped, counted, and never dispatched.
+        let mut duplicate = Transfer::new(held_job_claimed(packet, &spool, since, false, false));
+        let (tx, _) = std::sync::mpsc::channel();
+        let stats = Mutex::new(SendStats::default());
+        assert!(step(&sink, &mut duplicate, &tx, &stats).await, "the duplicate is dropped");
+        assert_eq!(stats.lock().unwrap().spool_dropped, 1);
+        assert!(sink.seen.lock().unwrap().is_empty(), "the duplicate dispatched nothing");
+        // The flushed job still owns the retry and dispatches once.
+        assert!(step(&sink, &mut flushed, &tx, &stats).await, "one frame finishes the send");
+        assert_eq!(sink.seen.lock().unwrap().len(), 1, "exactly one dispatch");
+    }
+
+    #[tokio::test]
+    async fn an_uncertain_settle_releases_the_key_without_a_rehold() {
+        let key = LinkKey { id: "peer".into(), generation: 1 };
+        let sink = ReceiptSink {
+            targets: Mutex::new(vec![LinkTarget { key: key.clone(), write_limit: Some(244), packet_capacity: None }]),
+            receipt: Mutex::new(Some(false)),
+        };
+        let mut packet = packet(MessageType::NoiseEncrypted, 200);
+        packet.recipient_id = Some([2; 8]);
+        let spool = Arc::new(Mutex::new(RelaySpool::default()));
+        let mut flushed = Transfer::new(flushed_job(packet.clone(), &spool, Instant::now()));
+        let (tx, _) = std::sync::mpsc::channel();
+        let stats = Mutex::new(SendStats::default());
+        assert!(step(&sink, &mut flushed, &tx, &stats).await);
+        let (recipient, message_id) = (fanout::recipient(&packet).unwrap(), fanout::message_id(&packet));
+        assert!(!spool.lock().unwrap().in_flight(&recipient, &message_id), "the settled job releases its claim");
+        assert!(spool.lock().unwrap().drain(Instant::now()).is_empty(), "the settled packet is not replayed");
+    }
+
+    #[tokio::test]
+    async fn a_definite_refusal_releases_the_key_for_a_rehold() {
+        let key = LinkKey { id: "peer".into(), generation: 1 };
+        let sink = ReceiptSink {
+            targets: Mutex::new(vec![LinkTarget { key: key.clone(), write_limit: Some(244), packet_capacity: None }]),
+            receipt: Mutex::new(None),
+        };
+        let mut packet = packet(MessageType::NoiseEncrypted, 200);
+        packet.recipient_id = Some([2; 8]);
+        let spool = Arc::new(Mutex::new(RelaySpool::default()));
+        let since = Instant::now();
+        let mut flushed = Transfer::new(flushed_job(packet, &spool, since));
+        let (tx, _) = std::sync::mpsc::channel();
+        let stats = Mutex::new(SendStats::default());
+        assert!(step(&sink, &mut flushed, &tx, &stats).await);
+        let drained = spool.lock().unwrap().drain_reported(Instant::now()).0;
+        assert_eq!(drained.len(), 1, "the refusal re-holds the packet");
+        assert_eq!(drained[0].1, since, "the original admission is kept");
+    }
+
+    #[tokio::test]
+    async fn a_complete_settle_clears_the_guard() {
+        let key = LinkKey { id: "peer".into(), generation: 1 };
+        let sink = ReceiptSink {
+            targets: Mutex::new(vec![LinkTarget { key: key.clone(), write_limit: Some(244), packet_capacity: None }]),
+            receipt: Mutex::new(Some(true)),
+        };
+        let mut packet = packet(MessageType::NoiseEncrypted, 200);
+        packet.recipient_id = Some([2; 8]);
+        let spool = Arc::new(Mutex::new(RelaySpool::default()));
+        let mut flushed = Transfer::new(flushed_job(packet.clone(), &spool, Instant::now()));
+        let (tx, _) = std::sync::mpsc::channel();
+        let stats = Mutex::new(SendStats::default());
+        assert!(step(&sink, &mut flushed, &tx, &stats).await);
+        let (recipient, message_id) = (fanout::recipient(&packet).unwrap(), fanout::message_id(&packet));
+        assert!(!spool.lock().unwrap().in_flight(&recipient, &message_id), "the guard cleared");
+        assert!(spool.lock().unwrap().drain(Instant::now()).is_empty());
     }
 
     #[tokio::test]
@@ -1181,6 +1341,7 @@ mod tests {
             plan: Plan::default(),
             routing: None,
             spool: None,
+            claim: None,
             retry_deadline: Some(Instant::now() + Duration::from_secs(5)),
             report: false,
             progress: None,
@@ -1210,6 +1371,7 @@ mod tests {
             plan: Plan::default(),
             routing: None,
             spool: None,
+            claim: None,
             retry_deadline: None,
             report: true,
             progress: Some("file".into()),
@@ -1238,6 +1400,7 @@ mod tests {
                 plan: plan.clone(),
                 routing: None,
                 spool: None,
+                claim: None,
                 retry_deadline: None,
                 report: false,
                 progress: None,
@@ -1264,6 +1427,7 @@ mod tests {
             plan: Plan::default(),
             routing: None,
             spool: None,
+            claim: None,
             retry_deadline: None,
             report: false,
             progress: None,
@@ -1322,6 +1486,7 @@ mod tests {
                 plan: Plan::default(),
                 routing: None,
                 spool: None,
+                claim: None,
                 retry_deadline: None,
                 report: true,
                 progress: Some("f".into()),
@@ -1335,6 +1500,7 @@ mod tests {
                 plan: Plan::default(),
                 routing: None,
                 spool: None,
+                claim: None,
                 retry_deadline: None,
                 report: false,
                 progress: None,

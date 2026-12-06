@@ -30,6 +30,10 @@ struct Held {
 pub struct RelaySpool {
     held: VecDeque<Held>,
     keys: HashSet<(String, String)>,
+    /// Keys a flush has handed to a send job that has not settled yet: a
+    /// second arrival of the same packet while one retry is under way is
+    /// dropped instead of queued for a second dispatch.
+    in_flight: HashSet<(String, String)>,
     bytes: usize,
 }
 
@@ -124,11 +128,29 @@ impl RelaySpool {
         self.keys.contains(&(recipient.to_owned(), message_id.to_owned()))
     }
 
+    /// Whether a flushed job for this key is still under way.
+    pub fn in_flight(&self, recipient: &str, message_id: &str) -> bool {
+        self.in_flight.contains(&(recipient.to_owned(), message_id.to_owned()))
+    }
+
+    /// End the flushed job's claim: the key is open for a re-hold or a fresh
+    /// arrival again. The claim ends under the settle policy, so an
+    /// uncertain result releases without re-holding and a definite refusal
+    /// releases for the re-hold that follows.
+    pub fn release(&mut self, recipient: &str, message_id: &str) {
+        self.in_flight.remove(&(recipient.to_owned(), message_id.to_owned()));
+    }
+
     /// Everything still inside the window, oldest first; the spool empties.
-    /// Preserve the admission time when a drained packet still needs holding.
+    /// Preserve the admission time when a drained packet still needs holding,
+    /// and mark each drained key in flight until its flush job settles.
     pub fn drain_reported(&mut self, now: Instant) -> (Vec<HeldPacket>, usize) {
         let expired = self.prune(now);
-        let out = self.held.drain(..).map(|h| (h.packet, h.at, h.ingress, h.report)).collect();
+        let mut out = Vec::new();
+        for held in self.held.drain(..) {
+            self.in_flight.insert(held.key.clone());
+            out.push((held.packet, held.at, held.ingress, held.report));
+        }
         self.keys.clear();
         self.bytes = 0;
         (out, expired)

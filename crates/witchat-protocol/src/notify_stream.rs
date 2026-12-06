@@ -558,21 +558,46 @@ mod tests {
     }
     #[test]
     fn discarded_padding_does_not_age_the_next_frame() {
-        // Padding at t=0, then a frame that only completes at t=580s. Without
-        // an age origin reset the surviving frame would be abandoned at 600s
-        // even though no chunk gap reached the idle bound.
-        let frame = sample();
-        let mut padding = vec![4u8; 4];
-        padding.extend_from_slice(&frame);
+        // Padding left incomplete at t=0 and finished by the next append's
+        // prefix, then a ~30-chunk frame on the 20 s cadence that only
+        // completes at t=600 s from the first append. Its age origin is the
+        // padding discard at t=20 s, so it survives the 600 s frame lifetime
+        // that a t=0 origin would have blown, and no gap reaches the idle
+        // bound. The control starts the same frame at t=0: its chunk
+        // arriving 600 s after its own start trips the lifetime and the
+        // frame is abandoned, so the bound cannot pass vacuously.
+        let body: Vec<u8> = (0..600).map(|i| (i as u8) ^ 0xA5).collect();
+        let frame = Packet::new(MessageType::Message as u8, [1; 8], body).encode(false).unwrap();
+        let chunks: Vec<Vec<u8>> = frame.chunks(21).map(<[u8]>::to_vec).collect();
+        assert_eq!(chunks.len(), 30, "30 chunks at 20 s complete 580 s after their own start");
+
         let mut asm = NotificationStreamAssembler::new();
         let start = Instant::now();
-        assert!(asm.append_at(&padding[..4], start).frames.is_empty());
+        assert!(asm.append_at(&[4u8, 4u8], start).frames.is_empty(), "padding incomplete at t=0");
+        let mut first = vec![4u8, 4u8];
+        first.extend_from_slice(&chunks[0]);
+        let opening = asm.append_at(&first, start + Duration::from_secs(20));
+        assert!(opening.frames.is_empty() && !opening.reset, "the padding is discarded and the frame starts at t=20 s");
         let mut frames = Vec::new();
-        for (i, chunk) in frame.chunks(20).enumerate() {
+        for (i, chunk) in chunks.iter().enumerate().skip(1) {
             let at = start + Duration::from_secs(20 + i as u64 * 20);
-            frames.extend(asm.append_at(chunk, at).frames);
+            let result = asm.append_at(chunk, at);
+            assert!(!result.reset, "no gap reaches the idle bound");
+            frames.extend(result.frames);
         }
-        assert_eq!(frames, vec![frame], "a frame behind discarded padding keeps its own age origin");
+        assert_eq!(frames, [frame.clone()], "a frame behind discarded padding keeps its own age origin");
+
+        // The same frame, chunked so it would complete 620 s after its own
+        // t=0 start: the lifetime abandons it at the 600 s chunk instead.
+        let mut control = NotificationStreamAssembler::new();
+        let mut completed = Vec::new();
+        let mut abandoned = false;
+        for (i, chunk) in frame.chunks(20).enumerate() {
+            let result = control.append_at(chunk, start + Duration::from_secs(i as u64 * 20));
+            completed.extend(result.frames);
+            abandoned |= result.reset;
+        }
+        assert!(completed.is_empty() && abandoned, "a frame 600 s past its own start is abandoned");
     }
 
     #[test]

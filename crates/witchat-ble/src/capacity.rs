@@ -3,14 +3,31 @@ use std::collections::HashMap;
 use std::hash::Hash;
 
 /// A write observed before the ATT MTU exchange: `bluez_server::write_capacity`
-/// of the default 23-byte MTU. Only this pre-exchange observation may be
-/// replaced by the acquiring socket's own capacity; every other observation
-/// stays a lower bound. `write_capacity_matches_the_acquired_socket_derivation`
-/// pins the two derivations together.
+/// of the default 23-byte MTU. Acquisition replaces this observation with the
+/// socket's own capacity, because it says nothing about what the socket can
+/// carry. `write_capacity_matches_the_acquired_socket_derivation` pins the two
+/// derivations together.
 pub(crate) const PRE_EXCHANGE_WRITE_CAPACITY: usize = 18;
 
+/// One address's capacity evidence for a socket that may serve other phones.
+#[derive(Clone, Copy)]
+struct Entry {
+    revision: u64,
+    /// Smallest capacity from evidence other than a pre-exchange write.
+    negotiated: Option<usize>,
+    /// A write observed before the ATT MTU exchange.
+    pre_exchange: bool,
+}
+
+impl Entry {
+    fn capacity(&self) -> usize {
+        let default = self.pre_exchange.then_some(PRE_EXCHANGE_WRITE_CAPACITY);
+        [self.negotiated, default].into_iter().flatten().min().unwrap_or(usize::MAX)
+    }
+}
+
 pub(crate) struct CapacityLedger<A> {
-    entries: HashMap<A, (u64, usize, bool)>,
+    entries: HashMap<A, Entry>,
     revision: u64,
     limit: usize,
     overflow_min: usize,
@@ -34,17 +51,24 @@ impl<A: Copy + Eq + Hash> CapacityLedger<A> {
 
     fn record(&mut self, address: A, capacity: usize, acquired: bool) -> bool {
         self.revision += 1;
+        let pre_exchange = !acquired && capacity == PRE_EXCHANGE_WRITE_CAPACITY;
         if let Some(entry) = self.entries.get_mut(&address) {
-            // Replace only pre-exchange write evidence for the acquiring
-            // peer. Other observations, and all prior socket ceilings, stay.
-            let bound = if acquired && !entry.2 && entry.1 == PRE_EXCHANGE_WRITE_CAPACITY {
-                capacity
+            entry.revision = self.revision;
+            if acquired {
+                // The socket's own capacity replaces only the pre-exchange
+                // observation. Negotiated write evidence stays a lower bound.
+                entry.pre_exchange = false;
+                entry.negotiated = Some(entry.negotiated.map_or(capacity, |current| current.min(capacity)));
+            } else if pre_exchange {
+                entry.pre_exchange = true;
             } else {
-                entry.1.min(capacity)
-            };
-            *entry = (self.revision, bound, entry.2 || acquired);
+                entry.negotiated = Some(entry.negotiated.map_or(capacity, |current| current.min(capacity)));
+            }
         } else if self.entries.len() < self.limit {
-            self.entries.insert(address, (self.revision, capacity, acquired));
+            self.entries.insert(
+                address,
+                Entry { revision: self.revision, negotiated: (!pre_exchange).then_some(capacity), pre_exchange },
+            );
         } else {
             self.overflow_min = self.overflow_min.min(capacity);
             return true;
@@ -53,15 +77,15 @@ impl<A: Copy + Eq + Hash> CapacityLedger<A> {
     }
 
     pub(crate) fn bound(&self) -> usize {
-        self.entries.values().map(|(_, capacity, _)| *capacity).min().unwrap_or(usize::MAX).min(self.overflow_min)
+        self.entries.values().map(Entry::capacity).min().unwrap_or(usize::MAX).min(self.overflow_min)
     }
 
     pub(crate) fn snapshot(&self) -> Vec<(A, u64)> {
-        self.entries.iter().map(|(&address, &(revision, _, _))| (address, revision)).collect()
+        self.entries.iter().map(|(&address, entry)| (address, entry.revision)).collect()
     }
 
     pub(crate) fn remove_if_current(&mut self, address: A, revision: u64) -> bool {
-        if self.entries.get(&address).is_some_and(|entry| entry.0 == revision) {
+        if self.entries.get(&address).is_some_and(|entry| entry.revision == revision) {
             self.entries.remove(&address);
             true
         } else {
@@ -106,18 +130,31 @@ mod tests {
         ledger.observe(2, 180);
         assert_eq!(ledger.bound(), 18);
     }
-}
 
-#[cfg(test)]
-#[test]
-fn acquisition_replaces_only_its_own_pre_exchange_write() {
-    let mut ledger = CapacityLedger::new(3);
-    ledger.observe(1, 18);
-    ledger.observe(2, 18);
-    ledger.acquire(1, 180);
-    assert_eq!(ledger.bound(), 18);
-    ledger.acquire(2, 512);
-    assert_eq!(ledger.bound(), 180);
-    ledger.acquire(1, 512);
-    assert_eq!(ledger.bound(), 180);
+    #[test]
+    fn acquisition_replaces_only_its_own_pre_exchange_write() {
+        let mut ledger = CapacityLedger::new(3);
+        ledger.observe(1, 18);
+        ledger.observe(2, 18);
+        ledger.acquire(1, 180);
+        assert_eq!(ledger.bound(), 18);
+        ledger.acquire(2, 512);
+        assert_eq!(ledger.bound(), 180);
+        ledger.acquire(1, 512);
+        assert_eq!(ledger.bound(), 180);
+    }
+
+    #[test]
+    fn acquisition_keeps_negotiated_write_evidence() {
+        // A pre-exchange write, then a negotiated one, then the socket: the
+        // default observation is replaceable, the negotiated one is not.
+        let mut ledger = CapacityLedger::new(2);
+        ledger.observe(1, PRE_EXCHANGE_WRITE_CAPACITY);
+        ledger.observe(1, 64);
+        assert_eq!(ledger.bound(), PRE_EXCHANGE_WRITE_CAPACITY);
+        ledger.acquire(1, 180);
+        assert_eq!(ledger.bound(), 64, "the negotiated write stays a lower bound");
+        ledger.acquire(1, 32);
+        assert_eq!(ledger.bound(), 32, "a later socket can only lower the bound");
+    }
 }

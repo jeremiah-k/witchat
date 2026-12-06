@@ -316,6 +316,25 @@ async fn peripheral_registration_does_not_gate_hello() {
 }
 
 #[tokio::test]
+async fn an_unsettled_release_reports_the_radio_as_not_released() {
+    // A release that never settles — native startup holding the
+    // registration gate, for one — must fall to radio_released:false at
+    // the shutdown deadline, never to a success the OS never confirmed.
+    let mut h = harness(&[LINK_OUT]).await;
+    h.wait_for("radio_state").await;
+    let (_started, start_pending) = tokio::sync::oneshot::channel::<()>();
+    let (allow, finish) = tokio::sync::oneshot::channel::<()>();
+    h.radio.state.lock().unwrap().release_gate = Some((_started, finish));
+    let _release_hold = (start_pending, allow);
+    h.line(r#"{"v":1,"type":"shutdown"}"#).await;
+    let goodbye = h.wait_for("goodbye").await;
+    assert_eq!(goodbye["radio_released"], false, "an unsettled release is not a release");
+    assert_eq!(goodbye["os_held_links_known"], false);
+    drop(_release_hold);
+    assert_eq!(h.finish().await, ShutdownReason::Requested);
+}
+
+#[tokio::test]
 async fn shutdown_command_releases_the_radio_within_bounds() {
     let mut h = harness(&[LINK_OUT]).await;
     h.wait_for("radio_state").await;

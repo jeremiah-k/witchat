@@ -72,8 +72,10 @@ pub fn plan_from(
     let mut plan = Plan { skip: others(links, &chosen), ..Plan::default() };
     if subsets(packet.type_id) {
         let seed = message_id(packet);
-        let (inbound, outbound): (Vec<&str>, Vec<&str>) =
-            chosen.iter().map(|l| l.id).partition(|id| id.starts_with("in:"));
+        // Rank exclusive writers only: a shared socket is never skipped, so
+        // ranking it alongside exclusive links would let it displace one.
+        let exclusive: Vec<&str> = chosen.iter().map(|l| l.id).filter(|id| !possibly_shared(id)).collect();
+        let (inbound, outbound): (Vec<&str>, Vec<&str>) = exclusive.into_iter().partition(|id| id.starts_with("in:"));
         let keep: HashSet<&str> = subset(&outbound, &seed).into_iter().chain(subset(&inbound, &seed)).collect();
         plan.skip_single = chosen
             .iter()
@@ -255,6 +257,24 @@ mod tests {
         assert!(first.skip_single[0].starts_with('A'));
         for ty in [MessageType::Fragment, MessageType::RequestSync, MessageType::Announce] {
             assert!(plan_for(ty, &links).skip_single.is_empty(), "{ty:?} goes everywhere");
+        }
+    }
+
+    #[test]
+    fn a_shared_socket_never_displaces_an_exclusive_writer_from_the_subset() {
+        let t0 = Instant::now();
+        let ids = ["in:bluez:AA", "in:A1", "in:A2", "in:A3"];
+        let links: Vec<LinkView<'_>> = ids.iter().map(|id| link(id, None, 1, t0)).collect();
+        // Several seeds: ranking the shared link alongside the exclusive
+        // ones (the old behaviour) drops an exclusive writer for most seeds.
+        for n in 0..8u8 {
+            let mut p = packet(MessageType::Message, None);
+            p.payload = vec![b'0' + n];
+            let plan = plan(&p, &links, None);
+            for id in ["in:A1", "in:A2", "in:A3"] {
+                assert!(!plan.skip_single.contains(&id.to_owned()), "seed {n}: {id} must keep single-frame packets");
+            }
+            assert!(!plan.skip_single.contains(&"in:bluez:AA".to_owned()), "seed {n}: shared links are never skipped");
         }
     }
 

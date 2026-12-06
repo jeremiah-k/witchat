@@ -1490,10 +1490,10 @@ impl BleCentral {
                 Some(adapter) => crate::bluez_server::connected_subscribers(&adapter, &observed_ids, &progress).await,
                 None => Vec::new(),
             };
-            // A saved address can be held by either adapter: the OS census
-            // must not treat one adapter's negative as the whole answer
-            // while the other adapter was never asked.
-            let outbound = linux_held_outbound(&self.adapter, &observed_ids, has_notification_adapter, &progress).await;
+            // A saved address can be held by any adapter in the system: the
+            // OS census asks every present adapter, so one adapter's
+            // negative is never the whole answer.
+            let outbound = linux_held_outbound(&observed_ids, has_notification_adapter, &progress).await;
             merge_held_observations(inbound, outbound)
         };
         #[cfg(windows)]
@@ -1689,52 +1689,91 @@ fn central_adapter_query(ids: &[String], server_ids_covered: bool) -> (Vec<Strin
     (wanted, dual_origin)
 }
 
-/// Query the central adapter for the connections it could hold. An address
-/// this adapter has no device object for is unknown unless its origin is
-/// covered by the advertising adapter's query.
+/// A device object this adapter does not have cannot be held by it, so the
+/// absence counts as a negative answer for that adapter; a connected
+/// query that failed or never answered stays unknown.
+#[cfg(target_os = "linux")]
+fn device_object_verdict(present: bool, connected: Option<bool>) -> Option<bool> {
+    if present {
+        connected
+    } else {
+        Some(false)
+    }
+}
+
+/// Query every adapter present in the system for the connections it could
+/// hold — not only the ones this run keeps a handle to: a saved peer can
+/// be connected on a second adapter this run never opened. An address is
+/// held when any present adapter reports a live connection; it is
+/// disconnected only when every present adapter answered negative or has
+/// no device object for it, and any other outcome is unknown.
 #[cfg(target_os = "linux")]
 async fn linux_held_outbound(
-    adapter: &Adapter,
     ids: &[String],
     server_ids_covered: bool,
     progress: &std::sync::Mutex<Vec<String>>,
 ) -> Vec<(String, Option<bool>)> {
     const QUERY: Duration = Duration::from_millis(200);
-    let (wanted, dual_origin) = central_adapter_query(ids, server_ids_covered);
+    let (wanted, _covered_elsewhere) = central_adapter_query(ids, server_ids_covered);
     if wanted.is_empty() {
         return Vec::new();
     }
-    let Ok(Ok(peripherals)) = tokio::time::timeout(QUERY, adapter.peripherals()).await else {
-        return wanted.into_iter().map(|id| (observation_address(&id), None)).collect();
+    let unknown = || wanted.iter().map(|id| (observation_address(id), None)).collect::<Vec<(String, Option<bool>)>>();
+    let Ok(Ok(session)) = tokio::time::timeout(QUERY, bluer::Session::new()).await else {
+        return unknown();
     };
-    let by_id: HashMap<_, _> = peripherals.iter().map(|peripheral| (peripheral.id().to_string(), peripheral)).collect();
-    let dual_origin = &dual_origin;
-    let observations = futures::future::join_all(wanted.into_iter().map(|id| {
-        let peripheral = if let Some(address) = id.strip_prefix("in:bluez:").or_else(|| id.strip_prefix("in:")) {
-            peripherals.iter().find(|p| p.address().to_string().eq_ignore_ascii_case(address))
-        } else {
-            by_id.get(&id).copied()
-        };
+    let Ok(Ok(names)) = tokio::time::timeout(QUERY, session.adapter_names()).await else {
+        return unknown();
+    };
+    let mut observations = Vec::new();
+    for name in &names {
+        match session.adapter(name) {
+            Ok(adapter) => observations.extend(query_adapter_observations(&adapter, &wanted, progress).await),
+            Err(_) => observations.extend(unknown()),
+        }
+    }
+    observations
+}
+
+/// One adapter's connection observations for the wanted ids. Addresses are
+/// matched against the adapter's own device objects, so every id form
+/// (bare address, `in:bluez:` prefix, a BlueZ device path) resolves on any
+/// adapter.
+#[cfg(target_os = "linux")]
+async fn query_adapter_observations(
+    adapter: &bluer::Adapter,
+    wanted: &[String],
+    progress: &std::sync::Mutex<Vec<String>>,
+) -> Vec<(String, Option<bool>)> {
+    const QUERY: Duration = Duration::from_millis(200);
+    let Ok(Ok(addresses)) = tokio::time::timeout(QUERY, adapter.device_addresses()).await else {
+        return wanted.iter().map(|id| (observation_address(id), None)).collect();
+    };
+    let held = &addresses.into_iter().collect::<HashSet<_>>();
+    futures::future::join_all(wanted.iter().map(|id| {
+        let address = observation_address(id);
         async move {
-            let Some(peripheral) = peripheral else {
-                if dual_origin.contains(&id) {
-                    // A phone this adapter has no device object for cannot
-                    // be held by it; the advertising adapter answers this
-                    // address separately, so there is nothing to add.
-                    return None;
+            let parsed = address.parse::<bluer::Address>().ok();
+            let connected = match parsed {
+                Some(address) if held.contains(&address) => {
+                    let connected =
+                        tokio::time::timeout(QUERY, async { adapter.device(address).ok()?.is_connected().await.ok() })
+                            .await
+                            .ok()
+                            .flatten();
+                    device_object_verdict(true, connected)
                 }
-                return Some((observation_address(&id), None));
+                Some(_) => device_object_verdict(false, None),
+                // An id whose address cannot be parsed cannot be asked.
+                None => None,
             };
-            let address = peripheral.address().to_string();
-            let connected = tokio::time::timeout(QUERY, peripheral.is_connected()).await.ok().and_then(Result::ok);
             if connected == Some(true) {
                 progress.lock().unwrap_or_else(|p| p.into_inner()).push(address.clone());
             }
-            Some((address, connected))
+            (address, connected)
         }
     }))
-    .await;
-    observations.into_iter().flatten().collect()
+    .await
 }
 
 /// Merge per-adapter connection observations for the same addresses: an
@@ -2230,6 +2269,40 @@ mod tests {
             summarize_held([("BB".into(), Some(true)), ("AA".into(), None), ("BB".into(), Some(true))]),
             (vec!["BB".to_string()], false, Vec::<String>::new(), vec!["AA".to_owned()])
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_absent_device_object_is_a_negative_but_a_failed_query_is_unknown() {
+        assert_eq!(device_object_verdict(false, None), Some(false));
+        assert_eq!(device_object_verdict(true, Some(true)), Some(true));
+        assert_eq!(device_object_verdict(true, Some(false)), Some(false));
+        assert_eq!(device_object_verdict(true, None), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn three_adapter_observations_fold_into_one_conservative_verdict() {
+        // Every present adapter answered negative or has no device object:
+        // a confirmed disconnect.
+        assert_eq!(
+            merge_held_observations(Vec::new(), vec![("AA".into(), Some(false)), ("AA".into(), Some(false))]),
+            (Vec::<String>::new(), true, vec!["AA".to_owned()], Vec::<String>::new())
+        );
+        // One adapter whose query never answered keeps the address unknown.
+        assert_eq!(
+            merge_held_observations(
+                Vec::new(),
+                vec![("AA".into(), Some(false)), ("AA".into(), Some(false)), ("AA".into(), None)],
+            ),
+            (Vec::<String>::new(), false, Vec::<String>::new(), vec!["AA".to_owned()])
+        );
+        // One live connection among the negatives is held.
+        let (held, _, _, _) = merge_held_observations(
+            Vec::new(),
+            vec![("AA".into(), Some(false)), ("AA".into(), Some(true)), ("AA".into(), Some(false))],
+        );
+        assert_eq!(held, vec!["AA".to_string()]);
     }
 
     #[cfg(target_os = "linux")]

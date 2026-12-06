@@ -109,7 +109,17 @@ impl LinkBindings {
         }
         entry.generation = Some(generation);
         if entry.peer.as_deref().is_some_and(|previous| previous != peer) {
-            return Vec::new();
+            // Several phones can write through one BlueZ socket, so a
+            // second peer's announce there does not prove the first left:
+            // the first binding stays.
+            if crate::fanout::possibly_shared(id) {
+                return Vec::new();
+            }
+            // A dedicated writer reaches exactly one phone, and the router
+            // verified the announce is that link's own: the phone reset its
+            // identity, so the link follows it and the old peer's group is
+            // left to its own links.
+            entry.peer = Some(peer.to_string());
         }
         let retired = self.bind(id, peer);
         let Some(replacement) = self
@@ -235,5 +245,36 @@ mod tests {
         assert!(b.bind("in:EE", "p1").is_empty());
         assert_eq!(b.peer_of("in:EE"), None);
         assert!(b.snapshot().is_empty(), "nothing would ever unbind it");
+    }
+
+    #[test]
+    fn a_dedicated_writer_rebinds_when_its_phone_announces_a_new_peer() {
+        let now = Instant::now();
+        let mut b = LinkBindings::default();
+        b.up("AA", now + Duration::from_secs(2));
+        b.up("BB", now);
+        assert!(b.bind_current("BB", 1, "p2").is_empty());
+        assert!(b.bind_current("AA", 2, "p1").is_empty());
+        // The phone behind AA resets its identity and announces as p2 on the
+        // same writer generation: the link follows it, and BB (older) is
+        // offered for retirement under the new binding.
+        let pairs = b.bind_current("AA", 2, "p2");
+        assert_eq!(pairs, [(b.key("BB").unwrap(), b.key("AA").unwrap())]);
+        assert_eq!(b.peer_of("AA"), Some("p2"));
+        // The same announce keeps the binding and offers the same retirement
+        // until it lands; nothing is retired twice once BB is gone.
+        assert_eq!(b.bind_current("AA", 2, "p2"), pairs);
+        b.down("BB");
+        assert!(b.bind_current("AA", 2, "p2").is_empty());
+    }
+
+    #[test]
+    fn a_shared_socket_keeps_its_first_binding() {
+        let now = Instant::now();
+        let mut b = LinkBindings::default();
+        b.up("in:bluez:AA", now);
+        assert!(b.bind_current("in:bluez:AA", 1, "p1").is_empty());
+        assert!(b.bind_current("in:bluez:AA", 1, "p2").is_empty(), "several phones share one socket");
+        assert_eq!(b.peer_of("in:bluez:AA"), Some("p1"));
     }
 }

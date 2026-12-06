@@ -266,6 +266,13 @@ fn traffic_section(s: &Snapshot) -> Vec<Element<'_, Message>> {
         kv("sent", format!("{} · {}", s.sent_total(), MeshStats::line(&s.sent.queued))),
         kv("no link", format!("{} packets queued while no Bluetooth link was up", s.sent.no_link)),
         kv(
+            "spool",
+            format!(
+                "{} held packets handed off · {} duplicate arrivals dropped while a retry was in flight",
+                s.sent.spool_sent, s.sent.spool_dropped
+            ),
+        ),
+        kv(
             "gossip sync",
             format!(
                 "asked {} · answered {} · resent {} · rate-limited {} · holding {} announces, {} messages, {} bundles, {} fragments",

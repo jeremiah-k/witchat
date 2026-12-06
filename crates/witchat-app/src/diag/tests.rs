@@ -10,6 +10,8 @@ fn snapshot() -> Snapshot {
     mesh.relayed = 3;
     let mut sent = SendStats::default();
     sent.queued.insert("announce", 5);
+    sent.spooled = 2;
+    sent.spool_dropped = 1;
     Snapshot {
         uptime: Duration::from_secs(3725),
         me: "0011223344556677".into(),
@@ -96,7 +98,14 @@ fn health_line_is_one_greppable_line() {
     let snap = snapshot();
     let text = snap.health_line((4, 1));
     assert!(!text.contains('\n'));
-    for part in ["links out=1 in=0 max=7", "peers=1 direct=1 secured=1", "rx=14(+4)", "tx=5(+1)", "drops duplicate=7"] {
+    for part in [
+        "links out=1 in=0 max=7",
+        "peers=1 direct=1 secured=1",
+        "rx=14(+4)",
+        "tx=5(+1)",
+        "spooled=2 dropped=1",
+        "drops duplicate=7",
+    ] {
         assert!(text.contains(part), "{part} missing from {text}");
     }
 }

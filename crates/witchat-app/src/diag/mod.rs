@@ -159,7 +159,7 @@ impl Snapshot {
         let sync = self.mesh.sync;
         format!(
             "links out={} in={} max={} attaching={} bound={} retired={} | ads={} bitchat={} | peers={} direct={} secured={} | \
-             rx={}(+{}) tx={}(+{}) relayed={} no_link={} spooled={} | drops {} | sync asked={} answered={} sent={} limited={} \
+             rx={}(+{}) tx={}(+{}) relayed={} no_link={} spooled={} dropped={} | drops {} | sync asked={} answered={} sent={} limited={} \
              | relays {} | courier={} outbox={}",
             self.radio.outbound(),
             self.radio.inbound(),
@@ -179,6 +179,7 @@ impl Snapshot {
             self.mesh.relayed,
             self.sent.no_link,
             self.sent.spooled,
+            self.sent.spool_dropped,
             MeshStats::line(&self.mesh.drops),
             sync.asked,
             sync.answered,

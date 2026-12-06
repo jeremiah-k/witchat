@@ -120,10 +120,12 @@ commands are still classified but may return `no_radio`.
 
 ## Sends
 
-BlueZ notification writers use `in:bluez:<acquisition-address>` identifiers.
-They may serve multiple phones; a successful local write to such a socket does
-not identify an exclusive recipient. Incoming writes retain the separate
-`in:<address>` ingress identity.
+BlueZ ingress has two forms. A write that matches a live notification
+writer is attributed to that writer as `in:bluez:<acquisition-address>`;
+such a socket may serve multiple phones, and a successful local write to
+it does not identify an exclusive recipient. A write that arrives without
+a matching live writer carries the plain `in:<address>` form — the
+acquisition address alone — for that delivery.
 
 Request on stdin:
 
@@ -141,7 +143,7 @@ original request active. A send that entered the lane carries its message
 | --- | --- |
 | `queued` | admitted to the outbound lane; nothing proved yet |
 | `sent_local` | every frame completed a local write or notify on at least one common link generation; `links` gives the link IDs |
-| `partial` | some frames completed or may have been written, with no common link generation confirmed for all of them; `links_per_frame` shows confirmed local handoffs, and `uncertain` distinguishes frames whose write was left in flight from frames every writer refused |
+| `partial` | some frames completed or may have been written, with no common link generation confirmed for all of them; `links_per_frame` lists confirmed local handoffs only, and `uncertain` is a send-level flag: true when one or more writes were left in flight, it does not identify which frames |
 | `uncertain` | shutdown or writer failure prevented a terminal BLE result |
 | `no_link` | no link writer took any frame |
 | `no_radio` | no radio attached at all |

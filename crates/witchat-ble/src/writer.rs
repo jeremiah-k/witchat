@@ -202,8 +202,11 @@ pub(crate) async fn run_link<G: NativeGatt>(
     // The loop settled every frame it dequeued; frames still queued never
     // reached a native call, so refusing them is evidence, not a guess: a
     // tracked sender learns the frame was never offered to the radio.
+    // Enqueue always deposits fully sent frames, so a non-blocking drain
+    // sees every one and cannot delay the native disconnect behind an
+    // outstanding channel reservation.
     rx.close();
-    while let Some(frame) = rx.recv().await {
+    while let Ok(frame) = rx.try_recv() {
         frame.refuse();
     }
     drop(rx);

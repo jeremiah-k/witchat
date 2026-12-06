@@ -71,6 +71,25 @@ impl RelaySpool {
                 self.held[index].report = report;
                 return (false, 0);
             }
+            // The replacement carries the earlier admission. Removing the
+            // fitting copy first can leave the budget over its limit with
+            // nothing older to evict, so a replacement retaining more bytes
+            // evicts itself and neither copy survives. Decide before
+            // removing: when the front of the queue cannot absorb the
+            // difference, keep the fitting copy under the earlier admission.
+            let front = self.held.iter().take(self.held.partition_point(|held| held.at <= now));
+            let front_bytes: usize = front.map(|held| held.packet.retained_payload_bytes()).sum();
+            let bytes_after = self.bytes - self.held[index].packet.retained_payload_bytes() + charge;
+            if bytes_after > BYTE_BUDGET && front_bytes < bytes_after - BYTE_BUDGET {
+                let merged = &mut self.held[index];
+                merged.at = now;
+                merged.ingress = ingress;
+                merged.report = report;
+                let entry = self.held.remove(index).expect("held index exists");
+                let sorted = self.held.partition_point(|held| held.at <= entry.at);
+                self.held.insert(sorted, entry);
+                return (false, 0);
+            }
             // Preserve the earlier admission and its ingress, not a newer duplicate.
             let replaced = self.held.remove(index).expect("held index exists");
             self.keys.remove(&replaced.key);
@@ -269,6 +288,68 @@ mod tests {
         spool.hold(&packet(10), "p".into(), "same".into(), t0 + Duration::from_secs(9), None);
         spool.hold(&packet(10), "p".into(), "same".into(), t0, None);
         assert!(spool.drain(t0 + Duration::from_secs(65)).is_empty());
+    }
+
+    #[test]
+    fn a_larger_older_duplicate_keeps_the_fitting_copy_when_replacing_would_evict_itself() {
+        let t0 = Instant::now();
+        let mut spool = RelaySpool::default();
+        let marker = |link: &str| Some(crate::outbound::RelayIngress::for_test(link));
+        // Full by bytes: 10 + BUDGET/2 + (BUDGET/2 - 10).
+        spool.hold_reported(
+            &packet(10),
+            "p".into(),
+            "a".into(),
+            t0 + Duration::from_secs(9),
+            marker("in:first"),
+            false,
+        );
+        spool.hold(&packet(BYTE_BUDGET / 2), "p".into(), "b".into(), t0 + Duration::from_secs(9), None);
+        spool.hold(&packet(BYTE_BUDGET / 2 - 10), "p".into(), "c".into(), t0 + Duration::from_secs(9), None);
+        assert_eq!(spool.bytes(), BYTE_BUDGET);
+        // An older duplicate of "a" retains ~64 KiB: removing the 10-byte
+        // entry first would leave the budget over its limit with nothing
+        // older to evict, so the replacement would evict itself.
+        let heavy = compressed_packet(1024, 64 * 1024);
+        let (retained, evicted) = spool.hold_reported(&heavy, "p".into(), "a".into(), t0, marker("in:retry"), true);
+        assert!(!retained);
+        assert_eq!(evicted, 0);
+        assert_eq!(spool.len(), 3, "the fitting copy survives");
+        assert_eq!(spool.bytes(), BYTE_BUDGET, "the larger charge is not taken");
+        let drained = spool.drain_reported(t0 + Duration::from_secs(10)).0;
+        assert_eq!(drained.len(), 3);
+        let (merged, at, ingress, report) =
+            drained.into_iter().find(|(_, at, _, _)| *at == t0).expect("earlier admission kept");
+        assert_eq!(at, t0);
+        assert_eq!(merged.payload.len(), 10, "the fitting payload stays");
+        assert!(ingress.is_some_and(|i| i.link() == "in:retry"), "the retry's ingress is kept");
+        assert!(report, "the combined report flag is merged in");
+        // Again without draining: the merged entry carries the combined
+        // report flag, so its earlier expiry at t0 + WINDOW reports once,
+        // and the two t0 + 9 entries report when they expire later.
+        let mut spool = RelaySpool::default();
+        spool.hold_reported(
+            &packet(10),
+            "p".into(),
+            "a".into(),
+            t0 + Duration::from_secs(9),
+            marker("in:first"),
+            false,
+        );
+        spool.hold_reported(&packet(BYTE_BUDGET / 2), "p".into(), "b".into(), t0 + Duration::from_secs(9), None, true);
+        spool.hold_reported(
+            &packet(BYTE_BUDGET / 2 - 10),
+            "p".into(),
+            "c".into(),
+            t0 + Duration::from_secs(9),
+            None,
+            true,
+        );
+        spool.hold_reported(&heavy, "p".into(), "a".into(), t0, marker("in:retry"), true);
+        assert_eq!(spool.len(), 3);
+        assert_eq!(spool.prune(t0 + WINDOW + Duration::from_secs(1)), 1);
+        assert_eq!(spool.prune(t0 + WINDOW + Duration::from_secs(10)), 2);
+        assert_eq!(spool.prune(t0 + WINDOW + Duration::from_secs(11)), 0);
     }
 
     #[test]

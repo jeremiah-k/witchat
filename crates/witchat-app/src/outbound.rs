@@ -97,6 +97,18 @@ pub(crate) struct RelayIngress {
     peer: Option<String>,
 }
 
+impl RelayIngress {
+    #[cfg(test)]
+    pub(crate) fn for_test(link: &str) -> Self {
+        Self { link: link.into(), generation: Some(1), peer: None }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn link(&self) -> &str {
+        &self.link
+    }
+}
+
 impl Routing {
     fn plan(&mut self, packet: &Packet, targets: Option<&[LinkTarget]>, excluded: &[String]) -> Plan {
         let links = self.links.lock().unwrap_or_else(|poisoned| poisoned.into_inner());

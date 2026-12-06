@@ -245,6 +245,10 @@ impl MeshRouter {
             self.assembler.gc(crate::gossip::FRAGMENT_LIFETIME);
             match Fragment::decode(&packet.payload) {
                 Some(frag) => {
+                    if frag.total == 0 || frag.index >= frag.total {
+                        self.drop_packet("fragment metadata invalid");
+                        return out;
+                    }
                     let stream = (packet.sender_id, frag.id);
                     if self.completed_streams.contains(&stream) {
                         return out;

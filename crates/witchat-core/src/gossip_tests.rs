@@ -237,6 +237,36 @@ fn rejected_reconstruction_does_not_reserve_the_stream() {
 }
 
 #[test]
+fn an_unusable_fragment_piece_is_dropped_and_counted_at_ingest() {
+    let mut receiver = MeshRouter::new(Identity::generate("receiver"));
+    let sender = MeshRouter::new(Identity::generate("sender"));
+    let piece = |index: u16, total: u16| {
+        let fragment =
+            Fragment { id: [9; 8], index, total, original_type: MessageType::Message as u8, data: b"payload".to_vec() };
+        Packet::new(MessageType::Fragment as u8, sender.identity.sender_id(), fragment.encode())
+    };
+    let out = receiver.ingest_packet(piece(0, 0));
+    assert!(out.relay.is_none() && out.events.is_empty());
+    assert_eq!(
+        receiver.stats().drops.get("fragment metadata invalid"),
+        Some(&1),
+        "a piece with total == 0 takes the drop accounting"
+    );
+    let out = receiver.ingest_packet(piece(3, 2));
+    assert!(out.relay.is_none() && out.events.is_empty());
+    assert_eq!(
+        receiver.stats().drops.get("fragment metadata invalid"),
+        Some(&2),
+        "an index past the total takes the drop accounting"
+    );
+    assert_eq!(receiver.sync_stats().held_fragments, 0, "no unusable piece occupies cache capacity");
+    // A valid partial piece stays eligible for repair.
+    let _ = receiver.ingest_packet(piece(0, 2));
+    assert_eq!(receiver.sync_stats().held_fragments, 1);
+    assert!(!receiver.stats().drops.contains_key("fragment undecodable"));
+}
+
+#[test]
 fn holds_broadcast_fragments_within_budget() {
     let mut holder = MeshRouter::new(Identity::generate("holder"));
     let alice = MeshRouter::new(Identity::generate("alice"));

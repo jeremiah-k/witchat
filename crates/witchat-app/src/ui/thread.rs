@@ -145,7 +145,13 @@ impl App {
     fn status_spans(&self, line: &witchat_core::ChatLine) -> Vec<Span<'static, Message>> {
         let mut spans = Vec::new();
         let sending = if line.is_self { self.inbox.sending(&line.id) } else { None };
-        if let Some(uncertain) = self.inbox.transfer_failed(&line.id).filter(|_| line.is_self) {
+        let received = line.is_self
+            && line.is_private
+            && matches!(self.inbox.delivery(&line.id), Some(Delivery::Delivered | Delivery::Read));
+        if received {
+            // A positive receipt outranks an uncertain handoff: the file
+            // reached the recipient, whatever the native handoff reported.
+        } else if let Some(uncertain) = self.inbox.transfer_failed(&line.id).filter(|_| line.is_self) {
             let mark = if uncertain { " ! handoff unconfirmed" } else { " ! no handoff" };
             spans.push(span(mark).color(theme::ALERT).size(11));
         } else if let Some(percent) = sending.filter(|p| *p < 100) {

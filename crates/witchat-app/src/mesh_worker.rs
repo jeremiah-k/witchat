@@ -636,10 +636,16 @@ async fn mesh_loop(
     let mut ble_rx = central.as_ref().map(|c| c.subscribe());
     let mut diag = crate::diag::DiagState::default();
     if central.is_some() {
-        let held = crate::ble_held::still_held().await;
+        let (held, incomplete) = crate::ble_held::still_held().await;
         if !held.is_empty() {
-            tracing::warn!(phones = held.len(), "Windows still holds connections from the last run; offering a reset");
+            tracing::warn!(
+                phones = held.len(),
+                "Bluetooth still holds connections from the last run; offering a reset"
+            );
             send(&evt_tx, UiEvent::NeedsReset(crate::ble_held::HINT.into()));
+        } else if incomplete {
+            tracing::warn!("previous Bluetooth census is incomplete; offering a reset");
+            send(&evt_tx, UiEvent::NeedsReset(crate::ble_held::INCOMPLETE_HINT.into()));
         }
     }
     if let Some(c) = &central {

@@ -1,7 +1,6 @@
-//! Phones Windows still held connected when witchat last quit. Those
-//! leftover connections keep phones from reconnecting properly, so the next
-//! start checks them before advertising and offers "reset Bluetooth" at once
-//! instead of after attach timeouts.
+//! Bluetooth recovery evidence from the last desktop run. Recorded phones
+//! are queried before advertising; an incomplete address census also offers
+//! a reset, even when no phone address could be recorded.
 
 use std::fs;
 use std::io::Write;
@@ -11,6 +10,9 @@ const FILE: &str = "ble-held.txt";
 
 pub const HINT: &str = "Bluetooth on this PC still holds a connection from the last witchat, so phones may not \
                         reconnect properly. Press \"reset Bluetooth\" to turn it off and on and restart witchat.";
+
+pub const INCOMPLETE_HINT: &str = "The last witchat Bluetooth census was incomplete. Connections may still be held. \
+                                   Press \"reset Bluetooth\" to clear that uncertainty and restart witchat.";
 
 fn path() -> Option<PathBuf> {
     crate::app_dirs::data_local_dir().map(|d| d.join(FILE))
@@ -23,6 +25,25 @@ fn path() -> Option<PathBuf> {
 /// connection — clears it with the record.
 fn damaged_archive_path(path: &Path) -> PathBuf {
     path.with_extension("damaged")
+}
+
+/// An incomplete census leaves evidence even without a named candidate.
+fn incomplete_path(path: &Path) -> PathBuf {
+    path.with_extension("incomplete")
+}
+
+fn mark_incomplete(path: &Path) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    match fs::OpenOptions::new().write(true).create_new(true).open(incomplete_path(path)) {
+        Ok(mut file) => {
+            file.write_all(b"Bluetooth address census incomplete\n")?;
+            file.sync_all()
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(err) => Err(err),
+    }
 }
 
 /// Remember the phones still held at exit; an empty list clears the file.
@@ -41,9 +62,11 @@ fn save_at(path: &Path, phones: &[String]) {
     if phones.is_empty() {
         // Nothing else clears the archive: a complete census of the readable
         // record says nothing about the line the damage hid.
-        if let Err(err) = fs::remove_file(damaged_archive_path(path)) {
-            if err.kind() != std::io::ErrorKind::NotFound {
-                tracing::warn!(%err, "could not clear the archived damaged record");
+        for marker in [damaged_archive_path(path), incomplete_path(path)] {
+            if let Err(err) = fs::remove_file(marker) {
+                if err.kind() != std::io::ErrorKind::NotFound {
+                    tracing::warn!(%err, "could not clear Bluetooth census evidence");
+                }
             }
         }
     }
@@ -77,11 +100,11 @@ fn save_to(path: &Path, phones: &[String]) -> std::io::Result<()> {
 pub async fn shutdown(central: &witchat_ble::BleCentral) -> witchat_ble::ShutdownReport {
     let Some(path) = path() else { return central.shutdown(Vec::new()).await };
     match load_candidates(&path) {
-        Ok((phones, damaged)) => {
+        Ok((phones, incomplete)) => {
             let mut report = central.shutdown(phones).await;
-            // A damaged record hid some of its lines from this census, so
-            // the OS state is not fully known and the record stays.
-            if damaged {
+            // An older census hid addresses from this one, so even a
+            // successful query of every named peer cannot establish completeness.
+            if incomplete {
                 report.os_held_links_known = false;
             }
             report
@@ -116,6 +139,10 @@ fn save_report_to(path: &Path, report: &witchat_ble::ShutdownReport) -> std::io:
     let conclusive = !report.os_held_links.is_empty()
         || !report.os_disconnected_links.is_empty()
         || !report.os_unknown_links.is_empty();
+    // The global completeness flag also covers peers that could not be
+    // named. A later query of the recorded addresses cannot resolve them.
+    // Only a confirmed radio cycle clears this evidence.
+    mark_incomplete(path)?;
     let mut phones = match load_record(path) {
         Ok((phones, truncated)) => {
             if truncated {
@@ -237,11 +264,12 @@ fn load_record(path: &Path) -> std::io::Result<(Vec<String>, bool)> {
 }
 
 /// The saved peers worth an OS query, plus whether any record hid lines from
-/// the census: a damaged record contributes its readable addresses, and a
-/// replaced damaged record keeps its fixed-name archive, so its hidden line
-/// keeps every later census incomplete until a radio cycle clears it.
+/// the census. A damaged record contributes its readable addresses; its
+/// archive or an unnamed-census marker keeps later censuses incomplete
+/// until a radio cycle clears the evidence.
 fn load_candidates(path: &Path) -> std::io::Result<(Vec<String>, bool)> {
-    let archived = damaged_archive_path(path).try_exists().unwrap_or(true);
+    let archived =
+        damaged_archive_path(path).try_exists().unwrap_or(true) || incomplete_path(path).try_exists().unwrap_or(true);
     let bytes = match fs::read(path) {
         Ok(bytes) => bytes,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok((Vec::new(), archived)),
@@ -256,22 +284,24 @@ fn load_candidates(path: &Path) -> std::io::Result<(Vec<String>, bool)> {
     }
 }
 
-/// The recorded phones Windows still reports connected right now. Unknown
-/// observations stay recorded until a later census or successful radio cycle.
-pub async fn still_held() -> Vec<String> {
-    let Some(path) = path() else { return Vec::new() };
-    let (phones, damaged) = match load_candidates(&path) {
+/// Confirmed held phones, and whether the previous census or a new query
+/// left uncertainty. Unknown observations remain recorded until resolved.
+pub async fn still_held() -> (Vec<String>, bool) {
+    let Some(path) = path() else { return (Vec::new(), false) };
+    let (phones, incomplete) = match load_candidates(&path) {
         Ok(candidates) => candidates,
         Err(err) => {
             tracing::warn!(%err, "could not read recorded Bluetooth connections");
-            return Vec::new();
+            return (Vec::new(), true);
         }
     };
     if phones.is_empty() {
-        return phones;
+        return (phones, incomplete);
     }
     tokio::task::spawn_blocking(move || {
         let mut held = Vec::new();
+        let preserve_record = load_record(&path).map_or(true, |(_, truncated)| truncated);
+        let mut incomplete = incomplete;
         let mut retained = Vec::new();
         let original_count = phones.len();
         for phone in phones {
@@ -281,25 +311,51 @@ pub async fn still_held() -> Vec<String> {
                     retained.push(phone);
                 }
                 Some(false) => {}
-                None => retained.push(phone),
+                None => {
+                    incomplete = true;
+                    retained.push(phone);
+                }
             }
         }
         // A damaged record keeps its bytes: the readable subset was probed,
         // but the damaged line is still unconfirmed evidence.
-        if !damaged && retained.len() != original_count {
+        if !preserve_record && retained.len() != original_count {
             if let Err(err) = save_to(&path, &retained) {
                 tracing::warn!(%err, "could not update recorded Bluetooth connections");
             }
         }
-        held
+        (held, incomplete)
     })
     .await
-    .unwrap_or_default()
+    .unwrap_or_else(|_| (Vec::new(), true))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_unnamed_incomplete_census_survives_until_radio_reset() {
+        let dir = std::env::temp_dir().join(format!("witchat-ble-held-{}", uuid::Uuid::new_v4()));
+        let path = dir.join(FILE);
+        let mut report = witchat_ble::ShutdownReport {
+            radio_released: false,
+            os_held_links: Vec::new(),
+            os_disconnected_links: Vec::new(),
+            os_unknown_links: Vec::new(),
+            os_held_links_known: false,
+        };
+        save_report_to(&path, &report).unwrap();
+        assert!(incomplete_path(&path).exists());
+        assert_eq!(load_candidates(&path).unwrap(), (Vec::new(), true));
+        report.os_held_links_known = true;
+        report.radio_released = true;
+        save_report_to(&path, &report).unwrap();
+        assert_eq!(load_candidates(&path).unwrap(), (Vec::new(), true));
+        save_at(&path, &[]);
+        assert_eq!(load_candidates(&path).unwrap(), (Vec::new(), false));
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn a_damaged_record_offers_its_readable_addresses_to_the_os_census() {
@@ -351,7 +407,11 @@ mod tests {
             os_held_links_known: false,
         };
         save_report_to(&path, &report).unwrap();
-        assert_eq!(load_record(&path).unwrap().0, ["AA:BB:CC:DD:EE:FF"]);
+        assert_eq!(load_candidates(&path).unwrap(), (vec!["AA:BB:CC:DD:EE:FF".into()], true));
+        let mut report = report;
+        report.os_disconnected_links.push("AA:BB:CC:DD:EE:FF".into());
+        save_report_to(&path, &report).unwrap();
+        assert_eq!(load_candidates(&path).unwrap(), (Vec::new(), true));
         fs::remove_dir_all(&dir).unwrap();
     }
 

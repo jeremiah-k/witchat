@@ -59,11 +59,35 @@ pub fn packet_capacity_for_fragments(wire_len: usize) -> usize {
     BROADCAST_FRAGMENT_OVERHEAD + wire_len.div_ceil(MAX_FRAGMENTS)
 }
 
+/// One fragment's payload budget: the fragment packet's wire cap minus the
+/// 13 fragment bytes (`id`, `index`, `total`, `original_type`).
+fn max_fragment_payload() -> usize {
+    payload_limits::max_payload_bytes(MessageType::Fragment as u8) - FRAGMENT_METADATA_BYTES
+}
+
+/// Largest encoded packet that still splits into `MAX_FRAGMENTS` wire
+/// fragments (one piece each of the full payload budget). Producers refuse
+/// a packet above this: no receiver represents it.
+pub fn max_split_wire_bytes() -> usize {
+    MAX_FRAGMENTS * max_fragment_payload()
+}
+
+/// Whether `full_len` encoded bytes split into at most `MAX_FRAGMENTS`
+/// pieces of `chunk_size` (`None` is [`DEFAULT_FRAGMENT_SIZE`]). The chunk
+/// is clamped to one fragment's payload budget exactly as `split_packet`
+/// clamps it, so this is the splitter's refusal rule stated up front.
+pub fn fits_fragment_budget(full_len: usize, chunk_size: Option<usize>) -> bool {
+    let chunk = chunk_size.unwrap_or(DEFAULT_FRAGMENT_SIZE).max(1).min(max_fragment_payload());
+    full_len.div_ceil(chunk) <= MAX_FRAGMENTS
+}
+
 /// Chunk size so each fragment fits one write of `link_limit` bytes, as iOS
 /// `fragmentChunkSize(forLinkLimit:)`, but never more than `MAX_FRAGMENTS`
-/// pieces. Where fitting all fragments is impossible, keep the fragment
-/// count bounded. Stream writers can use long writes; packet writers refuse
-/// a frame that exceeds their capacity.
+/// pieces. The chunk is a fragment payload budget per piece: it never
+/// exceeds one fragment's wire cap minus the fragment metadata, and where
+/// fitting all fragments is impossible, it grows to keep the piece count at
+/// `MAX_FRAGMENTS`. Stream writers can use long writes; packet writers
+/// refuse a frame that exceeds their capacity.
 pub fn chunk_for_link(link_limit: Option<usize>, packet_len: usize, directed: bool) -> usize {
     let overhead = BROADCAST_FRAGMENT_OVERHEAD + usize::from(directed) * RECIPIENT_ID_SIZE;
     let fit = link_limit.map_or(DEFAULT_FRAGMENT_SIZE, |l| l.saturating_sub(overhead));
@@ -78,10 +102,10 @@ pub fn split_packet(packet: &Packet, chunk_size: Option<usize>) -> Option<Vec<Pa
     if full.len() <= chunk {
         return Some(vec![packet.clone()]);
     }
-    let chunk = chunk.min(payload_limits::max_payload_bytes(MessageType::Fragment as u8) - FRAGMENT_METADATA_BYTES);
-    if full.len().div_ceil(chunk) > MAX_FRAGMENTS {
+    if !fits_fragment_budget(full.len(), chunk_size) {
         return None;
     }
+    let chunk = chunk.min(max_fragment_payload());
     let chunks: Vec<&[u8]> = full.chunks(chunk).collect();
     let total = chunks.len() as u16;
     // Random per packet, as in iOS: two fragmented packets from one sender
@@ -390,6 +414,31 @@ mod tests {
         assert!(split_packet(&packet, Some(1)).is_none());
         let pieces = split_packet(&packet, Some(size.div_ceil(MAX_FRAGMENTS))).unwrap();
         assert!(pieces.len() <= MAX_FRAGMENTS);
+    }
+
+    #[test]
+    fn split_boundary_is_the_fragment_ceiling_times_one_fragment_payload() {
+        // Pseudo-random body, so the encoder keeps it uncompressed and the
+        // wire length is the payload plus the bare v2 envelope.
+        let body = |len: usize| -> Packet {
+            let mut packet = Packet::new(
+                MessageType::Message as u8,
+                [1; 8],
+                (0..len).map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8).collect(),
+            );
+            packet.version = 2;
+            packet
+        };
+        let envelope = body(0).encode(false).unwrap().len();
+        let largest = max_split_wire_bytes();
+        assert_eq!(largest, MAX_FRAGMENTS * (payload_limits::max_payload_bytes(MessageType::Fragment as u8) - 13));
+        let biggest = body(largest - envelope);
+        assert_eq!(biggest.encode(false).unwrap().len(), largest);
+        let chunk = max_fragment_payload();
+        assert_eq!(split_packet(&biggest, Some(chunk)).unwrap().len(), MAX_FRAGMENTS);
+        let over = body(largest - envelope + 1);
+        assert_eq!(over.encode(false).unwrap().len(), largest + 1);
+        assert!(split_packet(&over, Some(chunk)).is_none());
     }
 
     #[test]

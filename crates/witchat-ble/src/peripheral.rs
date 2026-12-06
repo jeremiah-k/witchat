@@ -774,14 +774,7 @@ mod server {
             if *closed {
                 return Ok(());
             }
-            if !ctx.refresh_ready.load(Ordering::Acquire) || *ctx.stopping.borrow() || ctx.write_fence.is_closed() {
-                // This callback may be the only observation of a phone that
-                // unsubscribes as advertising stops. It must not start a writer.
-                let snapshot = subscriber_snapshot(characteristic);
-                record_subscribers(&mut ctx.observed_addresses.blocking_lock(), &snapshot);
-                return snapshot.map(|_| ());
-            }
-            let result = sync_subscribers(characteristic, &ctx);
+            let result = sync_subscribers(characteristic, &ctx).map(|_| ());
             if result.is_err() {
                 ctx.refresh_needed.store(true, Ordering::Release);
             }
@@ -851,14 +844,31 @@ mod server {
         }
     }
 
-    fn sync_subscribers(characteristic: &GattLocalCharacteristic, ctx: &Arc<Ctx>) -> windows::core::Result<()> {
-        let Some(_permit) = ctx.write_fence.enter() else { return Ok(()) };
-        let _refresh = ctx.subscriber_refresh.lock().unwrap_or_else(|p| p.into_inner());
-        if *ctx.stopping.borrow() || ctx.write_fence.is_closed() || !ctx.refresh_ready.load(Ordering::Acquire) {
-            return Ok(());
-        }
+    /// What one subscriber reconciliation pass did.
+    enum Reconciliation {
+        /// The snapshot diffed into links; new writers may have been
+        /// published.
+        Reconciled,
+        /// Reconciliation declined: the fence refused it, or the radio is
+        /// stopping. The subscriber snapshot was still recorded, so a
+        /// subscriber that was present here and gone by the shutdown
+        /// snapshots still reaches the census.
+        ObservedOnly,
+    }
+
+    fn sync_subscribers(
+        characteristic: &GattLocalCharacteristic,
+        ctx: &Arc<Ctx>,
+    ) -> windows::core::Result<Reconciliation> {
         let snapshot = subscriber_snapshot(characteristic);
         record_subscribers(&mut ctx.observed_addresses.blocking_lock(), &snapshot);
+        let Some(_permit) = ctx.write_fence.enter() else {
+            return snapshot.map(|_| Reconciliation::ObservedOnly);
+        };
+        let _refresh = ctx.subscriber_refresh.lock().unwrap_or_else(|p| p.into_inner());
+        if *ctx.stopping.borrow() || ctx.write_fence.is_closed() || !ctx.refresh_ready.load(Ordering::Acquire) {
+            return snapshot.map(|_| Reconciliation::ObservedOnly);
+        }
         let (current, complete) = snapshot?;
         if !complete {
             // The refresh already cleared refresh_needed. A subscriber the
@@ -868,7 +878,7 @@ mod server {
         }
         let mut links = ctx.links.blocking_lock();
         if *ctx.stopping.borrow() || ctx.write_fence.is_closed() {
-            return Ok(());
+            return Ok(Reconciliation::ObservedOnly);
         }
         let mut sessions = ctx.subscriber_sessions.lock().unwrap_or_else(|p| p.into_inner());
         let mut failed = ctx.failed_notifiers.lock().unwrap_or_else(|p| p.into_inner());
@@ -931,7 +941,7 @@ mod server {
                 let _ = ctx.events.send(BleEvent::BindAnnounce { link, data: announce.data });
             }
         }
-        Ok(())
+        Ok(Reconciliation::Reconciled)
     }
 
     /// One thread per subscribed phone: WinRT notify calls block, and a slow

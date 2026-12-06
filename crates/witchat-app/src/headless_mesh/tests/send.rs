@@ -401,6 +401,7 @@ async fn every_send_result_state_carries_its_documented_field_set() {
     let (evt_tx, mut evt_rx) = ProtocolOutput::for_test();
     let task = tokio::spawn(run_node(
         Identity::generate("headless-node"),
+        false,
         RadioStartup { ready: true, ..RadioStartup::default() },
         None::<Arc<FakeRadio>>,
         None,

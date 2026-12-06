@@ -861,12 +861,27 @@ impl BleCentral {
             // attach gate. Other phones can attach while it disconnects.
             let inflight = self.inflight.clone();
             let failed = self.shutdown_cleanup_failed.clone();
+            let links = self.links.clone();
+            let fence = self.write_fence.clone();
             let cleanup_id = id.clone();
             let unknown = self.native_operation_unknown.clone();
             let unsettled = self.unsettled_addresses.clone();
             failed.lock().await.observe(&id);
             tokio::spawn(async move {
-                let result = tokio::time::timeout(NATIVE_DISCONNECT, peripheral.disconnect()).await;
+                // A phone subscribed to our server owns the same connection;
+                // BlueZ's Device1.Disconnect would end its inbound session
+                // with ours. Shutdown keeps the full disconnect, since the
+                // whole link table is being released.
+                let owned_by_inbound = !fence.is_closed() && {
+                    let links = links.lock().await;
+                    inbound_link_owns(&links, &cleanup_id)
+                };
+                let result = if owned_by_inbound {
+                    info!(id = %cleanup_id, "inbound link owns the device; leaving the connection to it");
+                    Ok(Ok(()))
+                } else {
+                    tokio::time::timeout(NATIVE_DISCONNECT, peripheral.disconnect()).await
+                };
                 match result {
                     Ok(Ok(())) => {
                         failed.lock().await.forget(&cleanup_id);
@@ -1817,6 +1832,26 @@ async fn bounded_scan_start<E: ToString>(
     }
 }
 
+/// Whether a live inbound link already owns this device's connection: a
+/// phone subscribed to our server on the same adapter and address, whose
+/// session a native disconnect would tear down with ours.
+fn inbound_link_owns(links: &HashMap<String, Link>, id: &str) -> bool {
+    links.iter().any(|(link_id, link)| {
+        link.is_writable()
+            && writer::inbound_address(link_id).is_some_and(|address| same_device_address(id, address))
+            && writer::same_adapter(id, link)
+    })
+}
+
+/// A writer id and an inbound link address name the same device: a writer
+/// id is the bare address on Windows and a BlueZ device path
+/// (`/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF`) on Linux.
+fn same_device_address(writer_id: &str, address: &str) -> bool {
+    let device = writer_id.rsplit('/').next().unwrap_or(writer_id);
+    let id = device.strip_prefix("dev_").map_or(writer_id.to_owned(), |suffix| suffix.replace('_', ":"));
+    id.eq_ignore_ascii_case(address)
+}
+
 /// A session query whose thread outlived its wait keeps the address
 /// reserved exactly while that thread may still be running.
 #[cfg(any(windows, test))]
@@ -1949,6 +1984,55 @@ fn advertisement_matches(props: Option<&btleplug::api::PeripheralProperties>, wa
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A live inbound link owns its device's connection, so a native
+    /// disconnect from the failed-attach cleanup would tear the phone's
+    /// inbound session down with ours.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_live_inbound_link_owns_its_device_but_a_closed_or_foreign_one_does_not() {
+        let (tx, rx) = mpsc::channel(1);
+        let mut link = Link::new(tx, Arc::new(LinkLimit::unknown()));
+        link.inbound_adapter = Some("hci0".into());
+        let mut links = HashMap::from([("in:bluez:AA:BB:CC:DD:EE:FF".to_string(), link)]);
+        let id = "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF";
+        assert!(inbound_link_owns(&links, id));
+        assert!(!inbound_link_owns(&links, "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_00"));
+        assert!(
+            !inbound_link_owns(&links, "/org/bluez/hci1/dev_AA_BB_CC_DD_EE_FF"),
+            "another adapter owns nothing here"
+        );
+        let (tx, rx2) = mpsc::channel(1);
+        drop(rx2);
+        links.insert("in:bluez:AA:BB:CC:DD:EE:00".to_string(), Link::new(tx, Arc::new(LinkLimit::unknown())));
+        assert!(
+            !inbound_link_owns(&links, "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_00"),
+            "a closed inbound link owns nothing"
+        );
+        drop(rx);
+        assert!(!inbound_link_owns(&links, id), "a closed inbound link owns nothing");
+        let (tx, _) = mpsc::channel(1);
+        links.insert("AA:BB:CC:DD:EE:08".to_string(), Link::new(tx, Arc::new(LinkLimit::unknown())));
+        assert!(!inbound_link_owns(&links, "AA:BB:CC:DD:EE:08"), "an outbound link is not an inbound owner");
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn a_live_inbound_link_owns_its_device_but_a_closed_or_foreign_one_does_not() {
+        let (tx, rx) = mpsc::channel(1);
+        let links =
+            HashMap::from([("in:AA:BB:CC:DD:EE:FF".to_string(), Link::new(tx, Arc::new(LinkLimit::unknown())))]);
+        assert!(inbound_link_owns(&links, "AA:BB:CC:DD:EE:FF"));
+        assert!(inbound_link_owns(&links, "aa:bb:cc:dd:ee:ff"), "the address compares case-insensitively");
+        assert!(!inbound_link_owns(&links, "AA:BB:CC:DD:EE:00"));
+        let (tx, _) = mpsc::channel(1);
+        let mut links =
+            HashMap::from([("AA:BB:CC:DD:EE:08".to_string(), Link::new(tx, Arc::new(LinkLimit::unknown())))]);
+        drop(rx);
+        assert!(!inbound_link_owns(&links, "AA:BB:CC:DD:EE:FF"), "a closed inbound link owns nothing");
+        links.insert("AA:BB:CC:DD:EE:08".to_string(), Link::new(mpsc::channel(1).0, Arc::new(LinkLimit::unknown())));
+        assert!(!inbound_link_owns(&links, "AA:BB:CC:DD:EE:08"), "an outbound link is not an inbound owner");
+    }
 
     #[test]
     fn cleanup_overflow_cannot_be_reported_as_confirmed_release() {

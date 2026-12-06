@@ -1,5 +1,28 @@
 use super::*;
 
+/// The exact serialized key set of one `send_result` state, sorted.
+fn field_set(value: &Value) -> Vec<String> {
+    let mut names: Vec<String> = value.as_object().expect("send_result is an object").keys().cloned().collect();
+    names.sort();
+    names
+}
+
+const BASE_FIELDS: [&str; 7] = ["frames", "key", "links", "request_id", "state", "type", "v"];
+const DETAIL_FIELDS: [&str; 8] = ["detail", "frames", "key", "links", "request_id", "state", "type", "v"];
+const PARTIAL_FIELDS: [&str; 10] = [
+    "detail",
+    "frames",
+    "key",
+    "links",
+    "links_per_frame",
+    "request_id",
+    "state",
+    "type",
+    "uncertain",
+    "v",
+];
+
+
 #[tokio::test]
 async fn a_send_reports_queue_admission_then_local_handoff() {
     let mut h = harness(&[LINK_OUT]).await;
@@ -319,4 +342,94 @@ async fn malformed_and_versionless_lines_get_errors() {
     let error = h.wait_for("error").await;
     assert!(error["reason"].as_str().unwrap().contains("unknown type"));
     h.stop().await;
+}
+
+#[tokio::test]
+async fn every_send_result_state_carries_its_documented_field_set() {
+    let mut h = harness(&[LINK_OUT]).await;
+    h.radio.gated();
+    h.wait_for("radio_state").await;
+    // Refusals that never built a packet: the detail names the reason.
+    let big = "x".repeat(MAX_TEXT_BYTES + 1);
+    h.line(&format!(
+        r#"{{"v":1,"type":"send_public","request_id":"big","text":{} }}"#,
+        serde_json::to_string(&big).unwrap()
+    ))
+    .await;
+    let refused = h.wait_for("send_result").await;
+    assert_eq!(refused["state"], "too_large");
+    assert_eq!(refused["key"], Value::Null);
+    assert_eq!(field_set(&refused), DETAIL_FIELDS);
+    h.line(r#"{"v":1,"type":"send_public","request_id":"empty","text":""}"#).await;
+    let refused = h.wait_for("send_result").await;
+    assert_eq!(refused["state"], "invalid");
+    assert_eq!(field_set(&refused), DETAIL_FIELDS);
+    // Admission at capacity: queued first, then the sixteenth slot refuses.
+    for n in 0..MAX_INFLIGHT_SENDS {
+        h.line(&format!(r#"{{"v":1,"type":"send_public","request_id":"g{n}","text":"burst {n}"}}"#)).await;
+    }
+    for n in 0..MAX_INFLIGHT_SENDS {
+        let queued = h.wait_for_matching("send_result", |v| v["state"] == "queued").await;
+        assert_eq!(queued["request_id"], format!("g{n}"));
+        assert_eq!(field_set(&queued), BASE_FIELDS, "queued carries no detail");
+    }
+    h.line(r#"{"v":1,"type":"send_public","request_id":"extra","text":"one too many"}"#).await;
+    let refused = h.wait_for("send_result").await;
+    assert_eq!(refused["state"], "overflow");
+    assert_eq!(field_set(&refused), DETAIL_FIELDS);
+    h.radio.release_broadcasts(1 + MAX_INFLIGHT_SENDS);
+    for _ in 0..MAX_INFLIGHT_SENDS {
+        let done = h.wait_for_matching("send_result", |v| v["state"] == "sent_local").await;
+        assert_eq!(field_set(&done), BASE_FIELDS, "sent_local carries no detail");
+    }
+    // A terminal radio outcome carries the frame count; `links` is empty
+    // when no link carried the whole send.
+    h.radio.set_default_links(&[]);
+    h.radio.release_broadcasts(1);
+    h.line(r#"{"v":1,"type":"send_public","request_id":"quiet","text":"nobody there"}"#).await;
+    h.wait_for_matching("send_result", |v| v["request_id"] == "quiet" && v["state"] == "queued").await;
+    let done = h.wait_for_matching("send_result", |v| v["request_id"] == "quiet" && v["state"] != "queued").await;
+    assert_eq!(done["state"], "no_link");
+    assert_eq!(done["links"], json!([]));
+    assert_eq!(field_set(&done), DETAIL_FIELDS);
+    h.radio.set_default_links(&[LINK_OUT]);
+    h.radio.release_broadcasts(1);
+    h.radio.script_receipts(&[vec![false]]);
+    h.line(r#"{"v":1,"type":"send_public","request_id":"maybe","text":"in flight"}"#).await;
+    let done = h.wait_for_matching("send_result", |v| v["state"] == "partial").await;
+    assert_eq!(field_set(&done), PARTIAL_FIELDS);
+    // A send still in flight at shutdown settles uncertain.
+    h.line(r#"{"v":1,"type":"send_public","request_id":"lost","text":"write outcome"}"#).await;
+    h.wait_for_matching("send_result", |v| v["request_id"] == "lost" && v["state"] == "queued").await;
+    h.line(r#"{"v":1,"type":"shutdown"}"#).await;
+    let done = h.wait_for_matching("send_result", |v| v["request_id"] == "lost" && v["state"] != "queued").await;
+    assert_eq!(done["state"], "uncertain");
+    assert_eq!(field_set(&done), DETAIL_FIELDS);
+    h.wait_for("goodbye").await;
+    h.finish().await;
+    // Without a radio the refusal names it, with the same field set.
+    let (cmd_tx, cmd_rx) = mpsc::channel(32);
+    let (evt_tx, mut evt_rx) = ProtocolOutput::for_test();
+    let task = tokio::spawn(run_node(
+        Identity::generate("headless-node"),
+        RadioStartup { ready: true, ..RadioStartup::default() },
+        None::<Arc<FakeRadio>>,
+        None,
+        cmd_rx,
+        evt_tx,
+    ));
+    cmd_tx.send(CommandLine::Text(r#"{"v":1,"type":"send_public","request_id":"dark","text":"no radio"}"#.into())).await.unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let dark = loop {
+        let line = tokio::time::timeout_at(deadline, evt_rx.recv()).await.unwrap().unwrap();
+        let value: Value = serde_json::from_str(&line).unwrap();
+        if value["type"] == "send_result" {
+            break value;
+        }
+    };
+    assert_eq!(dark["state"], "no_radio");
+    assert_eq!(dark["key"], Value::Null);
+    assert_eq!(field_set(&dark), DETAIL_FIELDS);
+    drop(cmd_tx);
+    tokio::time::timeout(STOP_WAIT + Duration::from_secs(2), task).await.unwrap().unwrap();
 }

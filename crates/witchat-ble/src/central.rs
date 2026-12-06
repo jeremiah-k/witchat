@@ -85,6 +85,10 @@ pub(crate) const SHUTDOWN_DISCONNECT: Duration = Duration::from_secs(2);
 /// the query itself registered past it.
 #[cfg(windows)]
 const SESSION_QUERY_BOUND: Duration = Duration::from_secs(5);
+/// Longest one wait on a Windows peripheral startup task; the task stays
+/// registered past it and the error names the unsettled startup.
+#[cfg(windows)]
+pub(crate) const PERIPHERAL_STARTUP_BOUND: Duration = SHUTDOWN_DISCONNECT;
 #[cfg(target_os = "linux")]
 pub(crate) const NATIVE_DISCONNECT: Duration = Duration::from_secs(4);
 #[cfg(not(target_os = "linux"))]
@@ -1334,15 +1338,28 @@ impl BleCentral {
         })
         .await
         .unwrap_or(false);
+        // The gate is held by a start that may be waiting on a stalled
+        // native startup. Acquiring it is bounded: when it cannot be
+        // acquired, the shutdown proceeds with the startup unsettled and
+        // the report stays conservative.
         #[cfg(any(windows, target_os = "linux"))]
-        let _startup = self.peripheral_gate.lock().await;
-        #[cfg(windows)]
-        let startup_settled = match self.finish_windows_startup().await {
-            Ok(()) => true,
-            Err(err) => {
-                warn!(%err, "could not confirm Windows peripheral startup settled");
-                false
+        let startup_gate = match tokio::time::timeout(SHUTDOWN_DISCONNECT, self.peripheral_gate.lock()).await {
+            Ok(gate) => Some(gate),
+            Err(_) => {
+                warn!("peripheral startup still holds its gate; the shutdown report stays conservative");
+                None
             }
+        };
+        #[cfg(windows)]
+        let startup_settled = match startup_gate.as_ref() {
+            Some(_) => match self.finish_windows_startup().await {
+                Ok(()) => true,
+                Err(err) => {
+                    warn!(%err, "could not confirm Windows peripheral startup settled");
+                    false
+                }
+            },
+            None => false,
         };
         let mut observed_ids = observed_ids;
         #[cfg(any(windows, target_os = "linux"))]
@@ -1501,6 +1518,10 @@ impl BleCentral {
             && !cleanup_incomplete;
         let held_known = held_known && disconnected;
         let released = scan_stopped && peripheral_released && disconnected && native_settled;
+        // A startup that still holds its gate may install or hold a server
+        // after this report, so an unacquired gate is never a release.
+        #[cfg(any(windows, target_os = "linux"))]
+        let released = released && startup_gate.is_some();
         info!(
             advertised,
             links,

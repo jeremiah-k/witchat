@@ -100,7 +100,11 @@ Incoming write prefixes expire after inactivity or an observed
 disconnect. BlueZ does not supply a connection generation with these
 callbacks. A same-address reconnect can race disconnect observation, and
 an abandoned prefix followed by more bytes is indistinguishable from a
-slow transfer. An observed disconnect or 30 seconds without writes clears it.
+slow transfer. An observed disconnect or 30 seconds without writes clears it,
+and a partial frame is abandoned ten minutes after its first byte even while
+writes keep arriving, so traffic behind an abandoned prefix cannot keep it
+alive indefinitely. Both bounds are evaluated when the next write arrives;
+neither evicts an idle prefix on its own.
 A header that declares more payload than the decoder could ever accept
 resets the stream at once instead of waiting for those recoveries.
 While a notification link is live for the write's address, Witchat

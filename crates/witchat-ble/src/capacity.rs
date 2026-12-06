@@ -99,6 +99,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn same_capacity_acquisition_invalidates_an_old_disconnect() {
+        let mut ledger = CapacityLedger::new(2);
+        ledger.acquire(1, 180);
+        let revision = ledger.snapshot()[0].1;
+        ledger.acquire(1, 180);
+        assert!(!ledger.remove_if_current(1, revision), "a reconnect rewrote the entry's revision");
+        assert_eq!(ledger.bound(), 180);
+    }
+
+    #[test]
     fn same_capacity_reobservation_invalidates_an_old_disconnect() {
         let mut ledger = CapacityLedger::new(2);
         ledger.observe(1, 180);

@@ -86,6 +86,14 @@ impl Gossip {
         packet.recipient_id.is_none_or(|r| r == [0xff; 8])
     }
 
+    /// Metadata every receiver can assemble. The requester's assembler
+    /// refuses undecodable or out-of-range pieces, so a reply that spent its
+    /// cap on them would never advance the requester's filter and repair
+    /// would stall on the same pieces forever.
+    fn usable_fragment(packet: &Packet) -> bool {
+        Fragment::decode(&packet.payload).is_some_and(|fragment| fragment.total > 0 && fragment.index < fragment.total)
+    }
+
     pub(crate) fn seen(&mut self, packet: &Packet, now_ms: u64) {
         if !Self::broadcast(packet) {
             return;
@@ -120,7 +128,7 @@ impl Gossip {
                 }
             }
             Some(MessageType::Fragment) if Self::fresh(packet, now_ms, MAX_AGE_MS) => {
-                if packet.retained_payload_bytes() > FRAGMENT_BYTES {
+                if !Self::usable_fragment(packet) || packet.retained_payload_bytes() > FRAGMENT_BYTES {
                     return;
                 }
                 let id = gcs::packet_id(packet);
@@ -270,7 +278,8 @@ impl Gossip {
                 Some(ids) => p.payload.get(..8).is_some_and(|stream| ids.iter().any(|id| id[..] == *stream)),
                 None => req.since.is_none_or(|s| p.timestamp >= s),
             };
-            let mut held: Vec<&Packet> = self.fragments.iter().map(|(_, p)| p).filter(|p| wanted(p)).collect();
+            let mut held: Vec<&Packet> =
+                self.fragments.iter().map(|(_, p)| p).filter(|p| wanted(p) && Self::usable_fragment(p)).collect();
             // A repair reply must fit the bounded outbound queue. Prefer
             // the newest pieces; a requester that still misses older ones
             // asks again, and its filter advances as pieces land, so no

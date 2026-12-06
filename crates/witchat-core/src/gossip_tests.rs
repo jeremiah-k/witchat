@@ -474,10 +474,15 @@ fn a_full_fragment_filter_does_not_hide_older_missing_pieces() {
     let mut holder = Gossip::default();
     let cap = gcs::estimate_max_elements(GCS_MAX_BYTES, gcs::derive_p(GCS_FPR));
     assert!(cap < FRAGMENT_CAP);
+    let piece = |id: [u8; 8], timestamp| {
+        let fragment =
+            Fragment { id, index: 0, total: 1, original_type: MessageType::Message as u8, data: b"piece".to_vec() };
+        let mut packet = Packet::new(MessageType::Fragment as u8, id, fragment.encode());
+        packet.timestamp = timestamp;
+        packet
+    };
     for index in 0..=cap {
-        let mut piece = Packet::new(MessageType::Fragment as u8, [2; 8], (index as u64).to_be_bytes().to_vec());
-        piece.timestamp = now;
-        receiver.seen(&piece, now);
+        receiver.seen(&piece((index as u64).to_be_bytes(), now), now);
     }
     let ask = receiver.ask_fragments(now, None, |_| true);
     assert!(ask.since.is_none());
@@ -485,12 +490,84 @@ fn a_full_fragment_filter_does_not_hide_older_missing_pieces() {
     // cursor must never categorically suppress every older missing piece.
     let have = Membership::new(ask.p, ask.m, &ask.data);
     let old = (0..=255u8)
-        .find_map(|byte| {
-            let mut packet = Packet::new(MessageType::Fragment as u8, [1; 8], vec![byte; 14]);
-            packet.timestamp = now.saturating_sub(1000);
+        .filter_map(|byte| {
+            let packet = piece([byte; 8], now.saturating_sub(1000));
             (!have.might_contain(&gcs::packet_id(&packet))).then_some(packet)
         })
+        .next()
         .expect("a missing piece not suppressed by the probabilistic filter");
     holder.seen(&old, now);
     assert!(holder.answer(&ask, now).iter().any(|p| p.payload == old.payload));
+}
+
+/// A fragment packet whose metadata no receiver can assemble.
+fn unusable_fragment(id: u8, index: u16, total: u16) -> Packet {
+    let fragment =
+        Fragment { id: [id; 8], index, total, original_type: MessageType::Message as u8, data: b"chunk".to_vec() };
+    Packet::new(MessageType::Fragment as u8, [id; 8], fragment.encode())
+}
+
+#[test]
+fn an_unusable_fragment_piece_is_neither_cached_nor_answered() {
+    let now = now_millis();
+    let mut cache = Gossip::default();
+    let short_payload = Packet::new(MessageType::Fragment as u8, [1; 8], vec![0; 8]);
+    let pieces = [short_payload, unusable_fragment(2, 0, 0), unusable_fragment(3, 2, 1)];
+    for piece in &pieces {
+        let mut packet = piece.clone();
+        packet.timestamp = now;
+        cache.seen(&packet, now);
+    }
+    assert!(cache.fragments.is_empty(), "an unusable piece never occupies cache capacity");
+    let ask = cache.ask_fragments(now, None, |_| true);
+    assert!(ask.data.is_empty(), "the filter must not cover unusable pieces");
+    let req = RequestSync { types: Some(fragment_types()), ..RequestSync::empty_ask() };
+    assert!(cache.answer(&req, now).is_empty());
+}
+
+#[test]
+fn a_capped_fragment_reply_holds_usable_pieces_only() {
+    let now = now_millis();
+    let mut cache = Gossip::default();
+    // Seeded directly, past ingest validation: the answer-side exclusion is
+    // the second line of defence for caches written by other builds.
+    for index in 0..FRAGMENTS_PER_ANSWER as u16 {
+        let mut packet = Packet::new(
+            MessageType::Fragment as u8,
+            [4; 8],
+            Fragment {
+                id: [4; 8],
+                index,
+                total: 0,
+                original_type: MessageType::Message as u8,
+                data: b"chunk".to_vec(),
+            }
+            .encode(),
+        );
+        packet.timestamp = now;
+        cache.fragments.push_back((gcs::packet_id(&packet), packet));
+    }
+    let missing = {
+        let mut packet = Packet::new(
+            MessageType::Fragment as u8,
+            [5; 8],
+            Fragment {
+                id: [5; 8],
+                index: 0,
+                total: 3,
+                original_type: MessageType::Message as u8,
+                data: b"chunk".to_vec(),
+            }
+            .encode(),
+        );
+        packet.timestamp = now.saturating_sub(1_000);
+        packet
+    };
+    cache.fragments.push_back((gcs::packet_id(&missing), missing.clone()));
+    let reply = cache.answer(&RequestSync { types: Some(fragment_types()), ..RequestSync::empty_ask() }, now);
+    assert!(reply.iter().all(|p| p.payload[..8] != [4; 8]), "no unusable piece is served");
+    assert!(
+        reply.iter().any(|p| p.payload == missing.payload),
+        "the usable missing piece is not starved behind the reply cap"
+    );
 }

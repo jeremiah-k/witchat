@@ -13,6 +13,7 @@
 //! [`PeripheralError::Unsupported`] and witchat stays central-only.
 
 use crate::central::BleCentral;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, thiserror::Error)]
 pub enum PeripheralError {
@@ -222,6 +223,49 @@ fn inbound_link_id(device_id: &str) -> String {
     format!("in:{}", remote.to_ascii_uppercase())
 }
 
+/// Retry schedule for a subscriber whose notifications failed. The first
+/// retry waits one refresh interval and each further failure doubles the
+/// wait up to [`NOTIFY_RETRY_MAX`]: a phone that turned notifications off
+/// and on again gets its writer back within one interval, while a link that
+/// cannot be reached stops costing a reconciliation attempt on every
+/// unrelated refresh.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) struct NotifierRetry {
+    next: Instant,
+    attempts: u32,
+}
+
+/// Subscriber reconciliation cadence: the refresh thread's tick and the
+/// first retry delay for a failed notifier.
+#[cfg_attr(not(windows), allow(dead_code))]
+const REFRESH_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Ceiling for the failed-notifier backoff. Beyond this, only a subscriber
+/// change the snapshot can see restarts the schedule, so a dead link stays
+/// quiet instead of retrying forever at a fixed rate.
+#[cfg_attr(not(windows), allow(dead_code))]
+const NOTIFY_RETRY_MAX: Duration = Duration::from_secs(30);
+
+impl NotifierRetry {
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn first(now: Instant) -> Self {
+        Self { next: now + REFRESH_INTERVAL, attempts: 1 }
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn next(&self, now: Instant) -> Self {
+        let doubling = self.attempts.min(16);
+        let delay =
+            REFRESH_INTERVAL.saturating_mul(1u32.checked_shl(doubling).unwrap_or(u32::MAX)).min(NOTIFY_RETRY_MAX);
+        Self { next: now.checked_add(delay).unwrap_or(now), attempts: self.attempts.saturating_add(1) }
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn ready(&self, now: Instant) -> bool {
+        now >= self.next
+    }
+}
+
 #[cfg(target_os = "linux")]
 pub(crate) use crate::bluez_server::Server;
 #[cfg(windows)]
@@ -229,7 +273,7 @@ pub(crate) use server::Server;
 
 #[cfg(windows)]
 mod server {
-    use super::{adapter_peripheral_support, inbound_link_id, PeripheralError};
+    use super::{adapter_peripheral_support, inbound_link_id, NotifierRetry, PeripheralError};
     use crate::central::{AddressHistory, BleEvent, Link};
     use crate::link_limit::LinkLimit;
     use crate::write_frame::WriteFrame;
@@ -257,7 +301,7 @@ mod server {
 
     const STREAM_TIMEOUT: Duration = Duration::from_secs(30);
     const STREAM_CAPACITY: usize = 16;
-    const REFRESH_INTERVAL: Duration = Duration::from_secs(1);
+    use super::REFRESH_INTERVAL;
 
     pub(super) struct PendingAnnounce {
         id: String,
@@ -273,8 +317,7 @@ mod server {
         pub subscriber_sessions: StdMutex<HashMap<String, GattSession>>,
         pub subscriber_refresh: StdMutex<()>,
         pub subscriber_callbacks: StdMutex<bool>,
-        // None means unreachable until the native subscription changes.
-        pub failed_notifiers: StdMutex<HashMap<String, Option<Instant>>>,
+        pub failed_notifiers: StdMutex<HashMap<String, NotifierRetry>>,
         pub observed_addresses: Arc<Mutex<AddressHistory>>,
         // A write on an address whose writer was retired permits writer
         // recreation at the next reconciliation.
@@ -909,19 +952,18 @@ mod server {
                 continue;
             }
             match failed.get(&id) {
-                Some(None) if !resumed.contains(&id) => continue,
-                Some(None) => {}
-                Some(Some(retry)) if Instant::now() < *retry => {
+                Some(retry) if !retry.ready(Instant::now()) => {
+                    // The failure is on backoff; ask for another pass when
+                    // its retry instant arrives.
                     ctx.refresh_needed.store(true, Ordering::Release);
                     continue;
                 }
-                Some(Some(_)) => {}
                 None if sessions.get(&id) == Some(&session) && !resumed.contains(&id) => {
                     // A silent sweep removed this writer. Unrelated refreshes
                     // must not block the outbound attach it was retired for.
                     continue;
                 }
-                None => {}
+                _ => {}
             }
             let limit = Arc::new(LinkLimit::for_client(client.clone()));
             let Some(tx) = spawn_notifier(id.clone(), characteristic.clone(), client, ctx.clone()) else {
@@ -983,20 +1025,12 @@ mod server {
                     frame.refuse();
                     break;
                 };
-                let activity =
-                    ctx.links.blocking_lock().get(&id).filter(|link| link.is_writer(&current)).map(Link::activity);
-                let Some(activity) = activity else {
+                let owned = ctx.links.blocking_lock().get(&id).is_some_and(|link| link.is_writer(&current));
+                if !owned {
                     frame.refuse();
                     break;
-                };
-                // Android parses each notification as one complete packet.
-                // Recheck the live capacity because WinRT can change it after planning.
-                let max = client.MaxNotificationSize().map(usize::from).unwrap_or(20);
-                if frame.abandoned() {
-                    frame.refuse();
-                    continue;
                 }
-                if frame.data.len() > max {
+                if frame.abandoned() {
                     frame.refuse();
                     continue;
                 }
@@ -1016,31 +1050,31 @@ mod server {
                     frame.refuse();
                     continue;
                 }
-                let (handed_off, unreachable) = match notify(&characteristic, &client, &buffer) {
-                    Ok(GattCommunicationStatus::Success) => (true, false),
+                let handed_off = match notify(&characteristic, &client, &buffer) {
+                    Ok(GattCommunicationStatus::Success) => true,
                     Ok(status) => {
                         warn!(%id, status = status.0, "notification refused; retiring writer");
-                        (false, status == GattCommunicationStatus::Unreachable)
+                        false
                     }
                     Err(err) => {
                         warn!(%id, %err, "notification failed; retiring writer");
-                        (false, false)
+                        false
                     }
                 };
                 if !handed_off {
-                    // Never append later frames to a failed writer. Retry
-                    // with a fresh generation after a bounded delay.
+                    // Never append later frames to a failed writer. The
+                    // block is time-bounded: the first retry waits one
+                    // refresh interval and further failures back off, so a
+                    // phone that toggles notifications recovers while a dead
+                    // link stays quiet.
                     let mut links = ctx.links.blocking_lock();
-                    if let Some(link) = links.get(&id).filter(|link| link.is_writer(&current)) {
-                        let resumed = link.activity() != activity;
+                    if links.get(&id).is_some_and(|link| link.is_writer(&current)) {
                         links.remove(&id);
-                        ctx.failed_notifiers
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner())
-                            .insert(id.clone(), (!unreachable || resumed).then(|| Instant::now() + REFRESH_INTERVAL));
-                        if !unreachable || resumed {
-                            ctx.refresh_needed.store(true, Ordering::Release);
-                        }
+                        let now = Instant::now();
+                        let mut failed = ctx.failed_notifiers.lock().unwrap_or_else(|p| p.into_inner());
+                        let retry = failed.get(&id).map_or_else(|| NotifierRetry::first(now), |retry| retry.next(now));
+                        failed.insert(id.clone(), retry);
+                        ctx.refresh_needed.store(true, Ordering::Release);
                         let _ = ctx.events.send(BleEvent::Disconnected(id.clone()));
                     }
                     frame.complete(false);
@@ -1090,6 +1124,23 @@ mod tests {
             "in:AA:BB:CC:12:34:56"
         );
         assert_eq!(inbound_link_id("weird"), "in:WEIRD");
+    }
+
+    #[test]
+    fn a_failed_notifier_recovers_within_one_interval_and_backs_off_after() {
+        let now = Instant::now();
+        let first = NotifierRetry::first(now);
+        assert!(!first.ready(now), "a fresh failure does not retry immediately");
+        assert!(first.ready(now + REFRESH_INTERVAL), "the first retry waits one refresh interval");
+        let second = first.next(now);
+        assert!(!second.ready(now + REFRESH_INTERVAL), "the second failure doubles the wait");
+        assert!(second.ready(now + REFRESH_INTERVAL * 2));
+        let mut ceiling = first;
+        for _ in 0..12 {
+            ceiling = ceiling.next(now);
+        }
+        assert!(ceiling.ready(now + NOTIFY_RETRY_MAX), "the backoff stops growing at the ceiling");
+        assert!(!ceiling.ready(now + NOTIFY_RETRY_MAX - Duration::from_millis(1)));
     }
 
     /// Hardware check: `cargo test -p witchat-ble adapter_role -- --ignored --nocapture`.

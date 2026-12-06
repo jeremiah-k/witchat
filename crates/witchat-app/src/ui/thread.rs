@@ -471,7 +471,11 @@ mod tests {
     }
 
     fn span_texts(inbox: &crate::inbox::Inbox, id: &str) -> Vec<String> {
-        status_spans(inbox, &self_private_line(id)).iter().map(|s| s.text.to_string()).collect()
+        span_texts_for(inbox, &self_private_line(id))
+    }
+
+    fn span_texts_for(inbox: &crate::inbox::Inbox, line: &witchat_core::ChatLine) -> Vec<String> {
+        status_spans(inbox, line).iter().map(|s| s.text.to_string()).collect()
     }
 
     #[test]
@@ -490,5 +494,23 @@ mod tests {
         inbox.set_sending("m".into(), 40);
         inbox.set_transfer_failed("m".into(), true);
         assert_eq!(span_texts(&inbox, "m"), [" ! handoff unconfirmed"]);
+    }
+
+    #[test]
+    fn public_sends_keep_the_progress_and_handoff_marks() {
+        let mut inbox = crate::inbox::Inbox::default();
+        let mut line = self_private_line("p");
+        line.is_private = false;
+        inbox.set_sending("p".into(), 30);
+        assert_eq!(span_texts_for(&inbox, &line), [" sending 30%"]);
+        inbox.set_sending("p".into(), 100);
+        assert_eq!(span_texts_for(&inbox, &line), [" handed off"]);
+    }
+
+    #[test]
+    fn an_unreached_private_send_shows_not_delivered() {
+        let mut inbox = crate::inbox::Inbox::default();
+        inbox.set_delivery("m".into(), Delivery::Failed);
+        assert_eq!(span_texts(&inbox, "m"), [" ! not delivered"]);
     }
 }

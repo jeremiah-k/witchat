@@ -9,19 +9,8 @@ fn field_set(value: &Value) -> Vec<String> {
 
 const BASE_FIELDS: [&str; 7] = ["frames", "key", "links", "request_id", "state", "type", "v"];
 const DETAIL_FIELDS: [&str; 8] = ["detail", "frames", "key", "links", "request_id", "state", "type", "v"];
-const PARTIAL_FIELDS: [&str; 10] = [
-    "detail",
-    "frames",
-    "key",
-    "links",
-    "links_per_frame",
-    "request_id",
-    "state",
-    "type",
-    "uncertain",
-    "v",
-];
-
+const PARTIAL_FIELDS: [&str; 10] =
+    ["detail", "frames", "key", "links", "links_per_frame", "request_id", "state", "type", "uncertain", "v"];
 
 #[tokio::test]
 async fn a_send_reports_queue_admission_then_local_handoff() {
@@ -418,7 +407,10 @@ async fn every_send_result_state_carries_its_documented_field_set() {
         cmd_rx,
         evt_tx,
     ));
-    cmd_tx.send(CommandLine::Text(r#"{"v":1,"type":"send_public","request_id":"dark","text":"no radio"}"#.into())).await.unwrap();
+    cmd_tx
+        .send(CommandLine::Text(r#"{"v":1,"type":"send_public","request_id":"dark","text":"no radio"}"#.into()))
+        .await
+        .unwrap();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     let dark = loop {
         let line = tokio::time::timeout_at(deadline, evt_rx.recv()).await.unwrap().unwrap();

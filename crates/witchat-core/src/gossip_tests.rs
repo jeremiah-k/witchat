@@ -321,3 +321,20 @@ fn fragment_filter_covers_every_retained_piece_and_excludes_unrelated_streams() 
     assert_eq!(targeted.fragment_ids, Some(vec![[1; 8]]));
     assert!(targeted.data.len() < all.data.len());
 }
+
+#[test]
+fn a_full_fragment_ask_roundtrips_within_the_request_packet_limit() {
+    // A saturated filter (the 1024-byte budget) plus the maximum id list
+    // (60 ids of 16 hex chars plus separators) stays far inside
+    // `max_payload_bytes(RequestSync)`, so neither the filter nor the ids
+    // can crowd the other out of the packet.
+    let ids: Vec<[u8; 8]> = (0..witchat_protocol::request_sync::MAX_FRAGMENT_IDS as u8).map(|i| [i; 8]).collect();
+    let ask = RequestSync { data: vec![0xA5; 1024], fragment_ids: Some(ids), ..RequestSync::empty_ask() };
+    let mut packet = Packet::new(MessageType::RequestSync as u8, [1; 8], ask.encode());
+    packet.version = 2;
+    let frame = packet.encode(false).expect("the full ask fits a packet");
+    let decoded = Packet::decode(&frame).expect("the frame decodes");
+    let back = RequestSync::decode(&decoded.payload).expect("the ask decodes");
+    assert_eq!(back.data, ask.data);
+    assert_eq!(back.fragment_ids, ask.fragment_ids);
+}

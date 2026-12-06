@@ -81,6 +81,10 @@ const LINK_STALL: Duration = Duration::from_secs(5);
 const SILENT_LINK: Duration = Duration::from_secs(75);
 const DUPLICATE_HOLD: Duration = Duration::from_secs(10 * 60);
 pub(crate) const SHUTDOWN_DISCONNECT: Duration = Duration::from_secs(2);
+/// Longest one wait on the native scan start, within shutdown's stop
+/// budget: a call that never answers must not keep `scan_owned` away from
+/// that stop.
+const SCAN_START_BOUND: Duration = SHUTDOWN_DISCONNECT;
 /// Longest one wait on the Windows GATT session query; the tracker keeps
 /// the query itself registered past it.
 #[cfg(windows)]
@@ -532,22 +536,11 @@ impl BleCentral {
         // start future does not prove discovery was never started.
         let prior_owner = *scan_owned;
         *scan_owned = true;
-        let result = match self.adapter.start_scan(filter).await {
-            Ok(()) => Ok(()),
-            Err(err) => {
-                let msg = err.to_string();
-                if is_already_scanning(&msg) {
-                    Ok(())
-                } else {
-                    // The backend answered with a rejection: it registered
-                    // no discovery owner, so a fresh attempt leaves nothing
-                    // for shutdown to stop. A prior owner (or a start with
-                    // no verdict) keeps the provisional owner.
-                    *scan_owned = scan_owner_after_start_failure(prior_owner, &msg);
-                    Err(msg)
-                }
-            }
-        };
+        // The native start is bounded so a call that never answers cannot
+        // keep `scan_owned` away from shutdown's stop; the bound is within
+        // that stop's own budget.
+        let (owner, result) = bounded_scan_start(SCAN_START_BOUND, prior_owner, self.adapter.start_scan(filter)).await;
+        *scan_owned = owner;
         if result.is_ok() && !self.stopping.load(Ordering::SeqCst) {
             self.scan_alive.store(true, Ordering::SeqCst);
         }
@@ -1803,6 +1796,26 @@ fn scan_owner_after_start_failure(prior_owner: bool, err: &str) -> bool {
     prior_owner || !is_definitive_scan_rejection(err)
 }
 
+/// One bounded native scan start: `true` keeps the recorded owner, with
+/// the verdict for the caller. A start whose reply never arrived may still
+/// have started discovery, so its provisional owner stays and the verdict
+/// is an error that says the start timed out — never a success.
+async fn bounded_scan_start<E: ToString>(
+    bound: Duration,
+    prior_owner: bool,
+    start: impl Future<Output = Result<(), E>>,
+) -> (bool, Result<(), String>) {
+    match tokio::time::timeout(bound, start).await {
+        Ok(Ok(())) => (true, Ok(())),
+        Ok(Err(msg)) if is_already_scanning(&msg.to_string()) => (true, Ok(())),
+        Ok(Err(msg)) => {
+            let msg = msg.to_string();
+            (scan_owner_after_start_failure(prior_owner, &msg), Err(msg))
+        }
+        Err(_) => (true, Err(format!("BLE scan start did not settle within {bound:?}; it timed out"))),
+    }
+}
+
 /// A session query whose thread outlived its wait keeps the address
 /// reserved exactly while that thread may still be running.
 #[cfg(any(windows, test))]
@@ -1971,6 +1984,32 @@ mod tests {
         assert!(!handoff_on_time(&late, deadline), "a late completion is not an on-time handoff");
         assert!(!handoff_on_time(&settled_late_but_before_deadline, deadline));
         assert!(!handoff_on_time(&refused, deadline));
+    }
+
+    #[tokio::test]
+    async fn a_scan_start_that_never_answers_times_out_with_its_owner_kept() {
+        let bound = Duration::from_millis(50);
+        let (owner, verdict) = bounded_scan_start(bound, false, std::future::pending::<Result<(), String>>()).await;
+        assert!(owner, "discovery may have started; the provisional owner stays");
+        let err = verdict.err().expect("a never-answering start never reports success");
+        assert!(err.contains("timed out"), "the error names the timeout: {err}");
+    }
+
+    #[tokio::test]
+    async fn a_scan_start_answer_is_reported_within_the_bound() {
+        let bound = Duration::from_millis(50);
+        let (owner, verdict) = bounded_scan_start(bound, true, std::future::ready(Ok::<(), String>(()))).await;
+        assert!(owner);
+        assert!(verdict.is_ok());
+        // A backend rejection still classifies through the same path.
+        let (owner, verdict) = bounded_scan_start(
+            bound,
+            false,
+            std::future::ready(Err::<(), String>("Resource temporarily unavailable".into())),
+        )
+        .await;
+        assert!(!owner, "a definitive rejection registered no owner");
+        assert_eq!(verdict.err().as_deref(), Some("Resource temporarily unavailable"));
     }
 
     #[cfg(any(windows, test))]

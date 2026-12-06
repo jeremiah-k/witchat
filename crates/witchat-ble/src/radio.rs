@@ -87,13 +87,105 @@ mod platform {
 
 #[cfg(target_os = "linux")]
 mod platform {
+    use super::cycle_adapters;
     use super::OFF_FOR;
 
     pub(super) async fn cycle() -> Result<(), String> {
         let session = bluer::Session::new().await.map_err(|e| format!("BlueZ: {e}"))?;
-        let adapter = session.default_adapter().await.map_err(|e| format!("adapter: {e}"))?;
-        adapter.set_powered(false).await.map_err(|e| format!("power off: {e}"))?;
-        tokio::time::sleep(OFF_FOR).await;
-        adapter.set_powered(true).await.map_err(|e| format!("power on: {e}"))
+        let names = session.adapter_names().await.map_err(|e| format!("adapters: {e}"))?;
+        let adapters: Vec<bluer::Adapter> = names.iter().filter_map(|name| session.adapter(name).ok()).collect();
+        cycle_adapters(&adapters, OFF_FOR, |adapter, on| {
+            let adapter = adapter.clone();
+            async move { adapter.set_powered(on).await }
+        })
+        .await
+    }
+}
+
+/// Power every adapter off, wait, and power it back on. A failure at any
+/// step powers every adapter left off back on before the error is
+/// returned, so `Ok(())` is evidence for the whole radio and the desktop's
+/// recovery record is cleared only then.
+#[cfg(any(target_os = "linux", test))]
+async fn cycle_adapters<T, E, F, Fut>(adapters: &[T], off_for: Duration, set_powered: F) -> Result<(), String>
+where
+    F: Fn(&T, bool) -> Fut,
+    Fut: std::future::Future<Output = Result<(), E>>,
+    E: std::fmt::Display,
+{
+    async fn power_back_on<T, E, F, Fut>(off: &[&T], set_powered: &F)
+    where
+        F: Fn(&T, bool) -> Fut,
+        Fut: std::future::Future<Output = Result<(), E>>,
+    {
+        for adapter in off {
+            let _ = set_powered(adapter, true).await;
+        }
+    }
+
+    let mut off: Vec<&T> = Vec::new();
+    for adapter in adapters {
+        if let Err(err) = set_powered(adapter, false).await {
+            power_back_on(&off, &set_powered).await;
+            return Err(format!("power off: {err}"));
+        }
+        off.push(adapter);
+    }
+    tokio::time::sleep(off_for).await;
+    for (index, adapter) in off.iter().enumerate() {
+        if let Err(err) = set_powered(adapter, true).await {
+            power_back_on(&off[index..], &set_powered).await;
+            return Err(format!("power on: {err}"));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod cycle_tests {
+    use super::*;
+
+    /// One fake radio: `(name, the power state it refuses)`.
+    fn switched(
+        log: &std::rc::Rc<std::cell::RefCell<Vec<(char, bool)>>>,
+    ) -> impl Fn(&(char, Option<bool>), bool) -> std::future::Ready<Result<(), String>> {
+        let log = std::rc::Rc::clone(log);
+        move |radio, on| {
+            let (name, refuses) = *radio;
+            log.borrow_mut().push((name, on));
+            if refuses == Some(on) {
+                std::future::ready(Err(format!("{name} refused to turn {}", if on { "on" } else { "off" })))
+            } else {
+                std::future::ready(Ok(()))
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn every_adapter_cycles_off_then_on() {
+        let radios = vec![('a', None), ('b', None)];
+        let log = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let result = cycle_adapters(&radios, Duration::ZERO, switched(&log)).await;
+        assert!(result.is_ok(), "Ok is evidence for the whole radio");
+        assert_eq!(*log.borrow(), [('a', false), ('b', false), ('a', true), ('b', true)]);
+    }
+
+    #[tokio::test]
+    async fn a_failed_power_off_restores_the_adapters_still_on_and_fails() {
+        let radios = vec![('a', None), ('b', Some(false))];
+        let log = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let result = cycle_adapters(&radios, Duration::ZERO, switched(&log)).await;
+        assert_eq!(result.err().as_deref(), Some("power off: b refused to turn off"));
+        assert_eq!(*log.borrow(), [('a', false), ('b', false), ('a', true)], "a goes back on before the error returns");
+    }
+
+    #[tokio::test]
+    async fn a_failed_power_on_restores_every_adapter_left_off_and_fails() {
+        let radios = vec![('a', None), ('b', Some(true))];
+        let log = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let result = cycle_adapters(&radios, Duration::ZERO, switched(&log)).await;
+        assert_eq!(result.err().as_deref(), Some("power on: b refused to turn on"));
+        // The best-effort restore retries the adapter that refused.
+        assert_eq!(*log.borrow(), [('a', false), ('b', false), ('a', true), ('b', true), ('b', true)]);
     }
 }

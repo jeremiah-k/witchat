@@ -314,7 +314,6 @@ async fn drop_dead_link(id: &str, current: &mpsc::WeakSender<WriteFrame>, ctx: &
 /// `NATIVE_DISCONNECT`; the extra slack covers the writer's remaining exit
 /// path before it drops the reservation.
 #[cfg(target_os = "linux")]
-#[allow(dead_code)] // read by the BlueZ server once it carries the writers reservation
 pub(crate) const INBOUND_PUBLICATION_PATIENCE: Duration =
     Duration::from_secs(crate::central::NATIVE_DISCONNECT.as_secs() + 1);
 
@@ -325,7 +324,6 @@ pub(crate) const INBOUND_PUBLICATION_PATIENCE: Duration =
 /// compares under the link table lock so the verdict cannot age past a
 /// publication.
 #[cfg(target_os = "linux")]
-#[allow(dead_code)] // read by the BlueZ server once it carries the writers reservation
 pub(crate) fn outbound_teardown_pending(
     writers: &HashSet<String>,
     links: &HashMap<String, Link>,

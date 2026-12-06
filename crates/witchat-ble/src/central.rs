@@ -356,7 +356,9 @@ pub struct BleCentral {
     pub(crate) links: Arc<Mutex<HashMap<String, Link>>>,
     inflight: Arc<Mutex<HashSet<String>>>,
     // A retired writer owns its address until native teardown finishes.
-    writers: Arc<Mutex<HashSet<String>>>,
+    // The peripheral server reads it to defer a fresh publication while
+    // the teardown of the same device is unsettled.
+    pub(crate) writers: Arc<Mutex<HashSet<String>>>,
     // Serialize native scan ownership separately from attach preparation.
     // A successful maintenance stop releases the scan before shutdown.
     scan_owned: Mutex<bool>,

@@ -194,6 +194,7 @@ impl BleCentral {
                 links: self.links.clone(),
                 events: self.events.clone(),
                 write_fence: self.write_fence.clone(),
+                writers: self.writers.clone(),
             };
             let started = crate::bluez_server::start(service, ctx).await?;
             let status = started.status();

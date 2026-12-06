@@ -42,6 +42,11 @@ mod server {
     /// How often a pinned shared socket re-checks its contributors against
     /// BlueZ, to stop counting phones the daemon reports disconnected.
     const SOCKET_PRUNE_EVERY: Duration = Duration::from_secs(30);
+    /// How often a publication deferred by an outbound teardown re-reads
+    /// the verdict. The poll only bounds how long a settled teardown goes
+    /// unnoticed: the predicate is re-read under the links lock on every
+    /// wake, so a publication decision never ages past its lock hold.
+    const PUBLICATION_POLL: Duration = Duration::from_millis(100);
 
     struct PeerStream {
         generation: u64,
@@ -61,6 +66,10 @@ mod server {
         pub links: Arc<Mutex<HashMap<String, Link>>>,
         pub events: broadcast::Sender<BleEvent>,
         pub write_fence: Arc<crate::write_frame::WriteFence>,
+        /// The central's outbound writer-id reservations, so a fresh
+        /// subscription can see an outbound teardown of its device in
+        /// progress before it publishes.
+        pub writers: Arc<Mutex<HashSet<String>>>,
     }
 
     /// Dropping it unpublishes the service and stops advertising.
@@ -656,6 +665,33 @@ mod server {
             // too small to publish. Never treat socket retirement as proof
             // that the associated device left a shared notification session.
             self.best_acquired.fetch_max(capacity, Ordering::Relaxed);
+            // An outbound writer for this device may still be tearing its
+            // connection down: publishing now would join a connection the
+            // writer's native disconnect is about to close. Wait while the
+            // teardown verdict holds, then publish into the settled state.
+            // The verdict is re-read under the links lock on every wake, the
+            // same lock the writer's exit and the insert below use, so the
+            // bounded poll cannot act on a stale verdict.
+            let adapter = writer.adapter_name().to_owned();
+            let deadline = Instant::now() + crate::writer::INBOUND_PUBLICATION_PATIENCE;
+            loop {
+                let pending = {
+                    let links = self.ctx.links.lock().await;
+                    if self.ctx.write_fence.is_closed() {
+                        return;
+                    }
+                    let writers = self.ctx.writers.lock().await;
+                    crate::writer::outbound_teardown_pending(&writers, &links, &id, Some(&adapter))
+                };
+                if !pending {
+                    break;
+                }
+                if Instant::now() >= deadline {
+                    info!(%id, "outbound teardown of this device never settled; leaving the subscription unpublished");
+                    return;
+                }
+                tokio::time::sleep(PUBLICATION_POLL).await;
+            }
             let (tx, rx) = mpsc::channel::<WriteFrame>(LINK_QUEUE);
             let current = tx.downgrade();
             {

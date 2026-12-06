@@ -1044,7 +1044,14 @@ mod server {
                 };
                 let admitted = {
                     let links = ctx.links.blocking_lock();
-                    links.get(&id).is_some_and(|link| link.is_writer(&current)) && ctx.write_fence.try_start(&frame)
+                    let owned = links.get(&id).is_some_and(|link| link.is_writer(&current)) && !frame.abandoned();
+                    // Android parses each notification as one complete
+                    // packet. The maximum is read live at the admission
+                    // boundary because WinRT can change it after this frame
+                    // was planned; a change racing with the NotifyValueAsync
+                    // call itself cannot be observed.
+                    let fits = owned && frame.data.len() <= client.MaxNotificationSize().map(usize::from).unwrap_or(20);
+                    fits && ctx.write_fence.try_start(&frame)
                 };
                 if !admitted {
                     frame.refuse();

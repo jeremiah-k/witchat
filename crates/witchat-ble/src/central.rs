@@ -222,11 +222,6 @@ impl Link {
         }
     }
 
-    #[cfg(windows)]
-    pub(crate) fn activity(&self) -> u64 {
-        self.heard.as_ref().map_or(0, |heard| heard.activity.load(Ordering::Relaxed))
-    }
-
     pub(crate) fn generation(&self) -> u64 {
         self.generation
     }
@@ -258,25 +253,16 @@ impl Link {
 struct Heard {
     start: Instant,
     last_ms: AtomicU64,
-    #[cfg(windows)]
-    activity: AtomicU64,
 }
 
 impl Heard {
     fn new() -> Self {
-        Self {
-            start: Instant::now(),
-            last_ms: AtomicU64::new(0),
-            #[cfg(windows)]
-            activity: AtomicU64::new(0),
-        }
+        Self { start: Instant::now(), last_ms: AtomicU64::new(0) }
     }
 
     fn touch(&self) {
         let ms = u64::try_from(self.start.elapsed().as_millis()).unwrap_or(u64::MAX);
         self.last_ms.store(ms, Ordering::Relaxed);
-        #[cfg(windows)]
-        self.activity.fetch_add(1, Ordering::Relaxed);
     }
 
     fn quiet_for(&self) -> Duration {

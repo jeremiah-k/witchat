@@ -367,6 +367,31 @@ where
     }
 }
 
+/// The reply to one Windows write, decided entirely by whether the phone
+/// asked for an acknowledgement and whether the frame was retained: every
+/// request gets exactly one answer, and a write whose pending prefix was
+/// dropped reports Insufficient Resources instead of a success the phone
+/// would read as delivered.
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Debug, PartialEq, Eq)]
+enum WriteReply {
+    /// A write without response is never acknowledged.
+    None,
+    /// The frame was accepted: acknowledge it.
+    Success,
+    /// A pending prefix was dropped for capacity.
+    InsufficientResources,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn write_reply(with_response: bool, retained: bool) -> WriteReply {
+    match (with_response, retained) {
+        (false, _) => WriteReply::None,
+        (true, true) => WriteReply::Success,
+        (true, false) => WriteReply::InsufficientResources,
+    }
+}
+
 #[cfg(target_os = "linux")]
 pub(crate) use crate::bluez_server::Server;
 #[cfg(windows)]
@@ -374,7 +399,10 @@ pub(crate) use server::Server;
 
 #[cfg(windows)]
 mod server {
-    use super::{adapter_peripheral_support, bounded_snapshot, inbound_link_id, NotifierRetry, PeripheralError};
+    use super::{
+        adapter_peripheral_support, bounded_snapshot, inbound_link_id, write_reply, NotifierRetry, PeripheralError,
+        WriteReply,
+    };
     use crate::central::{AddressHistory, BleEvent, Link};
     use crate::link_limit::LinkLimit;
     use crate::write_frame::WriteFrame;
@@ -840,14 +868,19 @@ mod server {
                     }
                     let data = bytes_of(&request.Value()?)?;
                     if data.is_empty() {
-                        if with_response {
-                            request.Respond()?;
+                        // Nothing was retained or dropped: the same
+                        // (with response, retained) verdict answers an
+                        // accepted write.
+                        match write_reply(with_response, true) {
+                            WriteReply::None => {}
+                            WriteReply::Success => request.Respond()?,
+                            WriteReply::InsufficientResources => request.RespondWithProtocolError(0x11)?,
                         }
                         return Ok(());
                     }
                     let session = args.Session()?;
                     let from = session_link_id(&session)?;
-                    let (retained, known, respond) = {
+                    let (retained, known) = {
                         let links = ctx.links.blocking_lock();
                         if *ctx.stopping.borrow() || ctx.write_fence.is_closed() {
                             drop(links);
@@ -866,9 +899,10 @@ mod server {
                         let now = Instant::now();
                         streams.retain(|(_, seen, _)| now.duration_since(*seen) < STREAM_TIMEOUT);
                         let existing = streams.iter().position(|(id, _, _)| *id == from);
-                        // The reply is decided here and sent after the lock
-                        // is released: a slow WinRT Respond must not block
-                        // the other phones' writers or begin_shutdown.
+                        // The retention verdict is decided here and the
+                        // reply sent after the lock is released: a slow
+                        // WinRT Respond must not block the other phones'
+                        // writers or begin_shutdown.
                         let (frames, retained) = if let Some(index) = existing {
                             let (_, seen, stream) = &mut streams[index];
                             *seen = now;
@@ -914,10 +948,15 @@ mod server {
                                 let _ = ctx.events.send(BleEvent::Frame { from: from.clone(), generation, data });
                             }
                         }
-                        (retained, generation.is_some(), with_response)
+                        (retained, generation.is_some())
                     };
-                    if respond {
-                        request.Respond()?;
+                    // Exactly one response per request: the same
+                    // (with response, retained) verdict decides every
+                    // post-admission reply.
+                    match write_reply(with_response, retained) {
+                        WriteReply::None => {}
+                        WriteReply::Success => request.Respond()?,
+                        WriteReply::InsufficientResources => request.RespondWithProtocolError(0x11)?,
                     }
                     if !retained {
                         let _ = ctx.events.send(BleEvent::Error("incoming BLE stream capacity exhausted".into()));
@@ -926,9 +965,6 @@ mod server {
                     // Defer a fresh snapshot rather than blocking the write reply.
                     if !known && sender.as_ref().is_some() {
                         ctx.refresh_needed.store(true, Ordering::Release);
-                    }
-                    if with_response && !retained {
-                        request.RespondWithProtocolError(0x11)?; // Insufficient Resources
                     }
                     Ok(())
                 })();
@@ -1265,6 +1301,14 @@ mod tests {
     use super::*;
 
     type History = std::sync::Arc<tokio::sync::Mutex<crate::central::AddressHistory>>;
+
+    #[test]
+    fn the_write_reply_is_decided_by_response_and_retention_alone() {
+        assert_eq!(write_reply(true, true), WriteReply::Success);
+        assert_eq!(write_reply(true, false), WriteReply::InsufficientResources);
+        assert_eq!(write_reply(false, true), WriteReply::None);
+        assert_eq!(write_reply(false, false), WriteReply::None);
+    }
 
     #[tokio::test]
     async fn a_snapshot_within_the_bound_records_its_result() {

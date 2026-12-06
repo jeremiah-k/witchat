@@ -8,7 +8,7 @@
 
 use crate::backoff::AttachBackoff;
 use crate::central::{AddressHistory, BleEvent, Link};
-use crate::link_limit::{LinkLimit, DEFAULT_COMMAND_PAYLOAD};
+use crate::link_limit::LinkLimit;
 use crate::native::{BtleplugGatt, NativeGatt};
 use crate::scan_error::{explain_write_error, is_closed_link_error, is_stale_object_error, is_transient_write_error};
 use crate::write_frame::{WriteFence, WriteFrame};
@@ -113,9 +113,12 @@ pub(crate) async fn run_link<G: NativeGatt>(
                 && tokio::time::Instant::now() < deadline
         };
         let admit = |mode| {
+            // An unmeasured command size is not a refusal: Windows and Linux
+            // publish their conservative default through `single_write_capacity`,
+            // and a platform without any measurement keeps its prior behaviour.
             let fits = limit.accepts_frame(frame.data.len())
                 && (mode != WriteType::WithoutResponse
-                    || frame.data.len() <= limit.single_write_capacity().unwrap_or(DEFAULT_COMMAND_PAYLOAD));
+                    || limit.single_write_capacity().is_none_or(|capacity| frame.data.len() <= capacity));
             let (ctx, id, current, frame) = (&ctx, &id, &current, &frame);
             async move {
                 if !fits {
@@ -350,7 +353,7 @@ async fn write_frame<F: std::future::Future<Output = bool>>(
             // cannot fall back to one.
             if !characteristic.properties.contains(capability)
                 || (other == WriteType::WithoutResponse
-                    && frame.data.len() > max_write.unwrap_or(DEFAULT_COMMAND_PAYLOAD))
+                    && max_write.is_some_and(|capacity| frame.data.len() > capacity))
             {
                 return Err(err);
             }
@@ -688,7 +691,9 @@ mod tests {
     async fn a_frame_that_needed_the_reliable_type_does_not_fall_back_below_the_write_size() {
         // Preferred WithResponse fails with an ordinary error on a 101-byte
         // frame; the unacknowledged alternate would exceed a 100-byte link.
-        for (max_write, expected_calls) in [(Some(64), 1), (Some(100), 1), (Some(101), 2), (None, 1)] {
+        // An unmeasured link gets the fallback attempt instead of a refusal:
+        // only a measured capacity too small for the frame blocks it.
+        for (max_write, expected_calls) in [(Some(64), 1), (Some(100), 1), (Some(101), 2), (None, 2)] {
             let gatt = FakeGatt::new(vec![Err("write refused".into()), Ok(())]);
             let frame = WriteFrame::untracked(vec![0; 101]);
             let result = write_frame(

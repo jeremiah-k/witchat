@@ -1206,6 +1206,41 @@ mod tests {
     }
 
     #[test]
+    fn a_retry_under_a_different_layout_mints_a_stream_the_receiver_assembles() {
+        use rand::{Rng, SeedableRng};
+        let mut packet = packet(MessageType::Message, 32 * 1024);
+        rand::rngs::StdRng::seed_from_u64(17).fill(packet.payload.as_mut_slice());
+        let stream_target = |id: &str, generation: u64, limit: usize| LinkTarget {
+            key: LinkKey { id: id.into(), generation },
+            write_limit: Some(limit),
+            packet_capacity: None,
+            long_write: true,
+        };
+        let (first, _, _) = plan_frames(&packet, vec![stream_target("first", 1, 100)], &Plan::default(), None);
+        assert!(first.len() > 1);
+        let mut receiver = witchat_protocol::FragmentAssembler::public_only();
+        for frame in &first[..first.len() / 2] {
+            let part = Packet::decode(frame).unwrap();
+            receiver.ingest(Fragment::decode(&part.payload).unwrap());
+        }
+        let (retry, _, _) = plan_frames(&packet, vec![stream_target("second", 2, 244)], &Plan::default(), None);
+        let stream = |frames: &[Vec<u8>]| {
+            let piece = Packet::decode(&frames[0]).unwrap();
+            Fragment::decode(&piece.payload).unwrap().id
+        };
+        assert_ne!(stream(&first), stream(&retry), "a replanned send mints a fresh stream id");
+        let rebuilt = retry.iter().find_map(|frame| {
+            let part = Packet::decode(frame).unwrap();
+            receiver.ingest(Fragment::decode(&part.payload).unwrap())
+        });
+        assert_eq!(
+            rebuilt.unwrap().payload,
+            packet.payload,
+            "the stale prefix of the old stream never merges into the retry"
+        );
+    }
+
+    #[test]
     fn plan_retries_same_peer_on_a_larger_notification_writer() {
         use rand::{Rng, SeedableRng};
         let mut packet = packet(MessageType::Message, 32 * 1024);

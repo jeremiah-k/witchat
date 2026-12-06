@@ -126,7 +126,7 @@ fn print_event(event: &UiEvent) {
         }
         UiEvent::Progress { id, percent } => println!("* sending {id}: {percent}%"),
         UiEvent::TransferFailed { id, uncertain } => {
-            println!("* transfer {id}: {}", if uncertain { "handoff unconfirmed" } else { "no handoff" })
+            println!("* transfer {id}: {}", if *uncertain { "handoff unconfirmed" } else { "no handoff" })
         }
         UiEvent::Talking { id, on, public } => {
             let place = if *public { " in #mesh" } else { "" };

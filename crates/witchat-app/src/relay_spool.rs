@@ -193,7 +193,7 @@ mod tests {
         let mut spool = RelaySpool::default();
         // 1.1 MB decoded body with its slightly larger retained stored-block stream:
         // over the whole budget on its own, while `payload.len()` alone is not.
-        let decoded = 1_100_000;
+        let decoded: usize = 1_100_000;
         let wire = decoded + decoded.div_ceil(u16::MAX as usize) * 5 + 4;
         let gate = witchat_protocol::payload_limits::MAX_FRAMED_FILE_BYTES;
         assert!(decoded < gate && wire < gate);

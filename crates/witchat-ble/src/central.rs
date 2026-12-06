@@ -368,6 +368,9 @@ pub struct BleCentral {
     shutdown_cleanup_failed: Arc<Mutex<AddressHistory>>,
     // A cancelled native operation may outlive its Rust future.
     pub(crate) native_operation_unknown: Arc<AtomicBool>,
+    /// Blocking native calls whose thread may still be running (see
+    /// `native_tasks`).
+    native_tasks: crate::native_tasks::NativeTasks,
     unsettled_addresses: Arc<Mutex<HashSet<String>>>,
     backoff: Arc<Mutex<AttachBackoff>>,
     denials: Mutex<DenialWatch>,
@@ -431,6 +434,7 @@ impl BleCentral {
             stop_signal: watch::channel(false).0,
             shutdown_cleanup_failed: Default::default(),
             native_operation_unknown: Arc::new(AtomicBool::new(false)),
+            native_tasks: Default::default(),
             unsettled_addresses: Default::default(),
             backoff: Arc::new(Mutex::new(AttachBackoff::default())),
             denials: Mutex::new(DenialWatch::default()),
@@ -879,16 +883,18 @@ impl BleCentral {
         result.map_err(|err| if held && err.contains("timed out") { format!("{err}{LEFTOVER}") } else { err })
     }
 
-    /// Quarantine evidence for a native operation witchat gave up on: the
-    /// latch lasts for this radio owner's lifetime. No pinned backend offers
-    /// a settlement signal for it — WinRT cancels a dropped
+    /// Quarantine evidence for a dropped async native future: no pinned
+    /// backend offers a settlement signal for it — WinRT cancels a dropped
     /// `IAsyncOperation` without acknowledgment and btleplug keeps no
     /// per-operation handle to query, and on BlueZ dropping the future only
     /// discards the D-Bus reply while the daemon may still be processing
-    /// the call — so a later connect or disconnect on the same device
-    /// proves only itself, never the earlier operation. The designed
-    /// recovery is a radio cycle: a fresh `BleCentral` starts with an empty
-    /// quarantine (see `NeedsReset`).
+    /// the call — so the latch lasts for this radio owner's lifetime, and a
+    /// later connect or disconnect on the same device proves only itself,
+    /// never the earlier operation. A blocking call registered in
+    /// `native_tasks` is different: the tracker knows when its thread
+    /// returned, so it counts only until then. The designed recovery is a
+    /// radio cycle: a fresh `BleCentral` starts with an empty quarantine
+    /// (see `NeedsReset`).
     fn note_cancelled_attach(&self) {
         self.native_operation_unknown.store(true, Ordering::SeqCst);
     }
@@ -1424,7 +1430,9 @@ impl BleCentral {
             Vec::<String>::new(),
             Vec::<String>::new(),
         );
-        let native_settled = !self.native_operation_unknown.load(Ordering::SeqCst) && self.write_fence.is_settled();
+        let native_settled = !self.native_operation_unknown.load(Ordering::SeqCst)
+            && self.write_fence.is_settled()
+            && self.native_tasks.outstanding() == 0;
         // Confirmed negatives only count once every native operation that
         // could still change the census has settled; the same settlement
         // gate applies on Windows and Linux.

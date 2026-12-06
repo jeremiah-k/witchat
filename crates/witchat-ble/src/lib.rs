@@ -16,6 +16,7 @@ mod denials;
 mod gatt_probe;
 mod link_limit;
 mod native;
+mod native_tasks;
 pub mod peripheral;
 pub mod radio;
 pub mod report;

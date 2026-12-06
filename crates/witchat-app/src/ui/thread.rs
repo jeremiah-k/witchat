@@ -5,7 +5,7 @@ use super::markup;
 use super::view::{BOLD, ITALIC, SYMBOL};
 use super::{App, Message};
 use crate::inbox::{Conversation, Entry, Media};
-use crate::mesh_worker::Delivery;
+use crate::mesh_worker::{Delivery, FileSendStatus};
 use crate::theme;
 use chrono::NaiveDate;
 use iced::widget::text::Span;
@@ -361,29 +361,22 @@ fn rich(spans: Vec<Span<'static, Message>>) -> text::Rich<'static, Message, iced
 /// Upload progress, or the DM delivery mark, for our own lines.
 fn status_spans(inbox: &crate::inbox::Inbox, line: &witchat_core::ChatLine) -> Vec<Span<'static, Message>> {
     let mut spans = Vec::new();
-    let sending = if line.is_self { inbox.sending(&line.id) } else { None };
-    let state = if line.is_self && line.is_private { inbox.delivery(&line.id) } else { None };
-    // A positive receipt outranks an uncertain handoff and any remaining
-    // progress: the file reached the recipient, whatever the native
-    // handoff reported, so only the delivery mark is shown.
-    let received = matches!(state, Some(Delivery::Delivered | Delivery::Read));
-    if !received {
-        if let Some(uncertain) = inbox.transfer_failed(&line.id).filter(|_| line.is_self) {
-            let mark = if uncertain { " ! handoff unconfirmed" } else { " ! no handoff" };
-            spans.push(span(mark).color(theme::ALERT).size(11));
-            return spans;
-        }
-        if let Some(percent) = sending.filter(|p| *p < 100) {
-            spans.push(span(format!(" sending {percent}%")).color(theme::GRAY).size(11));
-            return spans;
-        }
-        if line.is_self && !line.is_private && sending == Some(100) {
-            spans.push(span(" handed off").color(theme::GREEN_DIM).size(11));
-            return spans;
-        }
+    if !line.is_self {
+        return spans;
     }
-    if line.is_self && line.is_private {
-        let (mark, color) = match state {
+    let delivery = inbox.delivery(&line.id);
+    // A terminal DM receipt outranks any remaining handoff evidence: what
+    // the recipient received says more than what the local radio handed off.
+    let terminal_delivery =
+        line.is_private && matches!(delivery, Some(Delivery::Delivered | Delivery::Read | Delivery::Failed));
+    if let Some(status) = inbox.file_send(&line.id).filter(|_| !terminal_delivery) {
+        let color = match status {
+            FileSendStatus::Sending(_) | FileSendStatus::HandedOff => theme::GRAY,
+            FileSendStatus::Unconfirmed | FileSendStatus::NoHandoff => theme::ALERT,
+        };
+        spans.push(span(format!(" {status}")).color(color).size(11));
+    } else if line.is_private {
+        let (mark, color) = match delivery {
             Some(Delivery::Read) => (" ✓✓", theme::GREEN),
             Some(Delivery::Delivered) => (" ✓", theme::GREEN_DIM),
             Some(Delivery::Failed) => (" ! not delivered", theme::ALERT),
@@ -481,8 +474,8 @@ mod tests {
     #[test]
     fn a_positive_receipt_shows_the_delivery_mark_not_the_handoff_failure() {
         let mut inbox = crate::inbox::Inbox::default();
-        inbox.set_sending("m".into(), 40);
-        inbox.set_transfer_failed("m".into(), true);
+        inbox.set_file_send("m".into(), FileSendStatus::Sending(40));
+        inbox.set_file_send("m".into(), FileSendStatus::Unconfirmed);
         inbox.set_delivery("m".into(), Delivery::Delivered);
         assert_eq!(span_texts(&inbox, "m"), [" ✓"], "the receipt outranks the uncertain handoff");
         inbox.set_delivery("m".into(), Delivery::Read);
@@ -492,9 +485,9 @@ mod tests {
     #[test]
     fn without_a_receipt_the_handoff_failure_is_shown() {
         let mut inbox = crate::inbox::Inbox::default();
-        inbox.set_sending("m".into(), 40);
-        inbox.set_transfer_failed("m".into(), true);
-        assert_eq!(span_texts(&inbox, "m"), [" ! handoff unconfirmed"]);
+        inbox.set_file_send("m".into(), FileSendStatus::Sending(40));
+        inbox.set_file_send("m".into(), FileSendStatus::Unconfirmed);
+        assert_eq!(span_texts(&inbox, "m"), [" BLE handoff unconfirmed"]);
     }
 
     #[test]
@@ -502,10 +495,10 @@ mod tests {
         let mut inbox = crate::inbox::Inbox::default();
         let mut line = self_private_line("p");
         line.is_private = false;
-        inbox.set_sending("p".into(), 30);
+        inbox.set_file_send("p".into(), FileSendStatus::Sending(30));
         assert_eq!(span_texts_for(&inbox, &line), [" sending 30%"]);
-        inbox.set_sending("p".into(), 100);
-        assert_eq!(span_texts_for(&inbox, &line), [" handed off"]);
+        inbox.set_file_send("p".into(), FileSendStatus::HandedOff);
+        assert_eq!(span_texts_for(&inbox, &line), [" handed to BLE"]);
     }
 
     #[test]

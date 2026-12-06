@@ -1,7 +1,7 @@
 //! In-memory conversation state for the GUI: message lines, unread counts,
 //! DM delivery state, and which received DMs still need a read receipt.
 
-use crate::mesh_worker::Delivery;
+use crate::mesh_worker::{Delivery, FileSendStatus};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use witchat_core::ChatLine;
@@ -64,9 +64,8 @@ pub struct Inbox {
     lines: Vec<Entry>,
     unread: HashMap<Conversation, usize>,
     delivery: HashMap<String, Delivery>,
-    /// Percent of an outgoing file handed to the radio, by line id.
-    sending: HashMap<String, u8>,
-    transfer_failed: HashMap<String, bool>,
+    /// Local send status by outgoing file line id.
+    file_sends: HashMap<String, FileSendStatus>,
     /// Line ids with a file send still in flight: the send echo registers
     /// it, progress keeps it, completion and failure retire it, and
     /// removing the lines retires it with them. Terminal updates for ids
@@ -189,34 +188,34 @@ impl Inbox {
         self.delivery.get(message_id).copied()
     }
 
-    pub fn set_sending(&mut self, line_id: String, percent: u8) {
-        self.transfer_failed.remove(&line_id);
-        if percent >= 100 {
-            self.active_sends.remove(&line_id);
-        } else {
-            self.active_sends.insert(line_id.clone());
+    pub fn set_file_send(&mut self, line_id: String, status: FileSendStatus) {
+        match status {
+            // Progress keeps the send in flight; a full handoff retires it.
+            FileSendStatus::Sending(percent) => {
+                if percent >= 100 {
+                    self.active_sends.remove(&line_id);
+                } else {
+                    self.active_sends.insert(line_id.clone());
+                }
+            }
+            FileSendStatus::HandedOff => {
+                self.active_sends.remove(&line_id);
+            }
+            // Terminal only for a transfer still in flight: a failure for a
+            // retired id — the send completed, failed once, or its line was
+            // cleared — would recreate state nothing shows and keep it until
+            // the next prune.
+            FileSendStatus::Unconfirmed | FileSendStatus::NoHandoff => {
+                if !self.active_sends.remove(&line_id) {
+                    return;
+                }
+            }
         }
-        self.sending.insert(line_id, percent.min(100));
+        self.file_sends.insert(line_id, status);
     }
 
-    pub fn set_transfer_failed(&mut self, line_id: String, uncertain: bool) {
-        // Terminal only for a transfer still in flight: a failure for a
-        // retired id — the send completed, failed once, or its line was
-        // cleared — would recreate state nothing shows and keep it until
-        // the next prune.
-        if !self.active_sends.remove(&line_id) {
-            return;
-        }
-        self.sending.remove(&line_id);
-        self.transfer_failed.insert(line_id, uncertain);
-    }
-
-    pub fn transfer_failed(&self, line_id: &str) -> Option<bool> {
-        self.transfer_failed.get(line_id).copied()
-    }
-
-    pub fn sending(&self, line_id: &str) -> Option<u8> {
-        self.sending.get(line_id).copied()
+    pub fn file_send(&self, line_id: &str) -> Option<FileSendStatus> {
+        self.file_sends.get(line_id).copied()
     }
 
     pub fn visible(&self, conv: &Conversation) -> Vec<&Entry> {
@@ -242,7 +241,7 @@ impl Inbox {
     /// `/clear`: forget everything shown in `conv`.
     pub fn clear(&mut self, conv: &Conversation) {
         self.lines.retain(|e| e.conv != *conv);
-        self.prune_transfer_failures();
+        self.prune_file_sends();
         self.unread.remove(conv);
         self.revision += 1;
     }
@@ -250,13 +249,13 @@ impl Inbox {
     /// Drop non-system lines matching `pred` (used when blocking a sender).
     pub fn remove_where(&mut self, pred: impl Fn(&Entry) -> bool) {
         self.lines.retain(|e| e.system || !pred(e));
-        self.prune_transfer_failures();
+        self.prune_file_sends();
         self.revision += 1;
     }
 
-    fn prune_transfer_failures(&mut self) {
+    fn prune_file_sends(&mut self) {
         let lines = &self.lines;
-        self.transfer_failed.retain(|id, _| lines.iter().any(|e| e.line.id == *id));
+        self.file_sends.retain(|id, _| lines.iter().any(|e| e.line.id == *id));
         self.active_sends.retain(|id| lines.iter().any(|e| e.line.id == *id));
     }
 
@@ -332,10 +331,10 @@ mod tests {
         let mut inbox = Inbox::default();
         let dm = Conversation::Dm("0011223344556677".into());
         inbox.push_media(self_file_line("f"), test_media(), &dm);
-        inbox.set_sending("f".into(), 40);
+        inbox.set_file_send("f".into(), FileSendStatus::Sending(40));
         inbox.clear(&dm);
-        inbox.set_transfer_failed("f".into(), false);
-        assert_eq!(inbox.transfer_failed("f"), None, "a cleared send's late failure is stale");
+        inbox.set_file_send("f".into(), FileSendStatus::NoHandoff);
+        assert_eq!(inbox.file_send("f"), None, "a cleared send's late failure is stale");
     }
 
     #[test]
@@ -345,8 +344,8 @@ mod tests {
         // The send echo registers the transfer, so a refusal emitted before
         // any progress event still lands on the line.
         inbox.push_media(self_file_line("f"), test_media(), &dm);
-        inbox.set_transfer_failed("f".into(), true);
-        assert_eq!(inbox.transfer_failed("f"), Some(true));
+        inbox.set_file_send("f".into(), FileSendStatus::Unconfirmed);
+        assert_eq!(inbox.file_send("f"), Some(FileSendStatus::Unconfirmed));
     }
 
     #[test]
@@ -354,17 +353,20 @@ mod tests {
         let mut inbox = Inbox::default();
         let dm = Conversation::Dm("aa".into());
         inbox.push_media(self_file_line("f"), test_media(), &dm);
-        inbox.set_sending("f".into(), 40);
-        inbox.set_transfer_failed("f".into(), true);
-        assert_eq!(inbox.transfer_failed("f"), Some(true));
-        inbox.set_transfer_failed("f".into(), false);
-        assert_eq!(inbox.transfer_failed("f"), Some(true), "a second failure is stale");
+        inbox.set_file_send("f".into(), FileSendStatus::Sending(40));
+        inbox.set_file_send("f".into(), FileSendStatus::Unconfirmed);
+        assert_eq!(inbox.file_send("f"), Some(FileSendStatus::Unconfirmed));
+        inbox.set_file_send("f".into(), FileSendStatus::NoHandoff);
+        assert_eq!(inbox.file_send("f"), Some(FileSendStatus::Unconfirmed), "a second failure is stale");
         // A completed send retires the transfer: a later failure is stale.
         let mut inbox = Inbox::default();
         inbox.push_media(self_file_line("g"), test_media(), &dm);
-        inbox.set_sending("g".into(), 100);
-        inbox.set_transfer_failed("g".into(), false);
-        assert_eq!(inbox.transfer_failed("g"), None, "a failure after completion is stale");
+        inbox.set_file_send("g".into(), FileSendStatus::Sending(100));
+        inbox.set_file_send("g".into(), FileSendStatus::NoHandoff);
+        assert!(
+            !matches!(inbox.file_send("g"), Some(FileSendStatus::NoHandoff | FileSendStatus::Unconfirmed)),
+            "a failure after completion is stale"
+        );
     }
 
     #[test]

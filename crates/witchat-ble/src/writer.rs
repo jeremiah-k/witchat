@@ -430,6 +430,9 @@ mod tests {
     struct FakeGatt {
         writes: Script<()>,
         stall_write: bool,
+        /// When set, writes wait for a release before running the script, so
+        /// a test can stamp between enqueue and completion.
+        hold_write: Option<Arc<tokio::sync::Notify>>,
         disconnects: Script<()>,
         write_calls: Arc<AtomicU32>,
         disconnect_calls: Arc<AtomicU32>,
@@ -444,6 +447,7 @@ mod tests {
             Self {
                 writes: Arc::new(std::sync::Mutex::new(writes.into())),
                 stall_write: false,
+                hold_write: None,
                 disconnects: Arc::new(std::sync::Mutex::new(VecDeque::from([Ok(())]))),
                 write_calls: Arc::new(AtomicU32::new(0)),
                 disconnect_calls: Arc::new(AtomicU32::new(0)),
@@ -476,6 +480,9 @@ mod tests {
 
         async fn write(&self, _: &Characteristic, _data: &[u8], _kind: WriteType) -> Result<(), String> {
             self.write_calls.fetch_add(1, Ordering::SeqCst);
+            if let Some(gate) = &self.hold_write {
+                gate.notified().await;
+            }
             if self.stall_write {
                 std::future::pending().await
             } else {
@@ -750,15 +757,27 @@ mod tests {
 
     #[tokio::test]
     async fn a_receipt_stamps_when_the_writer_recorded_it() {
+        // Hold the native write in flight after the enqueue, then release it:
+        // an enqueue-time stamp would sit before the release.
         let h = Harness::new();
-        let gatt = FakeGatt::new(vec![Ok(())]);
+        let mut gatt = FakeGatt::new(vec![Ok(())]);
+        let gate = Arc::new(tokio::sync::Notify::new());
+        gatt.hold_write = Some(gate.clone());
         let tx = h.run("AA:BB", gatt.clone()).await;
-        let sent = tokio::time::Instant::now();
         let (frame, receipt) = WriteFrame::tracked(vec![1]);
         tx.send(frame).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while gatt.calls().0 == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the write never started");
+        let released = tokio::time::Instant::now();
+        gate.notify_one();
         let settled = tokio::time::timeout(Duration::from_secs(2), receipt).await.unwrap().unwrap();
         assert_eq!(settled.result, crate::write_frame::WriteResult::HandedOff);
-        assert!(settled.completed_at >= sent, "the stamp is the completion, not the send");
+        assert!(settled.completed_at >= released, "the stamp is the completion, not the send");
         assert!(settled.completed_at <= tokio::time::Instant::now());
     }
 

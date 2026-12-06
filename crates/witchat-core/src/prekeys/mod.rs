@@ -90,10 +90,12 @@ impl MeshRouter {
         match self.bound_signing_key(sender, &bundle.noise_static) {
             Some(key) => {
                 out.accepted = self.ingest_bundle(&bundle, packet, &key);
-                if out.accepted && self.mark_seen(packet, &mut out.duplicate) {
-                    if !packet.is_rsr {
-                        self.peers.touch(sender);
-                    }
+                // A sync response carries `ttl = 0` and can never be relayed.
+                // Marking it seen would make the first live copy look like a
+                // duplicate, and a live copy seen first would let the
+                // historical one cancel its pending relay.
+                if out.accepted && !packet.is_rsr && self.mark_seen(packet, &mut out.duplicate) {
+                    self.peers.touch(sender);
                     out.relay = self.maybe_relay(packet);
                 }
             }
@@ -106,13 +108,21 @@ impl MeshRouter {
     }
 
     /// A verified announce from `owner` landed; retry its waiting bundle.
-    pub(crate) fn drain_prekey_bundle(&mut self, owner: &PeerId) {
+    pub(crate) fn drain_prekey_bundle(&mut self, owner: &PeerId, out: &mut Ingest) {
         let Some(packet) = self.prekeys.pending.remove(&owner.hex) else { return };
         let Some(bundle) = PrekeyBundle::decode(&packet.payload) else { return };
-        if let Some(key) = self.bound_signing_key(owner, &bundle.noise_static) {
-            // Cache the verified deferred bundle; its first live arrival can
-            // still be relayed once the peer has an announce-bound key.
-            self.ingest_bundle(&bundle, &packet, &key);
+        let Some(key) = self.bound_signing_key(owner, &bundle.noise_static) else { return };
+        if !self.ingest_bundle(&bundle, &packet, &key) {
+            return;
+        }
+        // The parked copy is verified now, so a peer that can only hear us
+        // still gets the publication. It rides the outbox because the
+        // announce that verified it owns `out.relay`; historical copies stay
+        // out of the relay path.
+        if !packet.is_rsr && self.mark_seen(&packet, &mut out.duplicate) {
+            if let Some(relay) = self.maybe_relay(&packet) {
+                out.outbox.push(relay);
+            }
         }
     }
 

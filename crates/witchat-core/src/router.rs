@@ -278,7 +278,7 @@ impl MeshRouter {
                         out.events.push(MeshEvent::PeerKnown(sender.clone(), nick));
                     }
                     if verified {
-                        self.drain_prekey_bundle(&sender);
+                        self.drain_prekey_bundle(&sender, out);
                     }
                 }
                 None => {
@@ -310,7 +310,7 @@ impl MeshRouter {
                     let direct = trust.direct;
                     let peer = self.peers.upsert_announce(sender.clone(), ann, trust);
                     if trust.verified {
-                        self.drain_prekey_bundle(&sender);
+                        self.drain_prekey_bundle(&sender, out);
                     }
                     if direct {
                         out.outbox.extend(self.maybe_request_sync(&sender));

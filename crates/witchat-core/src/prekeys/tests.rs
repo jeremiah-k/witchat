@@ -247,3 +247,31 @@ fn unverified_bundle_does_not_complete_its_fragment_stream() {
     assert_eq!(dave.prekeys.bundles.len(), 1);
     assert!(dave.completed_streams.contains(&(genuine.sender_id, id)));
 }
+
+#[test]
+fn a_deferred_live_bundle_is_relayed_once_its_announce_verifies() {
+    let (mut bob, mut dave) = (publisher("bob"), router("dave"));
+    let bundle = bob.build_prekey_bundle(false).unwrap();
+    let parked = dave.ingest_packet(bundle.clone());
+    assert!(!parked.accepted && parked.relay.is_none(), "unverified bundles wait for their owner");
+    let announce = dave.ingest_packet(bob.build_announce().unwrap());
+    let relayed = of_type(&announce.outbox, MessageType::PrekeyBundle);
+    assert_eq!(relayed.len(), 1, "a peer that can only hear us still gets the publication");
+    assert_eq!(dave.prekeys.bundles.len(), 1);
+    let live = dave.ingest_packet(bundle);
+    assert!(live.relay.is_none(), "the live copy is already accounted for");
+}
+
+#[test]
+fn a_sync_response_bundle_does_not_shadow_the_live_relay() {
+    let (mut bob, mut dave) = (publisher("bob"), router("dave"));
+    meet(&bob, &mut dave);
+    let live = bob.build_prekey_bundle(false).unwrap();
+    let mut historical = live.clone();
+    historical.is_rsr = true;
+    let replay = dave.ingest_packet(historical);
+    assert!(replay.accepted, "a historical bundle is still verified and cached");
+    assert!(replay.relay.is_none() && replay.duplicate.is_none(), "ttl 0 cannot be relayed");
+    let forwarded = dave.ingest_packet(live);
+    assert!(forwarded.relay.is_some(), "the first live copy still reaches the relay path");
+}

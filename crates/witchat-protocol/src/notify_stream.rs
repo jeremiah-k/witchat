@@ -52,9 +52,9 @@ impl NotificationStreamAssembler {
         self.started_at = None;
     }
 
-    fn discard_leading_padding(&mut self) -> bool {
+    fn discard_leading_padding(&mut self, now: Instant) -> bool {
         let first = match self.buffer.first().copied() {
-            Some(b) => b,
+            Some(first) => first,
             None => return false,
         };
         if first == 1 || first == 2 {
@@ -69,6 +69,9 @@ impl NotificationStreamAssembler {
         }
         self.buffer.drain(..padding_length);
         self.last_chunk = None;
+        // Whatever follows the padding starts a new frame, so its age must not
+        // inherit the discarded bytes' origin.
+        self.started_at = Some(now);
         true
     }
 
@@ -106,10 +109,12 @@ impl NotificationStreamAssembler {
         while self.buffer.len() >= min_prefix {
             let version = self.buffer[0];
             if version != 1 && version != 2 {
-                if self.discard_leading_padding() {
+                if self.discard_leading_padding(now) {
                     continue;
                 }
                 dropped.push(self.buffer.remove(0));
+                // The dropped byte exposed a different frame candidate.
+                self.started_at = Some(now);
                 continue;
             }
             let header_size = match version {
@@ -117,6 +122,7 @@ impl NotificationStreamAssembler {
                 2 => V2_HEADER_SIZE,
                 _ => {
                     dropped.push(self.buffer.remove(0));
+                    self.started_at = Some(now);
                     continue;
                 }
             };
@@ -160,6 +166,17 @@ impl NotificationStreamAssembler {
                 break;
             }
 
+            // A compressed payload must be able to hold its decoded-size
+            // field. Check that from the header alone: a routed header that
+            // has not delivered its route count yet must not keep an
+            // already-invalid prefix pending.
+            let raw_len_bytes = if version == 2 { 4 } else { 2 };
+            if is_compressed && payload_length <= raw_len_bytes {
+                self.reset_state();
+                did_reset = true;
+                break;
+            }
+
             let mut frame_length = frame_prefix + payload_length;
             if has_recipient {
                 frame_length += RECIPIENT_ID_SIZE;
@@ -177,12 +194,6 @@ impl NotificationStreamAssembler {
             }
 
             if is_compressed {
-                let raw_len_bytes = if version == 2 { 4 } else { 2 };
-                if payload_length <= raw_len_bytes {
-                    self.reset_state();
-                    did_reset = true;
-                    break;
-                }
                 let payload_start = frame_length - payload_length - if has_signature { SIGNATURE_SIZE } else { 0 };
                 if let Some(prefix) = self.buffer.get(payload_start..payload_start + raw_len_bytes) {
                     let decoded_size = if version == 2 {
@@ -208,10 +219,10 @@ impl NotificationStreamAssembler {
             frames.push(self.buffer[..frame_length].to_vec());
             self.buffer.drain(..frame_length);
             self.started_at = Some(now);
-            let _ = self.discard_leading_padding();
+            let _ = self.discard_leading_padding(now);
         }
 
-        self.discard_leading_padding();
+        self.discard_leading_padding(now);
 
         if !self.buffer.is_empty() && self.buffer.iter().all(|b| *b == 0) {
             self.reset_state();
@@ -468,6 +479,39 @@ mod tests {
         let result = asm.append(&compressed);
         assert!(result.reset);
         assert!(result.frames.is_empty() && !asm.is_pending());
+        let frame = sample();
+        assert_eq!(asm.append(&frame).frames, vec![frame]);
+    }
+    #[test]
+    fn discarded_padding_does_not_age_the_next_frame() {
+        // Padding at t=0, then a frame that only completes at t=580s. Without
+        // an age origin reset the surviving frame would be abandoned at 600s
+        // even though no chunk gap reached the idle bound.
+        let frame = sample();
+        let mut padding = vec![4u8; 4];
+        padding.extend_from_slice(&frame);
+        let mut asm = NotificationStreamAssembler::new();
+        let start = Instant::now();
+        assert!(asm.append_at(&padding[..4], start).frames.is_empty());
+        let mut frames = Vec::new();
+        for (i, chunk) in frame.chunks(20).enumerate() {
+            let at = start + Duration::from_secs(20 + i as u64 * 20);
+            frames.extend(asm.append_at(chunk, at).frames);
+        }
+        assert_eq!(frames, vec![frame], "a frame behind discarded padding keeps its own age origin");
+    }
+
+    #[test]
+    fn an_undersized_compressed_claim_resets_before_route_metadata() {
+        // A routed v2 header declaring a three-byte compressed payload cannot
+        // hold its four-byte decoded-size field. Only the fixed header and
+        // sender have arrived, so the route count is still unknown.
+        let mut routed = v2_wire(MessageType::FileTransfer as u8, FLAG_IS_COMPRESSED | FLAG_HAS_ROUTE, 3);
+        routed.truncate(V2_HEADER_SIZE + SENDER_ID_SIZE);
+        let mut asm = NotificationStreamAssembler::new();
+        let result = asm.append(&routed);
+        assert!(result.reset, "an impossible compressed claim must not stay pending");
+        assert!(!asm.is_pending());
         let frame = sample();
         assert_eq!(asm.append(&frame).frames, vec![frame]);
     }

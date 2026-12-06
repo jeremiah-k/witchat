@@ -993,6 +993,33 @@ mod tests {
         assert_eq!(gatt.calls(), (0, 0), "the replacement's writer owns the radio");
     }
 
+    #[tokio::test]
+    async fn a_started_frame_is_never_settled_as_refused_by_the_alternate_admission() {
+        // The first write starts and fails; the alternate admission is then
+        // refused. The receipt stays uncertain because the started
+        // operation may still have reached the radio.
+        let gatt = FakeGatt::new(vec![Err("write refused".into())]);
+        let (frame, receipt) = WriteFrame::tracked(vec![1]);
+        let admitted = std::cell::Cell::new(false);
+        let result = write_frame(
+            &gatt,
+            &characteristic(),
+            WriteType::WithoutResponse,
+            &frame,
+            &LinkLimit::unknown(),
+            |_| {
+                let first = !admitted.replace(true);
+                std::future::ready(first && frame.try_start())
+            },
+            &mut false,
+        )
+        .await;
+        assert_eq!(result, Err(WriteAttempt::Native("write refused".into())));
+        frame.fail();
+        assert_eq!(receipt.await.unwrap().result, crate::write_frame::WriteResult::Uncertain);
+        assert_eq!(gatt.calls().0, 1, "exactly the first write started");
+    }
+
     #[test]
     fn writer_ids_match_inbound_link_addresses_across_platforms() {
         // Windows: the writer id is the address itself.

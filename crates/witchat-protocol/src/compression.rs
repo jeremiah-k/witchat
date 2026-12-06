@@ -96,4 +96,18 @@ mod tests {
         assert!(decompress(&bomb, 1000).is_none());
         assert!(read_exactly(std::io::repeat(0), 1000).is_none(), "an endless stream must stop at the cap");
     }
+
+    /// Android `CompressionUtil.decompressExact` inflates raw DEFLATE
+    /// (`Inflater(nowrap = true)`), trying zlib only when the first bytes
+    /// look like a zlib header. The wire stream must therefore stay raw.
+    #[test]
+    fn wire_stream_is_raw_deflate_without_a_zlib_header() {
+        let text = b"bitchat ".repeat(40);
+        let encoded = compress(&text).unwrap();
+        assert_ne!(encoded[0], 0x78, "a zlib header would send peers into the zlib path first");
+        let mut decoded = Vec::new();
+        DeflateDecoder::new(encoded.as_slice()).read_to_end(&mut decoded).unwrap();
+        assert_eq!(decoded, text);
+        assert!(decompress(&encoded, text.len()).is_some());
+    }
 }

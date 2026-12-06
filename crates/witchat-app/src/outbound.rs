@@ -341,6 +341,9 @@ impl<S: FrameSink> Outbound<S> {
             progress,
         };
         if let Err(err) = lane.send(job) {
+            // A job the lane refused never reaches `step`, so a drained
+            // key would stay in flight until restart; end the claim here.
+            release_claim(&err.0);
             if let Some(id) = err.0.progress {
                 let _ = self.evt_tx.send(UiEvent::TransferFailed { id, uncertain: false });
             }
@@ -1428,6 +1431,41 @@ mod tests {
         let (recipient, message_id) = (fanout::recipient(&packet).unwrap(), fanout::message_id(&packet));
         assert!(!spool.lock().unwrap().in_flight(&recipient, &message_id), "the guard cleared");
         assert!(spool.lock().unwrap().drain(Instant::now()).is_empty());
+    }
+
+    #[test]
+    fn a_flush_whose_lane_is_gone_releases_the_key_it_claimed() {
+        let mut packet = packet(MessageType::NoiseEncrypted, 200);
+        packet.recipient_id = Some([2; 8]);
+        let (recipient, message_id) = (fanout::recipient(&packet).unwrap(), fanout::message_id(&packet));
+        let spool = Arc::new(Mutex::new(RelaySpool::default()));
+        spool.lock().unwrap().hold_reported(
+            &packet,
+            recipient.clone(),
+            message_id.clone(),
+            Instant::now(),
+            None,
+            false,
+        );
+        // A worker that died between the drain and the settle: the lane
+        // accepts nothing, so the drained key's fate is decided at enqueue.
+        let (urgent_tx, urgent_rx) = unbounded_channel();
+        let (bulk_tx, bulk_rx) = unbounded_channel();
+        drop((urgent_rx, bulk_rx));
+        let (evt_tx, _evt_rx) = std::sync::mpsc::channel();
+        let outbound = Outbound::<Recorder> {
+            lanes: Some((urgent_tx, bulk_tx)),
+            evt_tx,
+            central: None,
+            stats: Arc::new(Mutex::new(SendStats::default())),
+            links: Arc::default(),
+            spool: spool.clone(),
+        };
+        outbound.flush_spool();
+        assert!(
+            !spool.lock().unwrap().in_flight(&recipient, &message_id),
+            "the refused enqueue releases its claim, or later arrivals of the key are dropped forever"
+        );
     }
 
     #[tokio::test]

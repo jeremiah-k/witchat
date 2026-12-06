@@ -152,6 +152,36 @@ async fn a_send_with_no_links_reports_no_link_honestly() {
 }
 
 #[tokio::test]
+async fn a_write_left_in_flight_is_partial_with_uncertainty_not_no_link() {
+    // A native deadline that expires after the write was submitted arrives
+    // as a handoff entry without a handoff. That is not a refusal: the
+    // result must stay partial and uncertain, never no_link.
+    let mut h = harness(&[LINK_OUT]).await;
+    h.radio.script_receipts(&[vec![false]]);
+    h.wait_for("radio_state").await;
+    h.line(r#"{"v":1,"type":"send_public","request_id":"r4","text":"maybe out"}"#).await;
+    let done = h.wait_for_matching("send_result", |v| v["state"] != "queued").await;
+    assert_eq!(done["state"], "partial");
+    assert_eq!(done["uncertain"], true);
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_writer_refused_before_any_submission_reports_no_link() {
+    // No handoff entry at all models a refusal before a native call: with
+    // the only writer refusing, the send falls to no_link without
+    // uncertainty, which is what keeps the parent's retry decision honest.
+    let mut h = harness(&[LINK_OUT]).await;
+    h.radio.script_receipts(&[vec![]]);
+    h.wait_for("radio_state").await;
+    h.line(r#"{"v":1,"type":"send_public","request_id":"r5","text":"refused"}"#).await;
+    let done = h.wait_for_matching("send_result", |v| v["state"] != "queued").await;
+    assert_eq!(done["state"], "no_link");
+    assert_eq!(done["uncertain"], Value::Null);
+    h.stop().await;
+}
+
+#[tokio::test]
 async fn loss_of_the_remaining_writer_reports_partial() {
     let mut h = harness(&[]).await;
     h.radio.alternating(&[LINK_OUT], &[LINK_IN]);

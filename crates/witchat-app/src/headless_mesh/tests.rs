@@ -26,6 +26,9 @@ struct FakeState {
     /// Accept every other frame on the second list, to model a packet
     /// whose frames split across two links.
     alternate: Option<(Vec<String>, Vec<String>)>,
+    /// Per tracked broadcast, in order: the handoff result of each accepted
+    /// link, in order. Absent entries keep their writer's handoff.
+    receipts: VecDeque<Vec<bool>>,
     released: bool,
     release_report: Option<ShutdownReport>,
     release_gate: Option<(tokio::sync::oneshot::Sender<()>, tokio::sync::oneshot::Receiver<()>)>,
@@ -51,6 +54,14 @@ impl FakeRadio {
     fn alternating(&self, first: &[&str], second: &[&str]) {
         let to_vec = |links: &[&str]| links.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         self.state.lock().unwrap().alternate = Some((to_vec(first), to_vec(second)));
+    }
+
+    /// Script the handoff result of the next tracked broadcasts, one list
+    /// per broadcast, in order. An empty list models a writer whose frame
+    /// was refused before any native call; a `false` entry models a write
+    /// left in flight past its deadline.
+    fn script_receipts(&self, receipts: &[Vec<bool>]) {
+        self.state.lock().unwrap().receipts = receipts.iter().rev().cloned().collect();
     }
 
     fn set_default_links(&self, links: &[&str]) {
@@ -157,10 +168,20 @@ impl FrameSink for FakeRadio {
         skip: &[String],
         targets: Option<&[LinkKey]>,
     ) -> Vec<witchat_ble::LinkHandoff> {
-        self.write(frame, skip, targets)
-            .await
+        let links = self.write(frame, skip, targets).await;
+        let scripted = self.state.lock().unwrap().receipts.pop_front();
+        links
             .into_iter()
-            .map(|link| witchat_ble::LinkHandoff { link, handed_off: true })
+            .enumerate()
+            .filter_map(|(index, link)| match &scripted {
+                // Unscheduled broadcasts hand off. A scheduled broadcast
+                // reports only the links its list names, like the central
+                // reporting a refused frame as no entry at all.
+                None => Some(witchat_ble::LinkHandoff { link, handed_off: true }),
+                Some(receipts) => {
+                    receipts.get(index).map(|handed_off| witchat_ble::LinkHandoff { link, handed_off: *handed_off })
+                }
+            })
             .collect()
     }
 

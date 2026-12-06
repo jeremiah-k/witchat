@@ -56,6 +56,9 @@ const MAX_INFLIGHT_SENDS: usize = 16;
 const MAX_OUTBOUND_JOBS: usize = 128;
 const MAX_SYNC_REPLIES: usize = 512;
 const MAX_SYNC_REPLY_BYTES: usize = 4 * 1024 * 1024;
+/// Retry held relay packets every 5 s: a held packet lives one minute in
+/// the spool, so even with no link event it retries about a dozen times
+/// before the window closes.
 const SPOOL_DRAIN_EVERY: Duration = Duration::from_secs(5);
 const SYNC_REPLY_EVERY: Duration = Duration::from_millis(100);
 const SYNC_REPLY_LIFETIME: Duration = Duration::from_secs(60);
@@ -127,6 +130,7 @@ fn file_key(sender_hex: &str, timestamp_ms: u64, payload_digest: &[u8]) -> Strin
 struct HeadlessStats {
     frames_in: usize,
     messages_in: usize,
+    files_in: usize,
     relay_scheduled: usize,
     relay_cancelled: usize,
     dedup_drops: usize,

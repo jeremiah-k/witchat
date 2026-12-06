@@ -154,3 +154,23 @@ async fn packet_capacity_refuses_large_files_without_refusing_smaller_files() {
     assert!(result["frames"].as_u64().unwrap() > 1);
     h.stop().await;
 }
+
+#[tokio::test]
+async fn inbound_stats_count_messages_and_files_separately() {
+    let mut h = harness_with_files(&[LINK_OUT], true).await;
+    h.wait_for("hello").await;
+    h.connect_peer().await;
+    h.feed_message(h.node.message("one text", 1_700_000_000_000, DEFAULT_TTL, false)).await;
+    h.wait_for("message").await;
+    let bytes: Vec<u8> = (0_u32..1_500).map(|n| (n.wrapping_mul(2_654_435_761) >> 24) as u8).collect();
+    let packet = h.node.router.build_public_file_at(&file(bytes), 12_345).unwrap();
+    for fragment in witchat_protocol::split_packet(&packet, Some(180)).unwrap() {
+        h.feed_message(fragment.encode(false).unwrap()).await;
+    }
+    h.wait_for("file").await;
+    h.line(r#"{"v":1,"type":"radio_state"}"#).await;
+    let state = h.wait_for("radio_state").await;
+    assert_eq!(state["stats"]["messages_in"], 1, "one text message, not the file");
+    assert_eq!(state["stats"]["files_in"], 1, "one file, not the message");
+    h.stop().await;
+}

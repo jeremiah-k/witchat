@@ -47,11 +47,12 @@ Router-level dedup and fragment tables keep their existing caps. Clients must fi
   `ready` (scan startup confirmed), `reason` (current status or failure detail),
   `advertising`, `advertising_error` (peripheral setup failure or null),
   `links`, `link_ids`, `neighbors` (bound peers plus unbound writable links),
-  and `stats`: `frames_in`, `messages_in`, `relay_scheduled`,
+  and `stats`: `frames_in`, `messages_in`, `files_in`, `relay_scheduled`,
   `relay_cancelled`, `dedup_drops`, `channel_lagged`, `sends_admitted`,
   `sends_sent_local`, `sends_partial`, `sends_uncertain`, `sends_no_link`,
   `sends_refused`, `outbound_drops`, `sync_reply_drops`.
-  `sync_reply_drops` counts retained replies dropped at a retention bound,
+  `messages_in` counts `message` events and `files_in` counts `file`
+  events, each after deduplication. `sync_reply_drops` counts retained replies dropped at a retention bound,
   expired past their lifetime, or refused by the outbound queue; a full
   queue keeps the reply for the next retry tick.
   A working idle radio and a controller or registration failure differ in
@@ -206,7 +207,7 @@ original request active. A send that entered the lane carries its message
 | `no_link` | no link writer took any frame |
 | `no_radio` | no radio attached at all |
 | `overflow` | all 16 slots are in use or the outbound queue is full |
-| `too_large` | body over 32 KiB; not admitted |
+| `too_large` | body over 32 KiB of text or 96 KiB of file bytes; not admitted |
 | `invalid` | empty body; not admitted |
 
 Every result carries `request_id` and `state`, `key` from `queued` on (null for

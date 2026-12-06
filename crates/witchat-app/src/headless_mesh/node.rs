@@ -43,6 +43,7 @@ impl<S: HeadlessRadio> Node<S> {
             "stats": {
                 "frames_in": self.stats.frames_in,
                 "messages_in": self.stats.messages_in,
+                "files_in": self.stats.files_in,
                 "relay_scheduled": self.stats.relay_scheduled,
                 "relay_cancelled": self.stats.relay_cancelled,
                 "dedup_drops": self.stats.dedup_drops,
@@ -346,7 +347,6 @@ impl<S: HeadlessRadio> Node<S> {
                 self.seen_messages.remove(&oldest);
             }
         }
-        self.stats.messages_in += 1;
         true
     }
 
@@ -356,6 +356,7 @@ impl<S: HeadlessRadio> Node<S> {
         if !self.first_inbound_key(&key) {
             return;
         }
+        self.stats.messages_in += 1;
         self.emit(json!({
             "type": "message",
             "key": key,
@@ -375,6 +376,7 @@ impl<S: HeadlessRadio> Node<S> {
         if !self.first_inbound_key(&key) {
             return;
         }
+        self.stats.files_in += 1;
         self.emit(json!({
             "type": "file",
             "key": key,

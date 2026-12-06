@@ -76,7 +76,6 @@ impl MeshRouter {
     }
 
     pub(crate) fn handle_prekey_bundle(&mut self, sender: &PeerId, packet: &Packet, out: &mut Ingest) {
-        out.relay = self.maybe_relay(packet);
         let Some(bundle) = PrekeyBundle::decode(&packet.payload) else {
             self.drop_packet("prekey bundle undecodable");
             return;
@@ -89,7 +88,15 @@ impl MeshRouter {
             return;
         }
         match self.bound_signing_key(sender, &bundle.noise_static) {
-            Some(key) => out.accepted = self.ingest_bundle(&bundle, packet, &key),
+            Some(key) => {
+                out.accepted = self.ingest_bundle(&bundle, packet, &key);
+                if out.accepted && self.mark_seen(packet, &mut out.duplicate) {
+                    if !packet.is_rsr {
+                        self.peers.touch(sender);
+                    }
+                    out.relay = self.maybe_relay(packet);
+                }
+            }
             None if self.prekeys.pending.contains_key(&sender.hex) || self.prekeys.pending.len() < PENDING_CAP => {
                 tracing::debug!(owner = %sender.hex, "prekeys: bundle waits for a verified announce");
                 self.prekeys.pending.insert(sender.hex.clone(), packet.clone());
@@ -103,6 +110,8 @@ impl MeshRouter {
         let Some(packet) = self.prekeys.pending.remove(&owner.hex) else { return };
         let Some(bundle) = PrekeyBundle::decode(&packet.payload) else { return };
         if let Some(key) = self.bound_signing_key(owner, &bundle.noise_static) {
+            // Cache the verified deferred bundle; its first live arrival can
+            // still be relayed once the peer has an announce-bound key.
             self.ingest_bundle(&bundle, &packet, &key);
         }
     }

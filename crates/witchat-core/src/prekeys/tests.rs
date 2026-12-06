@@ -95,7 +95,9 @@ fn a_peer_seen_without_the_capability_gets_static_sealing() {
 #[test]
 fn bundles_wait_for_their_owners_announce() {
     let (mut bob, mut dave) = (publisher("bob"), router("dave"));
-    dave.ingest_packet(bob.build_prekey_bundle(false).unwrap());
+    let pending = dave.ingest_packet(bob.build_prekey_bundle(false).unwrap());
+    assert!(pending.relay.is_none());
+    assert!(!pending.accepted);
     assert!(dave.prekeys.bundles.is_empty(), "no announce-bound key yet");
     meet(&bob, &mut dave);
     assert_eq!(dave.prekeys.bundles.len(), 1);
@@ -111,14 +113,18 @@ fn forged_bundles_are_dropped() {
     let mut resigned = genuine.clone();
     resigned.timestamp += 1;
     sign_packet(&mut resigned, thief.identity.signing_key());
-    dave.ingest_packet(resigned);
+    let rejected = dave.ingest_packet(resigned);
+    assert!(!rejected.accepted);
+    assert!(rejected.relay.is_none());
     assert!(dave.prekeys.bundles.is_empty(), "packet signature must be the owner's");
 
     let mut rehomed = genuine.clone();
     rehomed.sender_id = thief.identity.sender_id();
     rehomed.timestamp += 2;
     sign_packet(&mut rehomed, thief.identity.signing_key());
-    dave.ingest_packet(rehomed);
+    let rejected = dave.ingest_packet(rehomed);
+    assert!(!rejected.accepted);
+    assert!(rejected.relay.is_none());
     assert!(dave.prekeys.bundles.is_empty(), "only the owner may publish its bundle");
 
     let mut bundle = PrekeyBundle::decode(&genuine.payload).unwrap();
@@ -127,7 +133,9 @@ fn forged_bundles_are_dropped() {
     tampered.payload = bundle.encode().unwrap();
     tampered.timestamp += 3;
     sign_packet(&mut tampered, bob.identity.signing_key());
-    dave.ingest_packet(tampered);
+    let rejected = dave.ingest_packet(tampered);
+    assert!(!rejected.accepted);
+    assert!(rejected.relay.is_none());
     assert!(dave.prekeys.bundles.is_empty(), "bundle signature covers its contents");
 
     dave.ingest_packet(genuine);
@@ -213,4 +221,29 @@ fn bundle_store_keeps_used_ids_across_updates() {
     assert!(store.assign("M3", &key, 30 + bundles::MAX_AGE_FOR_SEALING_MS + 1).is_none(), "stale");
     let reloaded = BundleStore::from_saved(store.saved());
     assert_eq!(reloaded.len(), 1);
+}
+
+#[test]
+fn unverified_bundle_does_not_complete_its_fragment_stream() {
+    let (mut bob, thief, mut dave) = (publisher("bob"), router("thief"), router("dave"));
+    meet(&bob, &mut dave);
+    let genuine = bob.build_prekey_bundle(false).unwrap();
+    let mut forged = genuine.clone();
+    sign_packet(&mut forged, thief.identity.signing_key());
+    let pieces = witchat_protocol::split_packet(&forged, Some(64)).unwrap();
+    let id = witchat_protocol::Fragment::decode(&pieces[0].payload).unwrap().id;
+    for piece in pieces {
+        let rejected = dave.ingest_packet(piece);
+        assert!(!rejected.accepted);
+        assert!(rejected.relay.is_none());
+    }
+    assert!(!dave.completed_streams.contains(&(genuine.sender_id, id)));
+    for mut piece in witchat_protocol::split_packet(&genuine, Some(64)).unwrap() {
+        let mut fragment = witchat_protocol::Fragment::decode(&piece.payload).unwrap();
+        fragment.id = id;
+        piece.payload = fragment.encode();
+        dave.ingest_packet(piece);
+    }
+    assert_eq!(dave.prekeys.bundles.len(), 1);
+    assert!(dave.completed_streams.contains(&(genuine.sender_id, id)));
 }

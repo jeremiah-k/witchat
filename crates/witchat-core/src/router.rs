@@ -159,8 +159,10 @@ impl MeshRouter {
         );
         // Fragment retention belongs to the assembler. A repair piece may
         // have been observed before its assembly was evicted or expired.
-        if !matches!(MessageType::from_u8(packet.type_id), Some(MessageType::Fragment | MessageType::VoiceFrame))
-            && !self.mark_seen(&packet, &mut out.duplicate)
+        if !matches!(
+            MessageType::from_u8(packet.type_id),
+            Some(MessageType::Fragment | MessageType::VoiceFrame | MessageType::PrekeyBundle)
+        ) && !self.mark_seen(&packet, &mut out.duplicate)
         {
             tracing::trace!(ty = type_name, "drop: duplicate");
             self.drop_packet("duplicate");
@@ -186,7 +188,9 @@ impl MeshRouter {
                         chunk = frag.data.len(),
                         "fragment"
                     );
-                    self.remember_public(&packet);
+                    if frag.original_type != MessageType::PrekeyBundle as u8 {
+                        self.remember_public(&packet);
+                    }
                     let broadcast = crate::gossip::Gossip::broadcast(&packet);
                     let original_type = frag.original_type;
                     if let Some((mut reassembled, history)) =
@@ -241,7 +245,12 @@ impl MeshRouter {
         // repeated frames must not keep an absent peer online, so
         // `handle_public_voice` touches the peer after its freshness,
         // signature and duplicate checks instead.
-        if !packet.is_rsr && packet.type_id != MessageType::VoiceFrame as u8 {
+        if !packet.is_rsr
+            && !matches!(
+                MessageType::from_u8(packet.type_id),
+                Some(MessageType::VoiceFrame | MessageType::PrekeyBundle)
+            )
+        {
             self.peers.touch(&sender);
         }
         let sender_hex = sender.hex.clone();

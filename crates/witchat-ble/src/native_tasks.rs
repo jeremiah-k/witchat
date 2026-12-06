@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 /// What one tracked blocking call reported.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) enum NativeOutcome<T> {
     /// The closure returned.
     Done(T),
@@ -22,6 +23,7 @@ pub(crate) enum NativeOutcome<T> {
 /// A handle to one tracked blocking call. Shareable: every waiter observes
 /// the same outcome, and the registry entry lives until the thread
 /// returned, whoever is waiting.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) struct NativeTask<T> {
     settlement: Arc<Settlement>,
     outcome: Arc<StdMutex<Option<Arc<NativeOutcome<T>>>>>,
@@ -34,6 +36,7 @@ impl<T> Clone for NativeTask<T> {
 }
 
 /// The verdict of one bounded [`NativeTask::wait`].
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) enum NativeWait<T> {
     /// The thread returned within the bound.
     Settled(Arc<NativeOutcome<T>>),
@@ -44,6 +47,7 @@ pub(crate) enum NativeWait<T> {
 
 impl<T> NativeTask<T> {
     /// Await the outcome within `bound`.
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub(crate) async fn wait(&self, bound: Duration) -> NativeWait<T> {
         match tokio::time::timeout(bound, self.settlement.settled()).await {
             Ok(()) => match self.outcome.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
@@ -57,10 +61,12 @@ impl<T> NativeTask<T> {
 
     /// Resolves once the thread returned; a result another waiter already
     /// observed is not handed out again here.
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub(crate) async fn settled(&self) {
         self.settlement.settled().await;
     }
 
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub(crate) fn is_settled(&self) -> bool {
         self.settlement.is_settled()
     }
@@ -114,6 +120,7 @@ impl NativeTasks {
     /// Run `work` on the blocking pool under the registry. The entry is
     /// removed exactly when the thread returned, whoever is waiting. The
     /// result is shared by reference with every waiter, hence `Sync`.
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub(crate) fn spawn<T, F>(&self, work: F) -> NativeTask<T>
     where
         T: Send + Sync + 'static,

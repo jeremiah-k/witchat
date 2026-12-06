@@ -104,16 +104,25 @@ pub fn save_report(report: &witchat_ble::ShutdownReport) {
 }
 
 fn save_report_to(path: &Path, report: &witchat_ble::ShutdownReport) -> std::io::Result<()> {
+    // Unknown observations are neither held nor confirmed disconnected:
+    // they stay recorded so the next census re-queries them.
     if report.os_held_links_known {
-        return save_to(path, &report.os_held_links);
+        let mut phones = report.os_held_links.clone();
+        phones.extend(report.os_unknown_links.iter().cloned());
+        phones.sort_unstable();
+        phones.dedup();
+        return save_to(path, &phones);
     }
+    let conclusive = !report.os_held_links.is_empty()
+        || !report.os_disconnected_links.is_empty()
+        || !report.os_unknown_links.is_empty();
     let mut phones = match load_from(path) {
         Ok(phones) => phones,
         Err(err) if err.kind() == std::io::ErrorKind::InvalidData => {
             // Preserve the damaged evidence before replacing the active
             // record. The fixed-name archive doubles as an incompleteness
             // marker later censuses read: the hidden line was never queried.
-            if report.os_held_links.is_empty() && report.os_disconnected_links.is_empty() {
+            if !conclusive {
                 return Ok(());
             }
             let damaged = fs::read(path)?;
@@ -134,6 +143,7 @@ fn save_report_to(path: &Path, report: &witchat_ble::ShutdownReport) -> std::io:
     };
     phones.retain(|phone| !report.os_disconnected_links.iter().any(|id| phone.eq_ignore_ascii_case(id)));
     phones.extend(report.os_held_links.iter().cloned());
+    phones.extend(report.os_unknown_links.iter().cloned());
     phones.sort_unstable();
     phones.dedup();
     save_to(path, &phones)
@@ -263,6 +273,7 @@ mod tests {
             radio_released: false,
             os_held_links: vec!["22:33:44:55:66:77".into()],
             os_disconnected_links: Vec::new(),
+            os_unknown_links: Vec::new(),
             os_held_links_known: false,
         };
         save_report_to(&path, &report).unwrap();
@@ -280,6 +291,7 @@ mod tests {
             radio_released: true,
             os_held_links: Vec::new(),
             os_disconnected_links: vec!["11:22:33:44:55:66".into()],
+            os_unknown_links: Vec::new(),
             os_held_links_known: false,
         };
         save_report_to(&path, &report).unwrap();
@@ -298,6 +310,7 @@ mod tests {
             radio_released: false,
             os_held_links: Vec::new(),
             os_disconnected_links: Vec::new(),
+            os_unknown_links: Vec::new(),
             os_held_links_known: false,
         };
         save_report_to(&path, &report).unwrap();
@@ -324,6 +337,7 @@ mod tests {
             radio_released: false,
             os_held_links: vec!["AA:BB:CC:DD:EE:FF".into()],
             os_disconnected_links: Vec::new(),
+            os_unknown_links: Vec::new(),
             os_held_links_known: false,
         };
         save_report_to(&path, &report).unwrap();
@@ -343,6 +357,7 @@ mod tests {
                 radio_released: true,
                 os_held_links: Vec::new(),
                 os_disconnected_links: Vec::new(),
+                os_unknown_links: Vec::new(),
                 os_held_links_known: true,
             },
         )
@@ -367,6 +382,7 @@ mod tests {
             radio_released: false,
             os_held_links: vec!["22:33:44:55:66:77".into()],
             os_disconnected_links: Vec::new(),
+            os_unknown_links: Vec::new(),
             os_held_links_known: false,
         };
         save_report_to(&path, &report).unwrap();
@@ -377,6 +393,7 @@ mod tests {
                 radio_released: true,
                 os_held_links: Vec::new(),
                 os_disconnected_links: Vec::new(),
+                os_unknown_links: Vec::new(),
                 os_held_links_known: true,
             },
         )
@@ -384,5 +401,23 @@ mod tests {
         assert!(!path.exists());
         save_to(&path, &[]).unwrap();
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unknown_observations_stay_recorded_and_out_of_the_held_set() {
+        let dir = std::env::temp_dir().join(format!("witchat-ble-held-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(FILE);
+        save_to(&path, &["11:22:33:44:55:66".into()]).unwrap();
+        let report = witchat_ble::ShutdownReport {
+            radio_released: false,
+            os_held_links: vec!["AA:BB:CC:DD:EE:FF".into()],
+            os_disconnected_links: Vec::new(),
+            os_unknown_links: vec!["11:22:33:44:55:66".into()],
+            os_held_links_known: false,
+        };
+        save_report_to(&path, &report).unwrap();
+        assert_eq!(load_from(&path).unwrap(), ["11:22:33:44:55:66", "AA:BB:CC:DD:EE:FF"]);
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

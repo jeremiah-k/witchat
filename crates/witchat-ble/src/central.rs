@@ -306,6 +306,10 @@ pub struct ShutdownReport {
     pub os_held_links: Vec<String>,
     /// Addresses conclusively disconnected on every relevant queried adapter.
     pub os_disconnected_links: Vec<String>,
+    /// Queryable addresses whose connection state is unknown: the query
+    /// failed or never ran. They are neither held nor confirmed gone, and
+    /// the next census must ask about them again.
+    pub os_unknown_links: Vec<String>,
     /// True only when every connection the radio owner observed was
     /// queried and answered: a failed query, an omitted peer, or native
     /// operations that may still change the census keep it false.
@@ -1252,6 +1256,7 @@ impl BleCentral {
                     radio_released: false,
                     os_held_links: held,
                     os_disconnected_links: Vec::new(),
+                    os_unknown_links: Vec::new(),
                     os_held_links_known: false,
                 }
             }
@@ -1391,7 +1396,7 @@ impl BleCentral {
         #[cfg(target_os = "linux")]
         observed_ids.extend(ids.into_iter().chain(subscribers));
         #[cfg(target_os = "linux")]
-        let (held, held_known, mut disconnected_links) = {
+        let (held, held_known, mut disconnected_links, unknown_links) = {
             let has_notification_adapter = notification_adapter.is_some();
             let inbound = match notification_adapter {
                 Some(adapter) => crate::bluez_server::connected_subscribers(&adapter, &observed_ids, &progress).await,
@@ -1404,20 +1409,26 @@ impl BleCentral {
             merge_held_observations(inbound, outbound)
         };
         #[cfg(windows)]
-        let (held, held_known) = {
+        let (held, held_known, mut disconnected_links, unknown_links) = {
             observed_ids.extend(ids);
             observed_ids.sort_unstable();
             observed_ids.dedup();
             tokio::task::spawn_blocking(move || held_by_os(&observed_ids, &progress))
                 .await
-                .unwrap_or_else(|_| (Vec::new(), false))
+                .unwrap_or_else(|_| (Vec::new(), false, Vec::new(), Vec::new()))
         };
         #[cfg(not(any(windows, target_os = "linux")))]
-        let (held, held_known) = (Vec::<String>::new(), ids.is_empty() && observed_ids.is_empty());
-        #[cfg(not(target_os = "linux"))]
-        let disconnected_links = Vec::new();
+        let (held, held_known, disconnected_links, unknown_links) = (
+            Vec::<String>::new(),
+            ids.is_empty() && observed_ids.is_empty(),
+            Vec::<String>::new(),
+            Vec::<String>::new(),
+        );
         let native_settled = !self.native_operation_unknown.load(Ordering::SeqCst) && self.write_fence.is_settled();
-        #[cfg(target_os = "linux")]
+        // Confirmed negatives only count once every native operation that
+        // could still change the census has settled; the same settlement
+        // gate applies on Windows and Linux.
+        #[cfg(any(windows, target_os = "linux"))]
         if !native_settled || !peripheral_released || !writers_finished || !disconnected || cleanup_incomplete {
             disconnected_links.clear();
         }
@@ -1442,6 +1453,7 @@ impl BleCentral {
             radio_released: released,
             os_held_links: held,
             os_disconnected_links: disconnected_links,
+            os_unknown_links: unknown_links,
             os_held_links_known: held_known,
         }
     }
@@ -1543,7 +1555,10 @@ fn while_connected<E, F: Future<Output = Result<bool, E>> + Send>(
 /// The links' phones the OS still reports connected: a connection outliving
 /// witchat is what jams the next run.
 #[cfg(windows)]
-fn held_by_os(ids: &[String], progress: &std::sync::Mutex<Vec<String>>) -> (Vec<String>, bool) {
+fn held_by_os(
+    ids: &[String],
+    progress: &std::sync::Mutex<Vec<String>>,
+) -> (Vec<String>, bool, Vec<String>, Vec<String>) {
     let mut phones: Vec<&str> = ids.iter().map(|id| id.trim_start_matches("in:")).collect();
     phones.sort_unstable();
     phones.dedup();
@@ -1645,7 +1660,7 @@ fn observation_address(id: &str) -> String {
 fn merge_held_observations(
     first: Vec<(String, Option<bool>)>,
     second: Vec<(String, Option<bool>)>,
-) -> (Vec<String>, bool, Vec<String>) {
+) -> (Vec<String>, bool, Vec<String>, Vec<String>) {
     let mut by_id: HashMap<String, (bool, bool)> = HashMap::new();
     for (id, connected) in first.into_iter().chain(second) {
         let entry = by_id.entry(observation_address(&id)).or_insert((false, true));
@@ -1660,26 +1675,44 @@ fn merge_held_observations(
     held.sort_unstable();
     held.dedup();
     let mut disconnected: Vec<_> =
-        by_id.into_iter().filter(|(_, (held, known))| !held && *known).map(|(id, _)| id).collect();
+        by_id.iter().filter(|(_, (held, known))| !held && *known).map(|(id, _)| id.clone()).collect();
+    // Neither held nor answered: the query failed or never ran, so the
+    // address is neither held nor a confirmed negative.
+    let mut unknown: Vec<_> =
+        by_id.iter().filter(|(_, (held, known))| !held && !known).map(|(id, _)| id.clone()).collect();
     disconnected.sort_unstable();
-    (held, known, disconnected)
+    unknown.sort_unstable();
+    (held, known, disconnected, unknown)
 }
 
-/// Retain positive observations without treating failed queries as a negative.
+/// Retain positive observations without treating failed queries as a
+/// negative. A query that answered `Some(false)` is a confirmed negative;
+/// a failed or absent query stays unknown and is reported separately.
 #[cfg(any(windows, test))]
-pub(crate) fn summarize_held(observations: impl IntoIterator<Item = (String, Option<bool>)>) -> (Vec<String>, bool) {
+pub(crate) fn summarize_held(
+    observations: impl IntoIterator<Item = (String, Option<bool>)>,
+) -> (Vec<String>, bool, Vec<String>, Vec<String>) {
     let mut held = Vec::new();
+    let mut disconnected = Vec::new();
+    let mut unknown = Vec::new();
     let mut known = true;
     for (id, connected) in observations {
         match connected {
             Some(true) => held.push(id),
-            Some(false) => {}
-            None => known = false,
+            Some(false) => disconnected.push(id),
+            None => {
+                unknown.push(id);
+                known = false;
+            }
         }
     }
     held.sort_unstable();
     held.dedup();
-    (held, known)
+    disconnected.sort_unstable();
+    disconnected.dedup();
+    unknown.sort_unstable();
+    unknown.dedup();
+    (held, known, disconnected, unknown)
 }
 
 /// Ownership after a scan start the backend rejected: a rejected start
@@ -1860,12 +1893,18 @@ mod tests {
 
     #[test]
     fn held_connection_observations_distinguish_empty_from_incomplete() {
-        assert_eq!(summarize_held([]), (Vec::<String>::new(), true));
-        assert_eq!(summarize_held([("AA".into(), Some(false))]), (Vec::<String>::new(), true));
-        assert_eq!(summarize_held([("AA".into(), None)]), (Vec::<String>::new(), false));
+        assert_eq!(summarize_held([]), (Vec::<String>::new(), true, Vec::<String>::new(), Vec::<String>::new()));
+        assert_eq!(
+            summarize_held([("AA".into(), Some(false))]),
+            (Vec::<String>::new(), true, vec!["AA".to_owned()], Vec::<String>::new())
+        );
+        assert_eq!(
+            summarize_held([("AA".into(), None)]),
+            (Vec::<String>::new(), false, Vec::<String>::new(), vec!["AA".to_owned()])
+        );
         assert_eq!(
             summarize_held([("BB".into(), Some(true)), ("AA".into(), None), ("BB".into(), Some(true))]),
-            (vec!["BB".to_string()], false)
+            (vec!["BB".to_string()], false, Vec::<String>::new(), vec!["AA".to_owned()])
         );
     }
 
@@ -1886,30 +1925,31 @@ mod tests {
     fn merged_adapter_observations_held_on_either_adapter_and_known_only_when_all_answered() {
         // A saved phone disconnected on the advertising adapter but still
         // held by the central adapter's adapter must report held.
-        let (held, known, disconnected) =
+        let (held, known, disconnected, unknown) =
             merge_held_observations(vec![("AA".into(), Some(false))], vec![("AA".into(), Some(true))]);
         assert!(disconnected.is_empty());
         assert_eq!(held, vec!["AA".to_string()]);
         assert!(known);
+        assert!(unknown.is_empty());
         // Disconnected on both adapters is a complete negative.
         assert_eq!(
             merge_held_observations(vec![("AA".into(), Some(false))], vec![("AA".into(), Some(false))]),
-            (Vec::<String>::new(), true, vec!["AA".to_owned()])
+            (Vec::<String>::new(), true, vec!["AA".to_owned()], Vec::<String>::new())
         );
         // An address only the advertising adapter answered stays conclusive.
         assert_eq!(
             merge_held_observations(vec![("AA".into(), Some(false))], Vec::new()),
-            (Vec::<String>::new(), true, vec!["AA".to_owned()])
+            (Vec::<String>::new(), true, vec!["AA".to_owned()], Vec::<String>::new())
         );
         // A failed query on one adapter keeps the address unknown even when
         // the other adapter answered.
         assert_eq!(
             merge_held_observations(vec![("AA".into(), None)], vec![("AA".into(), Some(false))]),
-            (Vec::<String>::new(), false, Vec::<String>::new())
+            (Vec::<String>::new(), false, Vec::<String>::new(), vec!["AA".to_owned()])
         );
         assert_eq!(
             merge_held_observations(Vec::new(), vec![("AA".into(), None)]),
-            (Vec::<String>::new(), false, Vec::<String>::new())
+            (Vec::<String>::new(), false, Vec::<String>::new(), vec!["AA".to_owned()])
         );
     }
 

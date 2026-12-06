@@ -861,7 +861,7 @@ mod server {
             );
             assert_eq!(
                 summarize_held([("AA".into(), connected), ("BB".into(), unknown)]),
-                (vec!["AA".to_string()], false)
+                (vec!["AA".to_string()], false, Vec::<String>::new(), vec!["BB".to_owned()])
             );
         }
 

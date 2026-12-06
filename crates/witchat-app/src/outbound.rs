@@ -1837,6 +1837,8 @@ mod tests {
             stats: Arc::new(Mutex::new(SendStats::default())),
             links: Arc::default(),
             spool: spool.clone(),
+            slots: None,
+            worker: None,
         };
         outbound.flush_spool();
         assert!(

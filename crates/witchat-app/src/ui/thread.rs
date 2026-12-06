@@ -481,6 +481,7 @@ mod tests {
     #[test]
     fn a_positive_receipt_shows_the_delivery_mark_not_the_handoff_failure() {
         let mut inbox = crate::inbox::Inbox::default();
+        inbox.set_sending("m".into(), 40);
         inbox.set_transfer_failed("m".into(), true);
         inbox.set_delivery("m".into(), Delivery::Delivered);
         assert_eq!(span_texts(&inbox, "m"), [" ✓"], "the receipt outranks the uncertain handoff");

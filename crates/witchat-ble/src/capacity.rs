@@ -17,6 +17,9 @@ struct Entry {
     negotiated: Option<usize>,
     /// A write observed before the ATT MTU exchange.
     pre_exchange: bool,
+    /// The socket's own capacity was recorded, so later pre-exchange writes
+    /// for this address are stale.
+    acquired: bool,
 }
 
 impl Entry {
@@ -50,6 +53,16 @@ impl<A: Copy + Eq + Hash> CapacityLedger<A> {
     }
 
     fn record(&mut self, address: A, capacity: usize, acquired: bool) -> bool {
+        // A pre-exchange write observed after the address's socket reported
+        // its own capacity carries no information the acquisition has not
+        // already replaced. Ignore it without touching the entry, so the
+        // revision a disconnect observation snapshotted stays current.
+        if !acquired
+            && capacity == PRE_EXCHANGE_WRITE_CAPACITY
+            && self.entries.get(&address).is_some_and(|entry| entry.acquired)
+        {
+            return false;
+        }
         self.revision += 1;
         let pre_exchange = !acquired && capacity == PRE_EXCHANGE_WRITE_CAPACITY;
         if let Some(entry) = self.entries.get_mut(&address) {
@@ -57,6 +70,7 @@ impl<A: Copy + Eq + Hash> CapacityLedger<A> {
             if acquired {
                 // The socket's own capacity replaces only the pre-exchange
                 // observation. Negotiated write evidence stays a lower bound.
+                entry.acquired = true;
                 entry.pre_exchange = false;
                 entry.negotiated = Some(entry.negotiated.map_or(capacity, |current| current.min(capacity)));
             } else if pre_exchange {
@@ -67,7 +81,12 @@ impl<A: Copy + Eq + Hash> CapacityLedger<A> {
         } else if self.entries.len() < self.limit {
             self.entries.insert(
                 address,
-                Entry { revision: self.revision, negotiated: (!pre_exchange).then_some(capacity), pre_exchange },
+                Entry {
+                    revision: self.revision,
+                    negotiated: (!pre_exchange).then_some(capacity),
+                    pre_exchange,
+                    acquired,
+                },
             );
         } else {
             self.overflow_min = self.overflow_min.min(capacity);
@@ -97,6 +116,31 @@ impl<A: Copy + Eq + Hash> CapacityLedger<A> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pre_exchange_write_after_acquisition_is_stale_and_leaves_the_entry_untouched() {
+        let mut ledger = CapacityLedger::new(2);
+        ledger.acquire(1, 180);
+        let revision = ledger.snapshot()[0].1;
+        ledger.observe(1, PRE_EXCHANGE_WRITE_CAPACITY);
+        assert_eq!(ledger.bound(), 180, "the acquired socket already replaced the default");
+        assert!(
+            ledger.remove_if_current(1, revision),
+            "a stale write must not rewrite the revision a disconnect snapshotted"
+        );
+        assert_eq!(ledger.bound(), usize::MAX);
+    }
+
+    #[test]
+    fn a_fresh_entry_after_removal_observes_pre_exchange_writes_again() {
+        let mut ledger = CapacityLedger::new(2);
+        ledger.acquire(1, 180);
+        assert!(ledger.remove_if_current(1, ledger.snapshot()[0].1));
+        ledger.observe(1, PRE_EXCHANGE_WRITE_CAPACITY);
+        assert_eq!(ledger.bound(), PRE_EXCHANGE_WRITE_CAPACITY);
+        ledger.acquire(1, 512);
+        assert_eq!(ledger.bound(), 512);
+    }
 
     #[test]
     fn same_capacity_acquisition_invalidates_an_old_disconnect() {

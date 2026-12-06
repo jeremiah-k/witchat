@@ -10,6 +10,12 @@
 #[cfg(any(windows, target_os = "linux"))]
 const NEGOTIATED_MIN: usize = 100;
 
+/// What one write command carries before an MTU exchange: the ATT default
+/// MTU (23) minus its three-byte write header. An absent measurement is not
+/// evidence that a write command can be larger, so every command-size
+/// fallback uses this rather than an unbounded write.
+pub(crate) const DEFAULT_COMMAND_PAYLOAD: usize = 20;
+
 pub(crate) struct LinkLimit {
     /// BlueZ notification socket: the live shared frame limit of the socket
     /// (the smallest capacity any subscriber of it negotiated).
@@ -93,7 +99,7 @@ impl LinkLimit {
             .notification_capacity
             .as_ref()
             .map(|(bound, ceiling)| bound.load(std::sync::atomic::Ordering::Relaxed).min(*ceiling))
-            .or_else(|| self.fast_only.then_some(self.command_capacity.unwrap_or(20)));
+            .or_else(|| self.fast_only.then_some(self.command_capacity.unwrap_or(DEFAULT_COMMAND_PAYLOAD)));
         #[cfg(windows)]
         return match self.source.as_ref() {
             Some(platform::Source::Client(client)) => Some(client.MaxNotificationSize().map(usize::from).unwrap_or(20)),
@@ -127,9 +133,12 @@ impl LinkLimit {
     /// absent measurement is not evidence that a write command can be large.
     pub(crate) fn single_write_capacity(&self) -> Option<usize> {
         #[cfg(windows)]
-        return self.packet_capacity().or_else(|| self.source.as_ref().and_then(|s| s.max_payload())).or(Some(20));
+        return self
+            .packet_capacity()
+            .or_else(|| self.source.as_ref().and_then(|s| s.max_payload()))
+            .or(Some(DEFAULT_COMMAND_PAYLOAD));
         #[cfg(target_os = "linux")]
-        return self.packet_capacity().or(self.command_capacity).or(Some(20));
+        return self.packet_capacity().or(self.command_capacity).or(Some(DEFAULT_COMMAND_PAYLOAD));
         #[cfg(not(any(windows, target_os = "linux")))]
         self.packet_capacity()
     }

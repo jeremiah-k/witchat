@@ -835,7 +835,7 @@ mod server {
         #[test]
         fn write_capacity_matches_the_acquired_socket_derivation() {
             assert_eq!(write_capacity(517), 512);
-            assert_eq!(write_capacity(23), 18);
+            assert_eq!(write_capacity(23), crate::capacity::PRE_EXCHANGE_WRITE_CAPACITY);
             assert_eq!(write_capacity(0), 0);
         }
 

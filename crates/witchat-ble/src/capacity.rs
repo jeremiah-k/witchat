@@ -2,6 +2,13 @@
 use std::collections::HashMap;
 use std::hash::Hash;
 
+/// A write observed before the ATT MTU exchange: `bluez_server::write_capacity`
+/// of the default 23-byte MTU. Only this pre-exchange observation may be
+/// replaced by the acquiring socket's own capacity; every other observation
+/// stays a lower bound. `write_capacity_matches_the_acquired_socket_derivation`
+/// pins the two derivations together.
+pub(crate) const PRE_EXCHANGE_WRITE_CAPACITY: usize = 18;
+
 pub(crate) struct CapacityLedger<A> {
     entries: HashMap<A, (u64, usize, bool)>,
     revision: u64,
@@ -30,7 +37,11 @@ impl<A: Copy + Eq + Hash> CapacityLedger<A> {
         if let Some(entry) = self.entries.get_mut(&address) {
             // Replace only pre-exchange write evidence for the acquiring
             // peer. Other observations, and all prior socket ceilings, stay.
-            let bound = if acquired && !entry.2 && entry.1 == 18 { capacity } else { entry.1.min(capacity) };
+            let bound = if acquired && !entry.2 && entry.1 == PRE_EXCHANGE_WRITE_CAPACITY {
+                capacity
+            } else {
+                entry.1.min(capacity)
+            };
             *entry = (self.revision, bound, entry.2 || acquired);
         } else if self.entries.len() < self.limit {
             self.entries.insert(address, (self.revision, capacity, acquired));

@@ -8,7 +8,7 @@
 
 use crate::backoff::AttachBackoff;
 use crate::central::{AddressHistory, BleEvent, Link};
-use crate::link_limit::LinkLimit;
+use crate::link_limit::{LinkLimit, DEFAULT_COMMAND_PAYLOAD};
 use crate::native::{BtleplugGatt, NativeGatt};
 use crate::scan_error::{explain_write_error, is_closed_link_error, is_stale_object_error, is_transient_write_error};
 use crate::write_frame::{WriteFence, WriteFrame};
@@ -115,7 +115,7 @@ pub(crate) async fn run_link<G: NativeGatt>(
         let admit = |mode| {
             let fits = limit.accepts_frame(frame.data.len())
                 && (mode != WriteType::WithoutResponse
-                    || frame.data.len() <= limit.single_write_capacity().unwrap_or(20));
+                    || frame.data.len() <= limit.single_write_capacity().unwrap_or(DEFAULT_COMMAND_PAYLOAD));
             let (ctx, id, current, frame) = (&ctx, &id, &current, &frame);
             async move {
                 if !fits {
@@ -349,7 +349,8 @@ async fn write_frame<F: std::future::Future<Output = bool>>(
             // packet; a frame that needed the reliable type's long write
             // cannot fall back to one.
             if !characteristic.properties.contains(capability)
-                || (other == WriteType::WithoutResponse && frame.data.len() > max_write.unwrap_or(20))
+                || (other == WriteType::WithoutResponse
+                    && frame.data.len() > max_write.unwrap_or(DEFAULT_COMMAND_PAYLOAD))
             {
                 return Err(err);
             }

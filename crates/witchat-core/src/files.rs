@@ -8,6 +8,7 @@ use crate::router::{within_outbound_budget, Ingest, MeshRouter};
 use sha2::{Digest, Sha256};
 use std::time::Instant;
 use witchat_crypto::{sign_packet, verify_packet_with};
+use witchat_protocol::fragment::{chunk_for_link, fits_fragment_budget};
 use witchat_protocol::packet::now_millis;
 use witchat_protocol::{
     BurstKind, FilePacket, MediaKind, MessageType, NoisePayloadType, Packet, PeerId, VoiceBurst, DEFAULT_TTL,
@@ -17,6 +18,10 @@ use witchat_protocol::{
 const MAX_LIVE_BURSTS: usize = 8;
 /// iOS `pttPublicFrameMaxAgeSeconds`: stale live audio is worthless.
 const PUBLIC_VOICE_MAX_AGE_MS: u64 = 30_000;
+/// The NoiseEncrypted v2 frame around a private-file body: v2 header,
+/// sender, recipient, one payload-type byte, and the transport nonce + tag
+/// (`noise.rs` transport framing).
+const ENCRYPTED_PRIVATE_FILE_ENVELOPE: usize = 53;
 
 #[derive(Debug, Clone)]
 pub struct IncomingFile {
@@ -83,10 +88,15 @@ impl MeshRouter {
         let message_id = stable_media_id(&self.local_peer_id(), peer, file.name.as_deref());
         let body = file.encode().ok_or("file is empty or over 1 MiB")?;
         if self.sessions.is_ready(peer) && self.supports_private_media(peer) {
-            let packet = self.encrypt_typed(peer, NoisePayloadType::PrivateFile, &body)?;
-            if self.outbound_frames(&packet).is_empty() {
+            // The encrypted frame's size is known before the session is spent
+            // on it, so a file no fragment plan can carry is refused here and
+            // the send nonce stays available for traffic that can go out.
+            let planned = body.len() + ENCRYPTED_PRIVATE_FILE_ENVELOPE;
+            let chunk = chunk_for_link(None, planned, true);
+            if !fits_fragment_budget(planned, Some(chunk)) {
                 return Err("file exceeds the compatible mesh fragment budget".into());
             }
+            let packet = self.encrypt_typed(peer, NoisePayloadType::PrivateFile, &body)?;
             if let Some(id) = message_id.clone().filter(|_| self.dm.receipts_capable.contains(&peer.hex)) {
                 let session = self.dm.session_of.get(&peer.hex).copied().unwrap_or_default();
                 self.dm.media_retry.retain(id, peer.clone(), file.clone(), session, Instant::now());

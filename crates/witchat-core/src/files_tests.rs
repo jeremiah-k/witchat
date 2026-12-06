@@ -323,6 +323,35 @@ fn a_visible_file_above_the_fragment_budget_is_refused_at_the_boundary() {
     assert_eq!(over.unwrap_err(), "file exceeds the compatible mesh fragment budget");
 }
 
+/// The carried send nonce of the first private file after an optional
+/// oversized refusal, and whether that file decrypts on the peer.
+fn next_nonce_after(oversized: bool) -> ([u8; 4], bool) {
+    let (mut a, mut b) = secured();
+    let bob = b.local_peer_id();
+    assert!(a.supports_private_media(&bob));
+    let probe = |file: &FilePacket| a.build_private_file(&bob, file, false).ok().map(|sent| sent.packet);
+    let content = content_for_wire(witchat_protocol::fragment::max_split_wire_bytes(), probe);
+    if oversized {
+        let refused = a.build_private_file(&bob, &noisy_jpeg(content + 1), false);
+        assert_eq!(refused.unwrap_err(), "file exceeds the compatible mesh fragment budget");
+    }
+    let next = a.build_private_file(&bob, &noisy_jpeg(3_000), false).expect("the next file goes out");
+    let delivered = a
+        .outbound_frames(&next.packet)
+        .iter()
+        .flat_map(|frame| b.ingest(frame).events)
+        .any(|e| matches!(e, MeshEvent::FileReceived(_)));
+    (next.packet.payload[..4].try_into().expect("nonce prefix"), delivered)
+}
+
+#[test]
+fn a_refused_private_file_spends_no_session_nonce() {
+    let (after_refusal, delivered) = next_nonce_after(true);
+    assert!(delivered, "the next private file still decrypts on the peer");
+    let (without_refusal, _) = next_nonce_after(false);
+    assert_eq!(after_refusal, without_refusal, "the refusal leaves the session counter untouched");
+}
+
 #[test]
 fn stable_ids_follow_ios_eligibility() {
     let a = PeerId::from_hex("0011223344556677");

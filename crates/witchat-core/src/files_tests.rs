@@ -330,6 +330,19 @@ fn a_visible_file_above_the_fragment_budget_is_refused_at_the_boundary() {
     assert_eq!(over.unwrap_err(), "file exceeds the compatible mesh fragment budget");
 }
 
+#[test]
+fn an_encrypted_file_above_the_fragment_budget_is_refused_at_the_boundary() {
+    let (mut a, b) = secured();
+    let bob = b.local_peer_id();
+    let probe = |file: &FilePacket| a.build_private_file(&bob, file, false).ok().map(|sent| sent.packet);
+    let largest = witchat_protocol::fragment::max_split_wire_bytes();
+    let content = content_for_wire(largest, probe);
+    let sent = a.build_private_file(&bob, &noisy_jpeg(content), false).expect("largest representable file");
+    assert!(sent.encrypted && sent.packet.encode(false).unwrap().len() == largest);
+    let over = a.build_private_file(&bob, &noisy_jpeg(content + 1), false);
+    assert_eq!(over.unwrap_err(), "file exceeds the compatible mesh fragment budget");
+}
+
 /// The carried send nonce of the first private file after an optional
 /// oversized refusal, and whether that file decrypts on the peer.
 fn next_nonce_after(oversized: bool) -> ([u8; 4], bool) {

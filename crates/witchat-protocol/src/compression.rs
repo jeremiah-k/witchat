@@ -88,7 +88,10 @@ mod tests {
 
     #[test]
     fn a_bomb_is_refused_without_inflating_it() {
-        let bomb = compress(&vec![0u8; 8 << 20]).unwrap();
+        // compress_raw keeps the bomb independent of the send-side ratio
+        // policy: 8 MiB of zeros lands just under `MAX_DEFLATE_RATIO`, so
+        // `compress` may legitimately decline it.
+        let bomb = compress_raw(&vec![0u8; 8 << 20]).unwrap();
         assert!(bomb.len() * MAX_DEFLATE_RATIO >= 1000, "declared size must pass the ratio check");
         assert!(decompress(&bomb, 1000).is_none());
         assert!(read_exactly(std::io::repeat(0), 1000).is_none(), "an endless stream must stop at the cap");

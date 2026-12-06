@@ -966,5 +966,29 @@ mod server {
             frame.fail();
             assert_eq!(result.await.unwrap().result, crate::write_frame::WriteResult::Uncertain);
         }
+
+        #[tokio::test]
+        async fn a_socket_that_never_becomes_sendable_settles_its_receipt_as_refused() {
+            // The timeout can only fire on the readiness and lock awaits,
+            // both before the datagram is submitted, so the receipt is
+            // evidence the frame was never offered to the socket.
+            let (frame, result) = WriteFrame::tracked(vec![1; 44]);
+            let attempt: Result<io::Result<Option<()>>, _> =
+                tokio::time::timeout(Duration::ZERO, std::future::pending()).await;
+            assert!(attempt.is_err());
+            let err = settle_socket_frame(frame, attempt).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+            assert_eq!(result.await.unwrap().result, crate::write_frame::WriteResult::Refused);
+        }
+
+        #[tokio::test]
+        async fn an_attempt_that_ends_without_a_submission_refuses_its_frame() {
+            let fence = crate::write_frame::WriteFence::default();
+            let (frame, result, _admission) = WriteFrame::tracked_until(vec![1; 44], tokio::time::Instant::now());
+            let submitted = try_notification(&fence, &frame, 44, |_| panic!("an expired frame must not submit"));
+            assert_eq!(submitted.unwrap(), None);
+            assert!(settle_socket_frame(frame, Ok(Ok(None))).is_ok());
+            assert_eq!(result.await.unwrap().result, crate::write_frame::WriteResult::Refused);
+        }
     }
 }

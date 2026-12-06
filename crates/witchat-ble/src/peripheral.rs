@@ -13,6 +13,7 @@
 //! [`PeripheralError::Unsupported`] and witchat stays central-only.
 
 use crate::central::BleCentral;
+use std::sync::Mutex as StdMutex;
 use std::time::{Duration, Instant};
 
 #[derive(Debug, thiserror::Error)]
@@ -223,6 +224,61 @@ fn inbound_link_id(device_id: &str) -> String {
     format!("in:{}", remote.to_ascii_uppercase())
 }
 
+/// Write-callback accounting for the Windows server's shutdown: `closed`
+/// stops subscriber refresh work in callbacks that race handler removal,
+/// and the in-flight count lets shutdown wait for write callbacks that
+/// entered before their handler was removed.
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Default)]
+pub(crate) struct CallbackGate {
+    closed: StdMutex<bool>,
+    entered: StdMutex<usize>,
+    drained: tokio::sync::Notify,
+}
+
+impl CallbackGate {
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn close(&self) {
+        *self.closed.lock().unwrap_or_else(|p| p.into_inner()) = true;
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn is_closed(&self) -> bool {
+        *self.closed.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn enter(&self) -> CallbackGuard<'_> {
+        *self.entered.lock().unwrap_or_else(|p| p.into_inner()) += 1;
+        CallbackGuard(self)
+    }
+
+    /// Resolves once no counted callback is in flight.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    async fn wait_drained(&self) {
+        loop {
+            let notified = self.drained.notified();
+            if *self.entered.lock().unwrap_or_else(|p| p.into_inner()) == 0 {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
+/// Counts one in-flight write callback until its deferral is complete.
+struct CallbackGuard<'a>(&'a CallbackGate);
+
+impl Drop for CallbackGuard<'_> {
+    fn drop(&mut self) {
+        let mut entered = self.0.entered.lock().unwrap_or_else(|p| p.into_inner());
+        *entered -= 1;
+        if *entered == 0 {
+            self.0.drained.notify_waiters();
+        }
+    }
+}
+
 /// Retry schedule for a subscriber whose notifications failed. The first
 /// retry waits one refresh interval and each further failure doubles the
 /// wait up to [`NOTIFY_RETRY_MAX`]: a phone that turned notifications off
@@ -316,7 +372,7 @@ mod server {
         pub assemblers: StdMutex<Vec<(String, Instant, NotificationStreamAssembler)>>,
         pub subscriber_sessions: StdMutex<HashMap<String, GattSession>>,
         pub subscriber_refresh: StdMutex<()>,
-        pub subscriber_callbacks: StdMutex<bool>,
+        pub subscriber_callbacks: super::CallbackGate,
         pub failed_notifiers: StdMutex<HashMap<String, NotifierRetry>>,
         pub observed_addresses: Arc<Mutex<AddressHistory>>,
         // A write on an address whose writer was retired permits writer
@@ -580,17 +636,23 @@ mod server {
             let ctx = self.ctx.clone();
             let handlers = tokio::task::spawn_blocking(move || {
                 let removed = remove_handlers(&characteristic, tokens);
-                // Wait for callbacks that entered before handler removal.
-                *ctx.subscriber_callbacks.lock().unwrap_or_else(|p| p.into_inner()) = true;
+                // Stop refresh work in callbacks that raced the removal.
+                ctx.subscriber_callbacks.close();
                 removed
             })
             .await
             .unwrap_or(false);
             self.handlers_removed = handlers;
+            // Callbacks that entered before removal may still own a deferral;
+            // the radio is not released until they drain or the bound passes.
+            let drained =
+                tokio::time::timeout(crate::central::SHUTDOWN_DISCONNECT, self.ctx.subscriber_callbacks.wait_drained())
+                    .await
+                    .is_ok();
             self.ctx.links.lock().await.retain(|id, _| !id.starts_with("in:"));
             let notifiers = std::mem::take(&mut *self.ctx.notifiers.lock().unwrap_or_else(|p| p.into_inner()));
             let joined = futures::future::join_all(notifiers).await.into_iter().all(|result| result.is_ok());
-            stopped && refresh_joined && handlers && joined
+            stopped && refresh_joined && handlers && joined && drained
         }
 
         async fn observe_current_subscribers(&self) {
@@ -670,7 +732,7 @@ mod server {
                 }
                 if remove {
                     let _ = remove_handlers(&characteristic, tokens);
-                    *ctx.subscriber_callbacks.lock().unwrap_or_else(|p| p.into_inner()) = true;
+                    ctx.subscriber_callbacks.close();
                 }
             });
         }
@@ -685,6 +747,10 @@ mod server {
         TypedEventHandler::new(
             move |sender: windows::core::Ref<GattLocalCharacteristic>,
                   args: windows::core::Ref<GattWriteRequestedEventArgs>| {
+                // Counted until the deferral completes, rejected requests
+                // included: shutdown waits for this count after handler
+                // removal.
+                let _in_flight = ctx.subscriber_callbacks.enter();
                 let Some(args) = args.as_ref() else { return Ok(()) };
                 let permit = ctx.write_fence.enter();
                 let deferral = args.GetDeferral()?;
@@ -813,8 +879,7 @@ mod server {
     fn on_subscribers(ctx: Arc<Ctx>) -> TypedEventHandler<GattLocalCharacteristic, windows::core::IInspectable> {
         TypedEventHandler::new(move |sender: windows::core::Ref<GattLocalCharacteristic>, _| {
             let Some(characteristic) = sender.as_ref() else { return Ok(()) };
-            let closed = ctx.subscriber_callbacks.lock().unwrap_or_else(|p| p.into_inner());
-            if *closed {
+            if ctx.subscriber_callbacks.is_closed() {
                 return Ok(());
             }
             let result = sync_subscribers(characteristic, &ctx).map(|_| ());
@@ -1148,6 +1213,25 @@ mod tests {
         }
         assert!(ceiling.ready(now + NOTIFY_RETRY_MAX), "the backoff stops growing at the ceiling");
         assert!(!ceiling.ready(now + NOTIFY_RETRY_MAX - Duration::from_millis(1)));
+    }
+
+    #[tokio::test]
+    async fn the_callback_drain_resolves_only_when_every_write_callback_exits() {
+        let gate = CallbackGate::default();
+        let first = gate.enter();
+        let second = gate.enter();
+        let wait = gate.wait_drained();
+        tokio::pin!(wait);
+        assert!(futures::poll!(&mut wait).is_pending(), "entered callbacks hold the drain");
+        drop(first);
+        assert!(futures::poll!(&mut wait).is_pending());
+        drop(second);
+        tokio::time::timeout(Duration::from_millis(100), &mut wait)
+            .await
+            .expect("the drain resolves when the count reaches zero");
+        assert!(!gate.is_closed());
+        gate.close();
+        assert!(gate.is_closed());
     }
 
     /// Hardware check: `cargo test -p witchat-ble adapter_role -- --ignored --nocapture`.

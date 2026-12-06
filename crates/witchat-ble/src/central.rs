@@ -408,7 +408,7 @@ pub struct BleCentral {
     /// settles (see `windows_advertising_status`).
     #[cfg(windows)]
     pub(crate) advertising_status_query:
-        std::sync::Mutex<Option<crate::native_tasks::NativeTask<Result<Option<&'static str>, String>>>>,
+        std::sync::Mutex<Option<crate::native_tasks::NativeTask<AdvertisingStatusRead>>>,
     #[cfg(windows)]
     peripheral_shutdown: Mutex<Option<watch::Receiver<Option<bool>>>>,
     #[cfg(target_os = "linux")]
@@ -2005,6 +2005,12 @@ fn duplicate_is_current(links: &HashMap<String, Link>, old: &LinkKey, replacemen
             .is_some_and(|link| link.generation == replacement.generation && !link.tx.is_closed())
 }
 
+/// One Windows advertising status read: `Some` carries the status line
+/// while advertising, `None` marks a stopped advertisement, and the error
+/// is a failed read.
+#[cfg(windows)]
+pub(crate) type AdvertisingStatusRead = Result<Option<&'static str>, String>;
+
 /// Whether one more outbound attachment fits the budget. Only outbound
 /// links consume it: inbound links are the phone's own connections to our
 /// server and keep their own worker limits (the BlueZ notification cap,
@@ -2177,7 +2183,7 @@ mod tests {
         let bound = Duration::from_millis(50);
         let (owner, verdict) = bounded_scan_start(bound, false, std::future::pending::<Result<(), String>>()).await;
         assert!(owner, "discovery may have started; the provisional owner stays");
-        let err = verdict.err().expect("a never-answering start never reports success");
+        let err = verdict.expect_err("a never-answering start never reports success");
         assert!(err.contains("timed out"), "the error names the timeout: {err}");
     }
 
@@ -2217,7 +2223,7 @@ mod tests {
         );
         let full: Vec<String> = (0..MAX_LINKS).map(|n| format!("AA:BB:CC:DD:EE:{n:02X}")).collect();
         assert!(!outbound_attach_fits(full.iter(), 0));
-        let single = vec!["AA:BB:CC:DD:EE:FF".to_string()];
+        let single = ["AA:BB:CC:DD:EE:FF".to_string()];
         assert!(!outbound_attach_fits(single.iter(), MAX_INFLIGHT), "in-flight attempts keep their own cap");
     }
 

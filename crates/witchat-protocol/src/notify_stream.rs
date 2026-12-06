@@ -6,7 +6,8 @@
 //!
 //! An ATT byte stream does not identify packet boundaries after an abandoned
 //! prefix. Do not guess from a version byte in arbitrary payload data. The
-//! idle deadline and transport-session replacement delimit recovery. A
+//! idle deadline, absolute partial-frame lifetime and transport-session
+//! replacement delimit recovery. A
 //! header whose declared payload exceeds the gate its decoder applies
 //! (the wire cap for a compressed frame, the type's payload maximum for an
 //! uncompressed one) can never decode, so it resets the stream at once
@@ -20,14 +21,17 @@ use crate::payload_limits::{max_payload_bytes, MAX_FRAMED_FILE_BYTES};
 use std::time::{Duration, Instant};
 
 const HARD_CAP: usize = 8 * 1024 * 1024;
-// Slow ATT links can make progress for seconds; only idle time counts.
+// Slow ATT links can make progress for minutes, but an abandoned prefix
+// must not consume unrelated traffic indefinitely.
 const STALL_RESET: Duration = Duration::from_secs(30);
+const MAX_FRAME_AGE: Duration = Duration::from_secs(600);
 const LENGTH_OFFSET: usize = 12;
 
 #[derive(Debug, Default)]
 pub struct NotificationStreamAssembler {
     buffer: Vec<u8>,
     last_chunk: Option<Instant>,
+    started_at: Option<Instant>,
 }
 
 #[derive(Debug, Default)]
@@ -45,6 +49,7 @@ impl NotificationStreamAssembler {
     fn reset_state(&mut self) {
         self.buffer.clear();
         self.last_chunk = None;
+        self.started_at = None;
     }
 
     fn discard_leading_padding(&mut self) -> bool {
@@ -80,10 +85,12 @@ impl NotificationStreamAssembler {
         if chunk.is_empty() {
             return AssembleResult::default();
         }
-        let mut did_reset = self.last_chunk.is_some_and(|last| now.saturating_duration_since(last) >= STALL_RESET);
+        let mut did_reset = self.last_chunk.is_some_and(|last| now.saturating_duration_since(last) >= STALL_RESET)
+            || self.started_at.is_some_and(|start| now.saturating_duration_since(start) >= MAX_FRAME_AGE);
         if did_reset {
             self.reset_state();
         }
+        self.started_at.get_or_insert(now);
         self.buffer.extend_from_slice(chunk);
         let mut frames = Vec::new();
         let mut dropped = Vec::new();
@@ -200,6 +207,7 @@ impl NotificationStreamAssembler {
 
             frames.push(self.buffer[..frame_length].to_vec());
             self.buffer.drain(..frame_length);
+            self.started_at = Some(now);
             let _ = self.discard_leading_padding();
         }
 
@@ -210,6 +218,9 @@ impl NotificationStreamAssembler {
         }
 
         self.last_chunk = self.is_pending().then_some(now);
+        if self.last_chunk.is_none() {
+            self.started_at = None;
+        }
         AssembleResult { frames, dropped_prefixes: dropped, reset: did_reset }
     }
 }
@@ -265,6 +276,24 @@ mod tests {
         let start = Instant::now();
         assert!(asm.append_at(&frame[..20], start).frames.is_empty());
         let result = asm.append_at(&frame, start + STALL_RESET);
+        assert!(result.reset);
+        assert_eq!(result.frames, vec![frame]);
+    }
+
+    #[test]
+    fn abandoned_prefix_cannot_consume_traffic_forever() {
+        let frame = sample();
+        let mut prefix = v2_wire(MessageType::FileTransfer as u8, 0, 100_000);
+        prefix.truncate(V2_HEADER_SIZE + SENDER_ID_SIZE);
+        let mut asm = NotificationStreamAssembler::new();
+        let start = Instant::now();
+        assert!(asm.append_at(&prefix, start).frames.is_empty());
+        for secs in (5..600).step_by(5) {
+            let result = asm.append_at(&frame, start + Duration::from_secs(secs));
+            assert!(!result.reset);
+            assert!(result.frames.is_empty());
+        }
+        let result = asm.append_at(&frame, start + MAX_FRAME_AGE);
         assert!(result.reset);
         assert_eq!(result.frames, vec![frame]);
     }

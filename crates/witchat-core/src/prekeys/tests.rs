@@ -275,3 +275,28 @@ fn a_sync_response_bundle_does_not_shadow_the_live_relay() {
     let forwarded = dave.ingest_packet(live);
     assert!(forwarded.relay.is_some(), "the first live copy still reaches the relay path");
 }
+
+#[test]
+fn a_historical_copy_never_replaces_a_parked_live_bundle() {
+    let (mut bob, mut dave) = (publisher("bob"), router("dave"));
+    let live = bob.build_prekey_bundle(false).unwrap();
+    let parked = dave.ingest_packet(live.clone());
+    assert!(!parked.accepted && parked.relay.is_none(), "unverified bundles wait for their owner");
+    let mut historical = live.clone();
+    historical.is_rsr = true;
+    dave.ingest_packet(historical);
+    let announce = dave.ingest_packet(bob.build_announce().unwrap());
+    assert_eq!(of_type(&announce.outbox, MessageType::PrekeyBundle).len(), 1, "the parked live copy relays");
+    assert_eq!(dave.prekeys.bundles.len(), 1);
+}
+
+#[test]
+fn a_parked_historical_bundle_caches_without_relaying() {
+    let (mut bob, mut dave) = (publisher("bob"), router("dave"));
+    let mut historical = bob.build_prekey_bundle(false).unwrap();
+    historical.is_rsr = true;
+    dave.ingest_packet(historical);
+    let announce = dave.ingest_packet(bob.build_announce().unwrap());
+    assert_eq!(dave.prekeys.bundles.len(), 1, "the historical copy is still cached");
+    assert!(of_type(&announce.outbox, MessageType::PrekeyBundle).is_empty(), "ttl 0 cannot be relayed");
+}

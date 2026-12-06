@@ -100,8 +100,15 @@ impl MeshRouter {
                 }
             }
             None if self.prekeys.pending.contains_key(&sender.hex) || self.prekeys.pending.len() < PENDING_CAP => {
-                tracing::debug!(owner = %sender.hex, "prekeys: bundle waits for a verified announce");
-                self.prekeys.pending.insert(sender.hex.clone(), packet.clone());
+                // A live copy supersedes whatever is parked (a later
+                // publication is newer); a historical copy never displaces a
+                // parked live one, whose relay would be lost at drain time.
+                let supersedes =
+                    !packet.is_rsr || self.prekeys.pending.get(&sender.hex).is_none_or(|parked| parked.is_rsr);
+                if supersedes {
+                    tracing::debug!(owner = %sender.hex, "prekeys: bundle waits for a verified announce");
+                    self.prekeys.pending.insert(sender.hex.clone(), packet.clone());
+                }
             }
             None => self.drop_packet("prekey bundle unbound"),
         }

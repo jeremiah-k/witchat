@@ -1305,15 +1305,18 @@ impl BleCentral {
     /// Preserve the completeness of the OS census for desktop recovery.
     pub async fn shutdown(&self, saved_peers: Vec<String>) -> ShutdownReport {
         let progress = Arc::new(std::sync::Mutex::new(Vec::new()));
+        // The fallback census candidates are known before the timed block:
+        // begin_shutdown makes no native call.
+        let mut candidates = self.begin_shutdown().await;
+        candidates.extend(saved_peers.into_iter().map(|id| format!("in:{id}")));
+        candidates.extend(self.observed_addresses.lock().await.addresses.iter().cloned());
         match tokio::time::timeout(DESKTOP_SHUTDOWN_TIMEOUT, async {
-            let mut observed_ids = self.begin_shutdown().await;
-            observed_ids.extend(saved_peers.into_iter().map(|id| format!("in:{id}")));
             // A write permit held past this bound must not consume the
             // whole deadline: the scan stop lives in the report, and the
             // report marks its own census and release evidence incomplete
             // when native writes never settle.
             let _ = tokio::time::timeout(SHUTDOWN_DISCONNECT, self.write_fence.wait_settled()).await;
-            self.shutdown_report(false, observed_ids, progress.clone()).await
+            self.shutdown_report(false, candidates.clone(), progress.clone()).await
         })
         .await
         {
@@ -1323,11 +1326,12 @@ impl BleCentral {
                 let mut held = progress.lock().unwrap_or_else(|p| p.into_inner()).clone();
                 held.sort_unstable();
                 held.dedup();
+                let unknown = census_unknown_candidates(&candidates, &held);
                 ShutdownReport {
                     radio_released: false,
                     os_held_links: held,
                     os_disconnected_links: Vec::new(),
-                    os_unknown_links: Vec::new(),
+                    os_unknown_links: unknown,
                     os_held_links_known: false,
                 }
             }
@@ -1863,6 +1867,31 @@ fn update_session_reservation(unsettled: &mut HashSet<String>, id: &str, thread_
     }
 }
 
+/// A census candidate in the report's address form.
+#[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
+fn census_address(id: &str) -> String {
+    #[cfg(target_os = "linux")]
+    {
+        observation_address(id)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        id.trim_start_matches("in:").to_owned()
+    }
+}
+
+/// Every fallback census candidate the timed census never confirmed held.
+/// The candidates are known even when the answers are not, so the app can
+/// keep them quarantined for the next run.
+#[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
+fn census_unknown_candidates(candidates: &[String], held: &[String]) -> Vec<String> {
+    let mut unknown: Vec<String> =
+        candidates.iter().map(|id| census_address(id)).filter(|address| !held.contains(address)).collect();
+    unknown.sort_unstable();
+    unknown.dedup();
+    unknown
+}
+
 /// Waits for a spawned peripheral stop to record its outcome and returns it.
 /// `None` means the stop has not settled: a later report reuses this record
 /// instead of claiming release without a stop that finished.
@@ -2032,6 +2061,19 @@ mod tests {
         assert!(!inbound_link_owns(&links, "AA:BB:CC:DD:EE:FF"), "a closed inbound link owns nothing");
         links.insert("AA:BB:CC:DD:EE:08".to_string(), Link::new(mpsc::channel(1).0, Arc::new(LinkLimit::unknown())));
         assert!(!inbound_link_owns(&links, "AA:BB:CC:DD:EE:08"), "an outbound link is not an inbound owner");
+    }
+
+    #[test]
+    fn the_timeout_fallback_reports_every_unconfirmed_candidate_unknown() {
+        let candidates = vec![
+            "AA:BB:CC:DD:EE:01".to_string(),
+            "in:AA:BB:CC:DD:EE:01".to_string(),
+            "in:AA:BB:CC:DD:EE:02".to_string(),
+        ];
+        let held = vec!["AA:BB:CC:DD:EE:01".to_string()];
+        assert_eq!(census_unknown_candidates(&candidates, &held), vec!["AA:BB:CC:DD:EE:02".to_string()]);
+        let all_held = ["AA:BB:CC:DD:EE:01".to_string(), "AA:BB:CC:DD:EE:02".to_string()];
+        assert!(census_unknown_candidates(&candidates, &all_held).is_empty());
     }
 
     #[test]

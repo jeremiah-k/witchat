@@ -1867,18 +1867,9 @@ async fn bounded_scan_start<E: ToString>(
 fn inbound_link_owns(links: &HashMap<String, Link>, id: &str) -> bool {
     links.iter().any(|(link_id, link)| {
         link.is_writable()
-            && writer::inbound_address(link_id).is_some_and(|address| same_device_address(id, address))
+            && writer::inbound_address(link_id).is_some_and(|address| writer::same_device_address(id, address))
             && writer::same_adapter(id, link)
     })
-}
-
-/// A writer id and an inbound link address name the same device: a writer
-/// id is the bare address on Windows and a BlueZ device path
-/// (`/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF`) on Linux.
-fn same_device_address(writer_id: &str, address: &str) -> bool {
-    let device = writer_id.rsplit('/').next().unwrap_or(writer_id);
-    let id = device.strip_prefix("dev_").map_or(writer_id.to_owned(), |suffix| suffix.replace('_', ":"));
-    id.eq_ignore_ascii_case(address)
 }
 
 /// A session query whose thread outlived its wait keeps the address

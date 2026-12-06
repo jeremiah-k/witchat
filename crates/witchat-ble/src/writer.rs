@@ -288,8 +288,10 @@ pub(crate) fn inbound_address(link_id: &str) -> Option<&str> {
 
 /// A writer id is the phone's address on Windows and a BlueZ device path
 /// (`/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF`) on Linux; both name the device
-/// an inbound link id carries.
-fn same_device_address(writer_id: &str, address: &str) -> bool {
+/// an inbound link id carries. Every "same device" verdict — the writer's
+/// own teardown check and the central's inbound-ownership and publication
+/// deferral checks — reads this one comparison.
+pub(crate) fn same_device_address(writer_id: &str, address: &str) -> bool {
     let device = writer_id.rsplit('/').next().unwrap_or(writer_id);
     let id = device.strip_prefix("dev_").map_or(writer_id.to_owned(), |suffix| suffix.replace('_', ":"));
     id.eq_ignore_ascii_case(address)

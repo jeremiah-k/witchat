@@ -123,13 +123,20 @@ impl<S: HeadlessRadio> Node<S> {
         self.relay_order.retain(|key| self.pending_relays.contains_key(key));
     }
 
-    fn bind_link(&mut self, link: &str, generation: Option<u64>, peer: &str) {
-        let Some(generation) = generation else { return };
-        let (retire, changed) = {
+    async fn bind_link(&mut self, link: &str, generation: Option<u64>, peer: &str) {
+        let Some(radio) = self.out.central() else { return };
+        let snapshot = tokio::select! {
+            biased;
+            _ = self.evt_tx.stop.wait() => return,
+            snapshot = radio.snapshot() => snapshot,
+        };
+        let (added, removed, retire, changed) = {
             let mut links = self.out.links();
+            let (settled, removed) = links.reconcile(&snapshot.writable);
+            let added = !settled.is_empty();
             let previous = links.peer_of(link).map(str::to_owned);
-            let retire = links.bind_current(link, generation, peer);
-            (retire, previous.as_deref() != links.peer_of(link))
+            let retire = generation.map_or_else(Vec::new, |generation| links.bind_current(link, generation, peer));
+            (added, removed, retire, previous.as_deref() != links.peer_of(link))
         };
         if let Some(central) = self.out.central().cloned() {
             for (old, replacement) in retire {
@@ -139,9 +146,10 @@ impl<S: HeadlessRadio> Node<S> {
                 });
             }
         }
-        // The radio's successful retirement emits a disconnect; never remove
-        // the old link optimistically before checking both generations.
-        if changed {
+        if added {
+            self.send_announce();
+        }
+        if added || removed || changed {
             self.out.flush_spool();
             self.radio_state();
         }
@@ -218,25 +226,21 @@ impl<S: HeadlessRadio> Node<S> {
                 self.radio_state();
             }
             BleEvent::BindAnnounce { link, data } => {
-                self.refresh_live_links().await;
                 if let Some(peer) = self.router.direct_announcer(&data) {
-                    self.bind_link(&link.id, Some(link.generation), &peer.hex);
+                    self.bind_link(&link.id, Some(link.generation), &peer.hex).await;
                 }
             }
             BleEvent::Frame { from, generation, data } => {
-                if self.router.direct_announcer(&data).is_some() {
-                    self.refresh_live_links().await;
-                }
-                self.on_frame(&from, generation, &data);
+                self.on_frame(&from, generation, &data).await;
             }
         }
     }
 
-    fn on_frame(&mut self, from: &str, generation: Option<u64>, data: &[u8]) {
+    async fn on_frame(&mut self, from: &str, generation: Option<u64>, data: &[u8]) {
         self.stats.frames_in += 1;
         let Some(packet) = Packet::decode(data) else { return };
         if let Some(peer) = self.router.direct_announcer_packet(&packet) {
-            self.bind_link(from, generation, &peer.hex);
+            self.bind_link(from, generation, &peer.hex).await;
         }
         self.router.link_degree = self.out.links().degree();
         let mut ingest = self.router.ingest_packet(packet);

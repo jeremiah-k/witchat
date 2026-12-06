@@ -160,10 +160,11 @@ Public broadcast has no acknowledgment of message reassembly. An expired
 native write deadline retires the central writer with delivery uncertainty.
 The operating system may still finish a write after its host future is
 dropped. Do not automatically resubmit `partial` or `uncertain` sends. An incomplete notification
-stream is retained only while progressing (30 s idle bound). A byte stream
-without an explicit packet boundary cannot reliably distinguish an abandoned
-prefix from the payload of a slowly arriving frame. A failed Windows
-notification retires its writer generation; transient failures may be
+stream is retained only while progressing: 30 s without a write, or ten
+minutes since the partial frame's first byte even while writes keep arriving.
+A byte stream without an explicit packet boundary cannot reliably distinguish
+an abandoned prefix from the payload of a slowly arriving frame. A failed
+Windows notification retires its writer generation; transient failures may be
 reconciled after backoff, while unreachable sessions remain retired until
 the subscription changes.
 

@@ -78,6 +78,9 @@ pub(crate) async fn run_link<G: NativeGatt>(
         };
         let Some(frame) = frame else { break };
         if frame.abandoned() {
+            // Nothing started, so the refusal is evidence the sender can
+            // retry on instead of a channel closure.
+            frame.refuse();
             continue;
         }
         let Some(_permit) = ctx.write_fence.enter() else {
@@ -723,6 +726,27 @@ mod tests {
         assert_eq!(settled.result, crate::write_frame::WriteResult::HandedOff);
         assert!(settled.completed_at >= sent, "the stamp is the completion, not the send");
         assert!(settled.completed_at <= tokio::time::Instant::now());
+    }
+
+    #[tokio::test]
+    async fn an_abandoned_frame_settles_as_refused_instead_of_vanishing() {
+        // A frame whose deadline passed while queued never reaches the
+        // radio; its sender must learn that as refused evidence rather than
+        // by watching the channel close.
+        let h = Harness::new();
+        let gatt = FakeGatt::new(Vec::new());
+        let tx = h.run("AA:BB", gatt.clone()).await;
+        let (frame, receipt, _admission) = WriteFrame::tracked_until(vec![1], tokio::time::Instant::now());
+        tx.send(frame).await.unwrap();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), receipt).await.unwrap().unwrap().result,
+            crate::write_frame::WriteResult::Refused
+        );
+        h.ctx.write_fence.close();
+        h.stop.send_replace(true);
+        h.writer_exited().await;
+        // No writes; the one disconnect is the writer's own teardown.
+        assert_eq!(gatt.calls(), (0, 1), "an expired frame never reached the radio");
     }
 
     #[tokio::test]

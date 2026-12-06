@@ -967,6 +967,7 @@ mod server {
                 });
                 let Some(frame) = frame else { break };
                 if frame.abandoned() {
+                    frame.refuse();
                     continue;
                 }
                 let Some(_permit) = ctx.write_fence.enter() else {
@@ -983,6 +984,7 @@ mod server {
                 // Recheck the live capacity because WinRT can change it after planning.
                 let max = client.MaxNotificationSize().map(usize::from).unwrap_or(20);
                 if frame.abandoned() {
+                    frame.refuse();
                     continue;
                 }
                 if frame.data.len() > max {

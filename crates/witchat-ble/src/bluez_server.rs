@@ -710,6 +710,7 @@ mod server {
                     },
                 };
                 if frame.abandoned() {
+                    frame.refuse();
                     continue;
                 }
                 // Shutdown ordering: the fence is closed under `links` and
@@ -725,6 +726,7 @@ mod server {
                     break;
                 }
                 if frame.abandoned() {
+                    frame.refuse();
                     continue;
                 }
                 match self.send_socket_frame(&id, &current, &writer, frame).await {

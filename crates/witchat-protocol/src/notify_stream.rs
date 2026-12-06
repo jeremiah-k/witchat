@@ -45,6 +45,38 @@ pub struct AssembleResult {
     pub discarded_frames: usize,
 }
 
+/// What a parsed header fixes about a frame's length: the prefix bytes ahead
+/// of the payload, the declared payload length, and the flag-driven
+/// additions.
+#[derive(Clone, Copy)]
+struct FrameShape {
+    frame_prefix: usize,
+    payload_length: usize,
+    has_recipient: bool,
+    has_signature: bool,
+    has_route: bool,
+}
+
+impl FrameShape {
+    /// The frame's structural length once every field the length depends on
+    /// has arrived; `None` while the route count is still outstanding.
+    fn resolved_length(&self, buffer: &[u8]) -> Option<usize> {
+        let mut frame_length = self.frame_prefix + self.payload_length;
+        if self.has_recipient {
+            frame_length += RECIPIENT_ID_SIZE;
+        }
+        if self.has_signature {
+            frame_length += SIGNATURE_SIZE;
+        }
+        if self.has_route {
+            let route_count_offset = self.frame_prefix + usize::from(self.has_recipient);
+            let route_count = usize::from(*buffer.get(route_count_offset)?);
+            frame_length += 1 + route_count * SENDER_ID_SIZE;
+        }
+        Some(frame_length)
+    }
+}
+
 impl NotificationStreamAssembler {
     pub fn new() -> Self {
         Self::default()
@@ -56,49 +88,13 @@ impl NotificationStreamAssembler {
         self.started_at = None;
     }
 
-    /// The frame's structural length once every field the length depends on
-    /// has arrived; `None` while the route count is still outstanding.
-    fn resolved_frame_length(
-        &self,
-        frame_prefix: usize,
-        payload_length: usize,
-        has_recipient: bool,
-        has_signature: bool,
-        has_route: bool,
-    ) -> Option<usize> {
-        let mut frame_length = frame_prefix + payload_length;
-        if has_recipient {
-            frame_length += RECIPIENT_ID_SIZE;
-        }
-        if has_signature {
-            frame_length += SIGNATURE_SIZE;
-        }
-        if has_route {
-            let route_count_offset = frame_prefix + usize::from(has_recipient);
-            let route_count = usize::from(*self.buffer.get(route_count_offset)?);
-            frame_length += 1 + route_count * SENDER_ID_SIZE;
-        }
-        Some(frame_length)
-    }
-
     /// A gate rejected this frame. When its structural end is already
     /// buffered, the frame is complete on the wire: drop exactly it and keep
     /// parsing (returns false). An incomplete rejection has no known end and
     /// may be lying about its own length, so the caller resets the stream
     /// (returns true).
-    fn discard_rejected_frame_or_reset(
-        &mut self,
-        frame_prefix: usize,
-        payload_length: usize,
-        has_recipient: bool,
-        has_signature: bool,
-        has_route: bool,
-        now: Instant,
-        discarded: &mut usize,
-    ) -> bool {
-        let Some(frame_length) =
-            self.resolved_frame_length(frame_prefix, payload_length, has_recipient, has_signature, has_route)
-        else {
+    fn discard_rejected_frame_or_reset(&mut self, shape: FrameShape, now: Instant, discarded: &mut usize) -> bool {
+        let Some(frame_length) = shape.resolved_length(&self.buffer) else {
             return true;
         };
         if self.buffer.len() < frame_length {
@@ -220,16 +216,9 @@ impl NotificationStreamAssembler {
             // parks memory a decoder can never release as a frame. A rejected
             // frame that is complete on the wire costs exactly its own bytes;
             // an incomplete one has no known end, so it resets the stream.
+            let shape = FrameShape { frame_prefix, payload_length, has_recipient, has_signature, has_route };
             let reject = |asm: &mut Self, discarded: &mut usize| -> bool {
-                if asm.discard_rejected_frame_or_reset(
-                    frame_prefix,
-                    payload_length,
-                    has_recipient,
-                    has_signature,
-                    has_route,
-                    now,
-                    discarded,
-                ) {
+                if asm.discard_rejected_frame_or_reset(shape, now, discarded) {
                     asm.reset_state();
                     true
                 } else {
@@ -258,9 +247,7 @@ impl NotificationStreamAssembler {
                 continue;
             }
 
-            let Some(frame_length) =
-                self.resolved_frame_length(frame_prefix, payload_length, has_recipient, has_signature, has_route)
-            else {
+            let Some(frame_length) = shape.resolved_length(&self.buffer) else {
                 // The route count has not arrived yet; wait for it.
                 break;
             };
@@ -585,7 +572,7 @@ mod tests {
             assert!(!result.reset, "no gap reaches the idle bound");
             frames.extend(result.frames);
         }
-        assert_eq!(frames, [frame.clone()], "a frame behind discarded padding keeps its own age origin");
+        assert_eq!(frames, [&frame[..]], "a frame behind discarded padding keeps its own age origin");
 
         // The same frame, chunked so it would complete 620 s after its own
         // t=0 start: the lifetime abandons it at the 600 s chunk instead.

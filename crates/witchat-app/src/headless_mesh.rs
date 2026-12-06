@@ -168,6 +168,7 @@ pub(crate) struct RadioStartup {
     pub reason: Option<String>,
     pub advertising_error: Option<String>,
     registration: Option<tokio::task::JoinHandle<Result<String, witchat_ble::PeripheralError>>>,
+    pump: Option<tokio::task::JoinHandle<Result<(), String>>>,
 }
 
 /// Mutable node state. The loop keeps the channels as locals so the
@@ -287,6 +288,24 @@ async fn run_node<S: HeadlessRadio>(
                     Err(err) => node.advertising_error = Some(format!("peripheral startup task failed: {err}")),
                 }
                 node.radio_state();
+            },
+            result = async {
+                match startup.pump.as_mut() {
+                    Some(task) => task.await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                // Without the pump no scan census runs, so a retained ready
+                // state would outlive the thing that refreshes it.
+                startup.pump = None;
+                if node.evt_tx.stop.reason().is_none() {
+                    let cause = match result {
+                        Ok(Ok(())) => "BLE pump stopped".to_owned(),
+                        Ok(Err(err)) => format!("BLE pump stopped: {err}"),
+                        Err(err) => format!("BLE pump task failed: {err}"),
+                    };
+                    node.on_ble(BleEvent::Radio { ready: false, detail: cause }).await;
+                }
             },
             _ = fragment_tick.tick() => {
                 for packet in node.router.resync_fragments() {
@@ -489,11 +508,11 @@ async fn node_process(
     if starting {
         let scan_c = scan.clone();
         tokio::spawn(async move { scan_c.maintain_scan().await });
-        let pump_c = scan.clone();
-        tokio::spawn(async move {
-            let _ = pump_c.pump().await;
-        });
     }
+    let pump = starting.then(|| {
+        let scan_c = scan.clone();
+        tokio::spawn(async move { scan_c.pump().await })
+    });
     // The task retains the native registration gate if shutdown overtakes it.
     let registration = (starting && radio.advertise).then(|| {
         let radio = scan.clone();
@@ -505,6 +524,7 @@ async fn node_process(
             ready: false,
             reason: Some("waiting for BLE scan".into()),
             registration,
+            pump,
             ..RadioStartup::default()
         },
         Some(scan.clone()),

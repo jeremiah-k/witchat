@@ -249,6 +249,37 @@ async fn interrupt_during_release_changes_goodbye_without_extending_the_deadline
 }
 
 #[tokio::test]
+async fn a_pump_that_ends_without_a_shutdown_reports_the_radio_down() {
+    let radio = Arc::new(FakeRadio::new(&[]));
+    let (commands, input) = mpsc::channel(1);
+    let (output, mut events) = ProtocolOutput::for_test();
+    let pump = tokio::spawn(async { Err("adapter list failed".to_owned()) });
+    let task = tokio::spawn(run_node(
+        Identity::generate("headless-test"),
+        RadioStartup { ready: true, pump: Some(pump), ..RadioStartup::default() },
+        Some(radio),
+        None,
+        input,
+        output,
+    ));
+    let state = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let line = events.recv().await.unwrap();
+            let value: Value = serde_json::from_str(&line).unwrap();
+            if value["type"] == "radio_state" && value["ready"] == false {
+                return value;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(state["ready"], false, "no pump is running, so the radio is not ready");
+    assert_eq!(state["reason"], "BLE pump stopped: adapter list failed");
+    drop(commands);
+    assert_eq!(task.await.unwrap(), ShutdownReason::Eof, "the node keeps serving commands");
+}
+
+#[tokio::test]
 async fn peripheral_registration_does_not_gate_hello() {
     let (commands, input) = mpsc::channel(1);
     let (output, mut events) = ProtocolOutput::for_test();

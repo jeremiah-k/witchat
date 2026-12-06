@@ -132,6 +132,19 @@ pub(super) enum CommandLine {
     InvalidUtf8,
 }
 
+/// The one classifier for shutdown records: a JSON object of the current
+/// protocol version whose `type` is `shutdown`. The reader keeps such
+/// records out of the bounded command queue so a stalled worker cannot
+/// hide them, and the node treats the same records as its stop request.
+pub(super) fn is_shutdown_command(raw: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(raw)
+        .map(|value| {
+            value.get("v").and_then(|v| v.as_u64()) == Some(super::PROTOCOL_VERSION as u64)
+                && value.get("type").and_then(|v| v.as_str()) == Some("shutdown")
+        })
+        .unwrap_or(false)
+}
+
 fn read_command(input: &mut impl BufRead) -> io::Result<Option<CommandLine>> {
     let mut line = Vec::new();
     let mut too_long = false;
@@ -204,13 +217,9 @@ pub(super) fn run_with<F: Future<Output = Result<()>>>(
                 // Start the process-wide deadline even if native startup is
                 // stalled. Only a valid versioned shutdown command owns it.
                 if let CommandLine::Text(raw) = &line {
-                    if let Ok(value) = serde_json::from_str::<serde_json::Value>(raw) {
-                        if value.get("v").and_then(|v| v.as_u64()) == Some(super::PROTOCOL_VERSION as u64)
-                            && value.get("type").and_then(|v| v.as_str()) == Some("shutdown")
-                        {
-                            input_stop.request(ShutdownReason::Requested);
-                            return;
-                        }
+                    if is_shutdown_command(raw) {
+                        input_stop.request(ShutdownReason::Requested);
+                        return;
                     }
                 }
                 // Preserve FIFO backpressure, but do not let a stalled worker
@@ -303,6 +312,24 @@ pub(super) fn run_with<F: Future<Output = Result<()>>>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_valid_versioned_shutdown_classifies_as_one() {
+        assert!(is_shutdown_command("{\"v\":1,\"type\":\"shutdown\"}"));
+        assert!(is_shutdown_command(r#"{"type":"shutdown","v":1,"request_id":"late"}"#));
+        for raw in [
+            "{\"v\":2,\"type\":\"shutdown\"}",
+            "{\"type\":\"shutdown\"}",
+            "{\"v\":0,\"type\":\"shutdown\"}",
+            "{\"v\":1,\"type\":\"dance\"}",
+            "{\"v\":1,\"type\":\"SHUTDOWN\"}",
+            "not json at all",
+            "[]",
+            "null",
+        ] {
+            assert!(!is_shutdown_command(raw), "{raw} is not a shutdown command");
+        }
+    }
 
     #[test]
     fn failed_or_full_stdout_refuses_admission_before_starting_work() {

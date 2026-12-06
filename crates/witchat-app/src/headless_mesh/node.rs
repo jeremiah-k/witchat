@@ -363,6 +363,10 @@ impl<S: HeadlessRadio> Node<S> {
             self.error(None, "malformed json");
             return;
         };
+        if process::is_shutdown_command(raw) {
+            self.shutdown = Some(ShutdownReason::Requested);
+            return;
+        }
         let request_id = value.get("request_id").and_then(Value::as_str).map(str::to_string);
         match value.get("v").and_then(Value::as_u64) {
             Some(version) if version == PROTOCOL_VERSION as u64 => {}

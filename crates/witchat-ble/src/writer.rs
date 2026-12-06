@@ -973,6 +973,26 @@ mod tests {
         assert!(matches!(event, BleEvent::Error(_)), "a failed native write surfaces its error: {event:?}");
     }
 
+    #[tokio::test]
+    async fn a_sender_cloned_before_retirement_lands_no_frame_on_the_replaced_link() {
+        // Admission rechecks link ownership under the link table lock right
+        // before the native start, so a retired generation cannot write.
+        let h = Harness::new();
+        let gatt = FakeGatt::new(vec![Ok(())]);
+        let tx = h.run("AA:BB", gatt.clone()).await;
+        let (replacement_tx, _replacement_rx) = mpsc::channel(LINK_QUEUE);
+        h.ctx.links.lock().await.insert("AA:BB".into(), Link::new(replacement_tx, h.limit.clone()));
+        let (frame, receipt) = WriteFrame::tracked(vec![1]);
+        tx.send(frame).await.unwrap();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), receipt).await.unwrap().unwrap().result,
+            crate::write_frame::WriteResult::Refused,
+            "the retired generation never owns the link again"
+        );
+        h.writer_exited().await;
+        assert_eq!(gatt.calls(), (0, 0), "the replacement's writer owns the radio");
+    }
+
     #[test]
     fn writer_ids_match_inbound_link_addresses_across_platforms() {
         // Windows: the writer id is the address itself.

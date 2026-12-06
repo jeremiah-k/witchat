@@ -410,7 +410,7 @@ impl Worker {
                 self.relays.cancel(key);
             }
         }
-        if let Some(relay) = ingest.relay {
+        for relay in ingest.relay.into_iter().chain(ingest.relays) {
             match ingress {
                 Some(link) => self.schedule_relay(relay, link),
                 None => self.out.send(&relay),

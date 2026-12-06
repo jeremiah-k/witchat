@@ -255,7 +255,7 @@ fn a_deferred_live_bundle_is_relayed_once_its_announce_verifies() {
     let parked = dave.ingest_packet(bundle.clone());
     assert!(!parked.accepted && parked.relay.is_none(), "unverified bundles wait for their owner");
     let announce = dave.ingest_packet(bob.build_announce().unwrap());
-    let relayed = of_type(&announce.outbox, MessageType::PrekeyBundle);
+    let relayed = of_type(&announce.relays, MessageType::PrekeyBundle);
     assert_eq!(relayed.len(), 1, "a peer that can only hear us still gets the publication");
     assert_eq!(dave.prekeys.bundles.len(), 1);
     let live = dave.ingest_packet(bundle);
@@ -286,7 +286,7 @@ fn a_historical_copy_never_replaces_a_parked_live_bundle() {
     historical.is_rsr = true;
     dave.ingest_packet(historical);
     let announce = dave.ingest_packet(bob.build_announce().unwrap());
-    assert_eq!(of_type(&announce.outbox, MessageType::PrekeyBundle).len(), 1, "the parked live copy relays");
+    assert_eq!(of_type(&announce.relays, MessageType::PrekeyBundle).len(), 1, "the parked live copy relays");
     assert_eq!(dave.prekeys.bundles.len(), 1);
 }
 
@@ -298,5 +298,19 @@ fn a_parked_historical_bundle_caches_without_relaying() {
     dave.ingest_packet(historical);
     let announce = dave.ingest_packet(bob.build_announce().unwrap());
     assert_eq!(dave.prekeys.bundles.len(), 1, "the historical copy is still cached");
-    assert!(of_type(&announce.outbox, MessageType::PrekeyBundle).is_empty(), "ttl 0 cannot be relayed");
+    assert!(of_type(&announce.relays, MessageType::PrekeyBundle).is_empty(), "ttl 0 cannot be relayed");
+    assert!(of_type(&announce.outbox, MessageType::PrekeyBundle).is_empty(), "not the ordinary outbound path");
+}
+
+#[test]
+fn a_deferred_bundle_relay_rides_the_relay_path_not_the_outbox() {
+    let (mut bob, mut dave) = (publisher("bob"), router("dave"));
+    let bundle = bob.build_prekey_bundle(false).unwrap();
+    dave.ingest_packet(bundle);
+    let announce = dave.ingest_packet(bob.build_announce().unwrap());
+    let deferred = of_type(&announce.relays, MessageType::PrekeyBundle);
+    assert_eq!(deferred.len(), 1, "the deferred bundle rides the ingest's extra relays");
+    assert!(of_type(&announce.outbox, MessageType::PrekeyBundle).is_empty(), "not the ordinary outbound path");
+    let first = announce.relay.expect("the announce itself still relays");
+    assert_eq!(first.type_id, MessageType::Announce as u8, "the announce keeps the relay slot");
 }

@@ -457,6 +457,11 @@ pub struct Ingest {
     pub(crate) accepted: bool,
     pub events: Vec<MeshEvent>,
     pub relay: Option<Packet>,
+    /// Further relays besides [`Ingest::relay`], each going through the same
+    /// relay scheduler (jitter and duplicate cancellation) rather than the
+    /// ordinary outbound path. A deferred prekey bundle arrives here: the
+    /// announce that verified it owns the `relay` slot.
+    pub relays: Vec<Packet>,
     pub outbox: Vec<Packet>,
     /// A copy we already had arrived (its [`MeshRouter::dedup_key`]); a relay
     /// of it still waiting can be dropped.

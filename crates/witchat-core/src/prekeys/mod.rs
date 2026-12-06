@@ -123,12 +123,12 @@ impl MeshRouter {
             return;
         }
         // The parked copy is verified now, so a peer that can only hear us
-        // still gets the publication. It rides the outbox because the
-        // announce that verified it owns `out.relay`; historical copies stay
-        // out of the relay path.
+        // still gets the publication. It rides `out.relays` so the worker
+        // schedules it like any relay: the announce that verified it owns
+        // `out.relay`; historical copies stay out of the relay path.
         if !packet.is_rsr && self.mark_seen(&packet, &mut out.duplicate) {
             if let Some(relay) = self.maybe_relay(&packet) {
-                out.outbox.push(relay);
+                out.relays.push(relay);
             }
         }
     }

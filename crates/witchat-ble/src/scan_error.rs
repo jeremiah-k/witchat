@@ -91,6 +91,12 @@ pub fn is_stale_object_error(err: &str) -> bool {
     if (e.contains("service with uuid") || e.contains("characteristic with uuid")) && e.contains("not found") {
         return true;
     }
+    // btleplug answers a write whose service or characteristic it no longer
+    // holds after the OS tore down the GATT subtree with `The operation is
+    // not supported: Service not found for write` — no UUID in the message.
+    if e.contains("not found for write") {
+        return true;
+    }
     e.contains("the os retired the gatt objects behind this link")
 }
 
@@ -154,6 +160,16 @@ mod tests {
         assert!(is_stale_object_error("Characteristic with UUID f47b5e2d-4a9e-4c5a-9b3f-8e1d2c3a4b5c not found."));
         // resolve_and_retry's terminal verdict after the recovery budget.
         assert!(is_stale_object_error("the OS retired the GATT objects behind this link"));
+    }
+
+    #[test]
+    fn a_btleplug_write_on_a_torn_down_service_is_stale_without_a_uuid() {
+        // btleplug answers a write whose service or characteristic it no
+        // longer holds after the OS tore down the GATT subtree; the message
+        // carries no UUID.
+        assert!(is_stale_object_error("The operation is not supported: Service not found for write"));
+        assert!(is_stale_object_error("The operation is not supported: Characteristic not found for write"));
+        assert!(!is_stale_object_error("The operation is not supported: Can not subscribe to attribute"));
     }
 
     #[test]

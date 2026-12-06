@@ -392,6 +392,14 @@ async fn fresh_public_text_arrives_once_with_a_stable_key() {
     assert_eq!(event["verified"], true, "a signed message from a verified peer");
     assert_eq!(event["ingress"], LINK_IN);
     let key = event["key"].as_str().unwrap().to_string();
+    // The documented native key: prefix, sender hex, the packet timestamp,
+    // then the SHA-256 of the UTF-8 body, built here without message_key().
+    let expected = format!(
+        "bitchat.pub.v1:{}:1700000000000:{}",
+        hexutil::encode(&h.node.router.identity.sender_id()),
+        hexutil::encode(&Sha256::digest("hello from the peer".as_bytes())),
+    );
+    assert_eq!(key, expected, "the key is the documented native format");
     assert_eq!(h.node.message("hello from the peer", 1_700_000_000_000, DEFAULT_TTL, false).len(), frame_len);
     let replay = h.node.message("hello from the peer", 1_700_000_000_000, DEFAULT_TTL, false);
     h.feed_message(replay).await;

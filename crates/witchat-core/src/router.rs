@@ -731,6 +731,37 @@ mod tests {
     }
 
     #[test]
+    fn an_unverified_sender_leaves_the_evidence_absent_not_guessed() {
+        let sender = MeshRouter::new(Identity::generate("sender"));
+        let mut receiver = MeshRouter::new_public(Identity::generate("receiver"));
+        // A corrupted signature teaches the announce without verifying it,
+        // which is what a hostile relay or a noisy link produces.
+        let mut announce = sender.build_announce().unwrap();
+        announce.signature = Some([7; 64]);
+        let seen = receiver.ingest_packet(announce);
+        let peer_id = sender.identity.peer_id();
+        assert!(seen.events.iter().any(|event| matches!(event, MeshEvent::PeerDiscovered(peer, _) if *peer == peer_id)));
+        assert!(!receiver.peers.get(&peer_id).unwrap().verified, "the corrupted announce never verified");
+        let packet = sender.build_public_message_at("plain text", 1234).unwrap();
+        let evidence = receiver.ingest_packet(packet).public_message.unwrap();
+        assert_eq!(evidence.verified, None, "no verified key means no verification claim");
+        assert!(!evidence.gossip);
+    }
+
+    #[test]
+    fn a_tampered_message_from_a_verified_sender_reports_verified_false() {
+        let sender = MeshRouter::new_public(Identity::generate("sender"));
+        let mut receiver = MeshRouter::new_public(Identity::generate("receiver"));
+        receiver.ingest_packet(sender.build_announce().unwrap());
+        let mut packet = sender.build_public_message_at("tamper me", 1234).unwrap();
+        let last = packet.payload.len() - 1;
+        packet.payload[last] ^= 0x20;
+        let evidence = receiver.ingest_packet(packet).public_message.unwrap();
+        assert_eq!(evidence.verified, Some(false), "the announced key checked the signature and refused it");
+        assert!(!evidence.gossip);
+    }
+
+    #[test]
     fn public_router_excludes_private_handshakes_and_directed_text() {
         let peer = MeshRouter::new(Identity::generate("peer"));
         let mut public = MeshRouter::new_public(Identity::generate("public"));

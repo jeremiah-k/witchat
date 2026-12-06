@@ -667,25 +667,59 @@ mod server {
             self.best_acquired.fetch_max(capacity, Ordering::Relaxed);
             // An outbound writer for this device may still be tearing its
             // connection down: publishing now would join a connection the
-            // writer's native disconnect is about to close. Wait while the
-            // teardown verdict holds, then publish into the settled state.
-            // The verdict is re-read under the links lock on every wake, the
-            // same lock the writer's exit and the insert below use, so the
-            // bounded poll cannot act on a stale verdict. Both tables are
-            // taken in the crate's lock order (links, then writers) through
-            // the shared both-tables lock, the same pair the attach insert
-            // takes, so neither side waits on the other in the opposite
-            // order.
+            // writer's native disconnect is about to close. The verdict and
+            // the publication share one hold of the locks, so an outbound
+            // attach that inserts its reservation between a verdict and the
+            // insert cannot publish this subscription into a teardown it is
+            // about to start; the locks are released before the poll
+            // sleep, and the verdict is re-read on every wake, the same
+            // lock the writer's exit uses, so the bounded poll cannot act
+            // on a stale verdict. Both tables are taken in the crate's
+            // lock order (links, then writers) through the shared
+            // both-tables lock, the same pair the attach insert takes, so
+            // neither side waits on the other in the opposite order.
             let adapter = writer.adapter_name().to_owned();
             let deadline = Instant::now() + crate::writer::INBOUND_PUBLICATION_PATIENCE;
+            let (tx, rx) = mpsc::channel::<WriteFrame>(LINK_QUEUE);
+            let current = tx.downgrade();
             loop {
                 let pending = {
-                    let (links, writers) =
+                    let (mut links, writers) =
                         crate::writer::lock_links_and_writers(&self.ctx.links, &self.ctx.writers).await;
                     if self.ctx.write_fence.is_closed() {
                         return;
                     }
-                    crate::writer::outbound_teardown_pending(&writers, &links, &id, Some(&adapter))
+                    if crate::writer::outbound_teardown_pending(&writers, &links, &id, Some(&adapter)) {
+                        true
+                    } else {
+                        // A fresh subscription owns a fresh generation,
+                        // including when an earlier socket for this address
+                        // is still closing.
+                        let mut link = Link::new(
+                            tx.clone(),
+                            Arc::new(LinkLimit::for_notification(Arc::clone(&self.socket_bound), capacity)),
+                        );
+                        link.inbound_adapter = Some(writer.adapter_name().to_owned());
+                        let generation = link.generation();
+                        links.insert(id.clone(), link);
+                        let _ =
+                            self.ctx.events.send(BleEvent::Connected { name: id.clone(), id: id.clone(), generation });
+                        let mut streams = self.assemblers.lock().unwrap_or_else(|p| p.into_inner());
+                        if let Some(stream) = streams.get_mut(&writer.device_address()) {
+                            if let Some((_, data)) = stream
+                                .pending_announce
+                                .take()
+                                .filter(|(seen, _)| seen.elapsed() < Duration::from_secs(30))
+                            {
+                                let link = crate::LinkKey { id: id.clone(), generation };
+                                let _ = self.ctx.events.send(BleEvent::BindAnnounce { link, data });
+                            }
+                            if !stream.stream.is_pending() {
+                                streams.remove(&writer.device_address());
+                            }
+                        }
+                        false
+                    }
                 };
                 if !pending {
                     break;
@@ -695,34 +729,6 @@ mod server {
                     return;
                 }
                 tokio::time::sleep(PUBLICATION_POLL).await;
-            }
-            let (tx, rx) = mpsc::channel::<WriteFrame>(LINK_QUEUE);
-            let current = tx.downgrade();
-            {
-                let mut links = self.ctx.links.lock().await;
-                if self.ctx.write_fence.is_closed() {
-                    return;
-                }
-                // A fresh subscription owns a fresh generation, including
-                // when an earlier socket for this address is still closing.
-                let mut link =
-                    Link::new(tx, Arc::new(LinkLimit::for_notification(Arc::clone(&self.socket_bound), capacity)));
-                link.inbound_adapter = Some(writer.adapter_name().to_owned());
-                let generation = link.generation();
-                links.insert(id.clone(), link);
-                let _ = self.ctx.events.send(BleEvent::Connected { name: id.clone(), id: id.clone(), generation });
-                let mut streams = self.assemblers.lock().unwrap_or_else(|p| p.into_inner());
-                if let Some(stream) = streams.get_mut(&writer.device_address()) {
-                    if let Some((_, data)) =
-                        stream.pending_announce.take().filter(|(seen, _)| seen.elapsed() < Duration::from_secs(30))
-                    {
-                        let link = crate::LinkKey { id: id.clone(), generation };
-                        let _ = self.ctx.events.send(BleEvent::BindAnnounce { link, data });
-                    }
-                    if !stream.stream.is_pending() {
-                        streams.remove(&writer.device_address());
-                    }
-                }
             }
             info!(%id, capacity, "phone subscribed to our GATT server");
             // A fresh acquisition is also a chance to heal a socket a

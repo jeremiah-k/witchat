@@ -7,11 +7,12 @@
 //! An ATT byte stream does not identify packet boundaries after an abandoned
 //! prefix. Do not guess from a version byte in arbitrary payload data. The
 //! idle deadline, absolute partial-frame lifetime and transport-session
-//! replacement delimit recovery. A
-//! header whose declared payload exceeds the gate its decoder applies
-//! (the wire cap for a compressed frame, the type's payload maximum for an
-//! uncompressed one) can never decode, so it resets the stream at once
-//! instead of absorbing bytes toward a frame no decoder would accept.
+//! replacement delimit recovery. A header whose declared payload exceeds the
+//! gate its decoder applies (the wire cap for a compressed frame, the type's
+//! payload maximum for an uncompressed one) can never decode: a rejected
+//! frame that is complete on the wire is discarded exactly and parsing
+//! resumes behind it, while an incomplete rejection resets the stream at
+//! once instead of absorbing bytes toward a frame no decoder would accept.
 
 use crate::constants::{
     FLAGS_OFFSET, FLAG_HAS_RECIPIENT, FLAG_HAS_ROUTE, FLAG_HAS_SIGNATURE, FLAG_IS_COMPRESSED, RECIPIENT_ID_SIZE,
@@ -39,6 +40,9 @@ pub struct AssembleResult {
     pub frames: Vec<Vec<u8>>,
     pub dropped_prefixes: Vec<u8>,
     pub reset: bool,
+    /// Rejected frames whose structural end was already buffered: dropped
+    /// exactly, without disturbing the rest of the stream.
+    pub discarded_frames: usize,
 }
 
 impl NotificationStreamAssembler {
@@ -50,6 +54,60 @@ impl NotificationStreamAssembler {
         self.buffer.clear();
         self.last_chunk = None;
         self.started_at = None;
+    }
+
+    /// The frame's structural length once every field the length depends on
+    /// has arrived; `None` while the route count is still outstanding.
+    fn resolved_frame_length(
+        &self,
+        frame_prefix: usize,
+        payload_length: usize,
+        has_recipient: bool,
+        has_signature: bool,
+        has_route: bool,
+    ) -> Option<usize> {
+        let mut frame_length = frame_prefix + payload_length;
+        if has_recipient {
+            frame_length += RECIPIENT_ID_SIZE;
+        }
+        if has_signature {
+            frame_length += SIGNATURE_SIZE;
+        }
+        if has_route {
+            let route_count_offset = frame_prefix + usize::from(has_recipient);
+            let route_count = usize::from(*self.buffer.get(route_count_offset)?);
+            frame_length += 1 + route_count * SENDER_ID_SIZE;
+        }
+        Some(frame_length)
+    }
+
+    /// A gate rejected this frame. When its structural end is already
+    /// buffered, the frame is complete on the wire: drop exactly it and keep
+    /// parsing (returns false). An incomplete rejection has no known end and
+    /// may be lying about its own length, so the caller resets the stream
+    /// (returns true).
+    fn discard_rejected_frame_or_reset(
+        &mut self,
+        frame_prefix: usize,
+        payload_length: usize,
+        has_recipient: bool,
+        has_signature: bool,
+        has_route: bool,
+        now: Instant,
+        discarded: &mut usize,
+    ) -> bool {
+        let Some(frame_length) =
+            self.resolved_frame_length(frame_prefix, payload_length, has_recipient, has_signature, has_route)
+        else {
+            return true;
+        };
+        if self.buffer.len() < frame_length {
+            return true;
+        }
+        self.buffer.drain(..frame_length);
+        self.started_at = Some(now);
+        *discarded += 1;
+        false
     }
 
     fn discard_leading_padding(&mut self, now: Instant) -> bool {
@@ -97,6 +155,7 @@ impl NotificationStreamAssembler {
         self.buffer.extend_from_slice(chunk);
         let mut frames = Vec::new();
         let mut dropped = Vec::new();
+        let mut discarded = 0;
         let min_prefix = V1_HEADER_SIZE + SENDER_ID_SIZE;
 
         if self.buffer.len() > HARD_CAP {
@@ -158,12 +217,32 @@ impl NotificationStreamAssembler {
 
             // Mirror `Packet::decode`'s payload gates: anything past them is
             // rejected on arrival, so absorbing bytes toward such a claim only
-            // parks memory a decoder can never release as a frame.
+            // parks memory a decoder can never release as a frame. A rejected
+            // frame that is complete on the wire costs exactly its own bytes;
+            // an incomplete one has no known end, so it resets the stream.
+            let reject = |asm: &mut Self, discarded: &mut usize| -> bool {
+                if asm.discard_rejected_frame_or_reset(
+                    frame_prefix,
+                    payload_length,
+                    has_recipient,
+                    has_signature,
+                    has_route,
+                    now,
+                    discarded,
+                ) {
+                    asm.reset_state();
+                    true
+                } else {
+                    false
+                }
+            };
             let payload_cap = if is_compressed { MAX_FRAMED_FILE_BYTES } else { max_payload_bytes(self.buffer[1]) };
             if payload_length > payload_cap {
-                self.reset_state();
-                did_reset = true;
-                break;
+                if reject(self, &mut discarded) {
+                    did_reset = true;
+                    break;
+                }
+                continue;
             }
 
             // A compressed payload must be able to hold its decoded-size
@@ -172,26 +251,19 @@ impl NotificationStreamAssembler {
             // already-invalid prefix pending.
             let raw_len_bytes = if version == 2 { 4 } else { 2 };
             if is_compressed && payload_length <= raw_len_bytes {
-                self.reset_state();
-                did_reset = true;
-                break;
-            }
-
-            let mut frame_length = frame_prefix + payload_length;
-            if has_recipient {
-                frame_length += RECIPIENT_ID_SIZE;
-            }
-            if has_signature {
-                frame_length += SIGNATURE_SIZE;
-            }
-            if has_route {
-                let route_count_offset = frame_prefix + if has_recipient { RECIPIENT_ID_SIZE } else { 0 };
-                if self.buffer.len() <= route_count_offset {
+                if reject(self, &mut discarded) {
+                    did_reset = true;
                     break;
                 }
-                let route_count = self.buffer[route_count_offset] as usize;
-                frame_length += 1 + route_count * SENDER_ID_SIZE;
+                continue;
             }
+
+            let Some(frame_length) =
+                self.resolved_frame_length(frame_prefix, payload_length, has_recipient, has_signature, has_route)
+            else {
+                // The route count has not arrived yet; wait for it.
+                break;
+            };
 
             if is_compressed {
                 let payload_start = frame_length - payload_length - if has_signature { SIGNATURE_SIZE } else { 0 };
@@ -205,9 +277,11 @@ impl NotificationStreamAssembler {
                         || decoded_size
                             > (payload_length - raw_len_bytes).saturating_mul(crate::constants::MAX_DEFLATE_RATIO)
                     {
-                        self.reset_state();
-                        did_reset = true;
-                        break;
+                        if reject(self, &mut discarded) {
+                            did_reset = true;
+                            break;
+                        }
+                        continue;
                     }
                 }
             }
@@ -232,7 +306,7 @@ impl NotificationStreamAssembler {
         if self.last_chunk.is_none() {
             self.started_at = None;
         }
-        AssembleResult { frames, dropped_prefixes: dropped, reset: did_reset }
+        AssembleResult { frames, dropped_prefixes: dropped, reset: did_reset, discarded_frames: discarded }
     }
 }
 
@@ -514,5 +588,53 @@ mod tests {
         assert!(!asm.is_pending());
         let frame = sample();
         assert_eq!(asm.append(&frame).frames, vec![frame]);
+    }
+
+    /// A rejected frame that is complete on the wire costs exactly its own
+    /// bytes: the frame behind it in the same append still decodes, no reset
+    /// happens, and the outcome names the discarded frame.
+    #[test]
+    fn a_complete_oversized_claim_is_discarded_and_the_next_frame_survives() {
+        // An uncompressed ping claiming one byte past its 4 KiB payload cap.
+        let mut rejected = v2_wire(MessageType::Ping as u8, 0, 4097);
+        rejected.extend_from_slice(&[0u8; 4097]);
+        let frame = sample();
+        rejected.extend_from_slice(&frame);
+        let mut asm = NotificationStreamAssembler::new();
+        let result = asm.append(&rejected);
+        assert_eq!(result.frames, vec![frame]);
+        assert!(!result.reset);
+        assert_eq!(result.discarded_frames, 1);
+    }
+
+    #[test]
+    fn a_complete_undersized_compressed_claim_is_discarded_and_the_next_frame_survives() {
+        // A compressed payload of three bytes cannot hold its four-byte
+        // decoded-size field, and the whole frame is already on the wire.
+        let mut rejected = v2_wire(MessageType::FileTransfer as u8, FLAG_IS_COMPRESSED, 3);
+        rejected.extend_from_slice(&[0u8; 3]);
+        let frame = sample();
+        rejected.extend_from_slice(&frame);
+        let mut asm = NotificationStreamAssembler::new();
+        let result = asm.append(&rejected);
+        assert_eq!(result.frames, vec![frame]);
+        assert!(!result.reset);
+        assert_eq!(result.discarded_frames, 1);
+    }
+
+    #[test]
+    fn a_complete_invalid_decoded_size_claim_is_discarded_and_the_next_frame_survives() {
+        // The decoded-size prefix claims 5000 bytes, past the ping payload
+        // cap, and the whole frame is already on the wire.
+        let mut rejected = v2_wire(MessageType::Ping as u8, FLAG_IS_COMPRESSED, 100);
+        rejected.extend_from_slice(&5000u32.to_be_bytes());
+        rejected.extend_from_slice(&[0u8; 96]);
+        let frame = sample();
+        rejected.extend_from_slice(&frame);
+        let mut asm = NotificationStreamAssembler::new();
+        let result = asm.append(&rejected);
+        assert_eq!(result.frames, vec![frame]);
+        assert!(!result.reset);
+        assert_eq!(result.discarded_frames, 1);
     }
 }

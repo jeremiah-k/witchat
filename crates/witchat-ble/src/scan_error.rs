@@ -23,10 +23,17 @@ pub fn is_already_scanning(err: &str) -> bool {
 /// D-Bus reply is the only record of it), and a start rejected because
 /// discovery is already running may be our own earlier call, so both stay
 /// ambiguous. `dbus-rs` answers a missed reply with "Timeout waiting for
-/// reply"; btleplug surfaces backend messages verbatim.
+/// reply" and the daemon itself with `org.freedesktop.DBus.Error.NoReply`
+/// ("no reply"), which carries neither word; btleplug surfaces backend
+/// messages verbatim.
 pub fn is_definitive_scan_rejection(err: &str) -> bool {
     let e = err.to_ascii_lowercase();
-    !(is_already_scanning(err) || e.contains("timeout") || e.contains("timed out") || e.contains("in progress"))
+    !(is_already_scanning(err)
+        || e.contains("timeout")
+        || e.contains("timed out")
+        || e.contains("in progress")
+        || e.contains("noreply")
+        || e.contains("no reply"))
 }
 
 /// BlueZ removed this client's discovery session (for example on power loss).
@@ -201,6 +208,9 @@ mod tests {
         // No verdict: the call may still have started discovery.
         assert!(!is_definitive_scan_rejection("Timeout waiting for reply"));
         assert!(!is_definitive_scan_rejection("start discovery timed out"));
+        // A lost D-Bus reply carries neither "timeout" nor "timed out".
+        assert!(!is_definitive_scan_rejection("org.freedesktop.DBus.Error.NoReply"));
+        assert!(!is_definitive_scan_rejection("StartDiscovery: got no reply"));
         // Someone's discovery is already running, possibly our own earlier
         // attempt.
         assert!(!is_definitive_scan_rejection("Operation already in progress"));

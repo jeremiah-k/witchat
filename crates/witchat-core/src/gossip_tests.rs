@@ -652,3 +652,43 @@ fn a_signed_directed_file_is_outside_public_mesh_scope() {
     assert!(witchat_crypto::sign_packet(&mut packet, sender.identity.signing_key()));
     assert!(receiver.ingest_packet(packet).public_file.is_some());
 }
+
+#[test]
+fn a_files_off_router_counts_file_traffic_as_drops_and_caches_none() {
+    use witchat_protocol::{split_packet, FilePacket};
+
+    let sender = MeshRouter::new_public_with_files(Identity::generate("sender"));
+    let mut receiver = MeshRouter::new_public(Identity::generate("receiver"));
+    let file = FilePacket {
+        name: Some("note.bin".into()),
+        mime: Some("application/octet-stream".into()),
+        content: (0..1024).map(|i| (i % 251) as u8).collect(),
+    };
+    let packet = sender.build_public_file(&file).unwrap();
+    let fragment = split_packet(&packet, Some(180)).unwrap().remove(0);
+    for refused in [packet, fragment] {
+        let out = receiver.ingest_packet(refused);
+        assert!(out.public_file.is_none() && out.relay.is_none() && out.events.is_empty() && out.outbox.is_empty());
+    }
+    let stats = receiver.stats();
+    assert_eq!(receiver.sync_stats().held_fragments, 0, "no cache entry for the refused fragment");
+    assert_eq!(receiver.sync_stats().held_messages, 0, "no cache entry for the refused packet");
+    assert_eq!(stats.drops.get("outside public mesh scope"), Some(&2), "both refusals count a drop");
+}
+
+#[test]
+fn a_files_on_router_serves_file_traffic() {
+    use witchat_protocol::FilePacket;
+
+    let sender = MeshRouter::new_public_with_files(Identity::generate("sender"));
+    let mut receiver = MeshRouter::new_public_with_files(Identity::generate("receiver"));
+    receiver.ingest_packet(sender.build_announce().unwrap());
+    let file = FilePacket {
+        name: Some("note.bin".into()),
+        mime: Some("application/octet-stream".into()),
+        content: vec![1, 2, 3],
+    };
+    let packet = sender.build_public_file(&file).unwrap();
+    let out = receiver.ingest_packet(packet);
+    assert!(out.public_file.is_some(), "the same traffic is in scope once files are on");
+}

@@ -12,8 +12,23 @@ const RELAYED_FOR_CAP: usize = 4096;
 const COMPLETED_STREAM_CAP: usize = 256;
 
 /// BLE frames for `packet`, sized to fit a known link limit when
-/// the resulting fragment count is within the wire limit.
+/// the resulting fragment count is within the wire limit. An empty result
+/// means the packet cannot be represented on this link (or at all), so a
+/// caller must treat it as refused, never as "nothing to send"; the
+/// refusal is logged so a zero-frame plan is visible.
 pub fn frames_for_link(packet: &Packet, link_limit: Option<usize>) -> Vec<Vec<u8>> {
+    let frames = frame_plan(packet, link_limit);
+    if frames.is_empty() {
+        tracing::warn!(
+            ty = packet.type_id,
+            bytes = packet.payload.len(),
+            "fragment plan is empty: packet exceeds the fragment budget"
+        );
+    }
+    frames
+}
+
+fn frame_plan(packet: &Packet, link_limit: Option<usize>) -> Vec<Vec<u8>> {
     let Some(encoded) = packet.encode(false) else { return Vec::new() };
     // Repair pieces already belong to a wire stream. A nested Fragment is
     // not a valid public repair and would also change the requested stream ID.
@@ -28,6 +43,15 @@ pub fn frames_for_link(packet: &Packet, link_limit: Option<usize>) -> Vec<Vec<u8
         Some(parts) => parts.into_iter().map(|p| p.encode(false)).collect::<Option<Vec<_>>>().unwrap_or_default(),
         None => Vec::new(),
     }
+}
+
+/// Whether the outbound plan (`frames_for_link` with no known link limit)
+/// can represent `packet`, so producers can refuse before spending
+/// session or signature work on a frame set that would come back empty.
+pub(crate) fn within_outbound_budget(packet: &Packet) -> bool {
+    let Some(encoded) = packet.encode(false) else { return false };
+    let chunk = witchat_protocol::fragment::chunk_for_link(None, encoded.len(), packet.recipient_id.is_some());
+    witchat_protocol::fragment::fits_fragment_budget(encoded.len(), Some(chunk))
 }
 
 pub struct MeshRouter {
@@ -486,6 +510,55 @@ mod tests {
         let frames = frames_for_link(&packet, Some(64));
         assert!(packet.encode(false).unwrap().len() > 256 * 1267);
         assert!(frames.is_empty());
+    }
+
+    /// Records warn events' message fields. Installed as the process-global
+    /// subscriber: a scoped dispatcher loses the callsite-interest race
+    /// against parallel tests that fire this callsite with none installed,
+    /// so only a global subscriber sees the event reliably.
+    #[derive(Default)]
+    struct WarnCount(std::sync::Mutex<Vec<String>>);
+
+    impl tracing::Subscriber for WarnCount {
+        fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _attributes: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            if *event.metadata().level() != tracing::Level::WARN {
+                return;
+            }
+            let mut text = String::new();
+            event.record(&mut |field: &tracing::field::Field, value: &dyn std::fmt::Debug| {
+                use std::fmt::Write;
+                let _ = write!(text, "{field}={value:?}");
+            });
+            self.0.lock().expect("warn log").push(text);
+        }
+        fn enter(&self, _span: &tracing::span::Id) {}
+        fn exit(&self, _span: &tracing::span::Id) {}
+    }
+
+    #[test]
+    fn an_empty_plan_warns_that_the_packet_cannot_be_represented() {
+        let warned = std::sync::Arc::new(WarnCount::default());
+        let _ = tracing::subscriber::set_global_default(warned.clone());
+        // Callsites other tests fired before this subscriber existed cached
+        // "never" interest; re-evaluate so the event reaches it.
+        tracing::callsite::rebuild_interest_cache();
+        let mut packet =
+            Packet::new(MessageType::NoiseEncrypted as u8, [1; 8], (0..400_000).map(|n| n as u8).collect());
+        packet.version = 2;
+        assert!(packet.encode(false).unwrap().len() > witchat_protocol::fragment::max_split_wire_bytes());
+        assert!(frames_for_link(&packet, None).is_empty());
+        assert!(
+            warned.0.lock().expect("warn log").iter().any(|m| m.contains("fragment plan is empty")),
+            "the zero-frame plan must be visible"
+        );
     }
 
     #[test]

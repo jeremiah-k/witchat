@@ -4,7 +4,7 @@
 //! Like iOS, an unsigned or forged raw file is neither shown nor relayed.
 
 use crate::events::MeshEvent;
-use crate::router::{Ingest, MeshRouter};
+use crate::router::{within_outbound_budget, Ingest, MeshRouter};
 use sha2::{Digest, Sha256};
 use std::time::Instant;
 use witchat_crypto::{sign_packet, verify_packet_with};
@@ -45,11 +45,16 @@ pub struct PrivateFileSend {
 
 impl MeshRouter {
     /// Signed public file for everyone in range (iOS `sendFileBroadcast`).
+    /// `None` also covers a file whose encoded packet cannot be split into
+    /// mesh fragments, so no caller plans a zero-frame send.
     pub fn build_public_file(&self, file: &FilePacket) -> Option<Packet> {
         let mut packet = Packet::new(MessageType::FileTransfer as u8, self.identity.sender_id(), file.encode()?);
         packet.ttl = DEFAULT_TTL;
         packet.version = 2;
-        sign_packet(&mut packet, self.identity.signing_key()).then_some(packet)
+        if !sign_packet(&mut packet, self.identity.signing_key()) || !within_outbound_budget(&packet) {
+            return None;
+        }
+        Some(packet)
     }
 
     /// Seed the receipt dedup window with media ids accepted in earlier runs
@@ -97,6 +102,9 @@ impl MeshRouter {
         packet.version = 2;
         if !sign_packet(&mut packet, self.identity.signing_key()) {
             return Err("could not sign the file".into());
+        }
+        if !within_outbound_budget(&packet) {
+            return Err("file exceeds the compatible mesh fragment budget".into());
         }
         Ok(PrivateFileSend { packet, encrypted: false, message_id: None })
     }

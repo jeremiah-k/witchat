@@ -26,6 +26,29 @@ fn file_events(ingest: &Ingest) -> Vec<IncomingFile> {
         .collect()
 }
 
+/// High-entropy content, so the packet encoder keeps it uncompressed and
+/// wire lengths are exact.
+fn noisy(len: usize) -> Vec<u8> {
+    (0..len).map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8).collect()
+}
+
+fn noisy_jpeg(len: usize) -> FilePacket {
+    let mut content = vec![0xFF, 0xD8, 0xFF];
+    content.extend(noisy(len));
+    FilePacket { name: Some("big.jpg".into()), mime: Some("image/jpeg".into()), content }
+}
+
+/// Content size whose produced packet lands exactly at `target` wire bytes:
+/// the envelope and the payload TLVs stay fixed, so the offset measured on a
+/// one-byte probe holds for every size.
+fn content_for_wire(target: usize, mut probe: impl FnMut(&FilePacket) -> Option<Packet>) -> usize {
+    let small = noisy_jpeg(1);
+    let packet = probe(&small).expect("probe encodes");
+    let envelope = packet.encode(false).unwrap().len() - small.encode().unwrap().len();
+    let payload_tlvs = small.encode().unwrap().len() - 1;
+    target - envelope - payload_tlvs
+}
+
 /// Two routers with a secured Noise session and exchanged peer state.
 fn secured() -> (MeshRouter, MeshRouter) {
     let mut a = MeshRouter::new(Identity::generate("alice"));
@@ -274,6 +297,30 @@ fn visible_fallback_needs_consent() {
     assert!(a.build_private_file(&bob, &gif(), false).is_err());
     let sent = a.build_private_file(&bob, &gif(), true).unwrap();
     assert!(!sent.encrypted && sent.packet.recipient_id.is_some() && sent.packet.signature.is_some());
+}
+
+#[test]
+fn a_public_file_above_the_fragment_budget_is_refused_at_the_boundary() {
+    let a = MeshRouter::new(Identity::generate("alice"));
+    let largest = witchat_protocol::fragment::max_split_wire_bytes();
+    let content = content_for_wire(largest, |f| a.build_public_file(f));
+    let at = a.build_public_file(&noisy_jpeg(content)).expect("largest representable file is accepted");
+    assert_eq!(at.encode(false).unwrap().len(), largest);
+    assert!(a.build_public_file(&noisy_jpeg(content + 1)).is_none(), "one byte more cannot be split");
+}
+
+#[test]
+fn a_visible_file_above_the_fragment_budget_is_refused_at_the_boundary() {
+    let mut a = MeshRouter::new(Identity::generate("alice"));
+    let b = MeshRouter::new(Identity::generate("bob"));
+    let bob = b.local_peer_id();
+    let probe = |file: &FilePacket| a.build_private_file(&bob, file, true).ok().map(|sent| sent.packet);
+    let largest = witchat_protocol::fragment::max_split_wire_bytes();
+    let content = content_for_wire(largest, probe);
+    let sent = a.build_private_file(&bob, &noisy_jpeg(content), true).expect("largest representable file");
+    assert_eq!(sent.packet.encode(false).unwrap().len(), largest);
+    let over = a.build_private_file(&bob, &noisy_jpeg(content + 1), true);
+    assert_eq!(over.unwrap_err(), "file exceeds the compatible mesh fragment budget");
 }
 
 #[test]

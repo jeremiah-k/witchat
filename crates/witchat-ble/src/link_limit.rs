@@ -148,6 +148,20 @@ impl LinkLimit {
     }
 }
 
+/// The three bytes of one write command before its value: the opcode and
+/// the attribute handle. bluer documents the characteristic MTU as the
+/// maximum amount of data in a single packet for the characteristic — the
+/// ATT MTU the command fits inside, not the value it carries — which is
+/// why the Windows path subtracts the same header from `MaxPduSize`.
+#[cfg(any(target_os = "linux", test))]
+const ATT_COMMAND_HEADER: usize = 3;
+
+/// What one write command carries within an ATT MTU.
+#[cfg(any(target_os = "linux", test))]
+fn command_payload(mtu: usize) -> usize {
+    mtu.saturating_sub(ATT_COMMAND_HEADER)
+}
+
 #[cfg(target_os = "linux")]
 async fn bluez_command_capacity(id: &str, service_uuid: uuid::Uuid) -> Option<usize> {
     let (adapter_path, device) = id.rsplit_once('/')?;
@@ -161,7 +175,7 @@ async fn bluez_command_capacity(id: &str, service_uuid: uuid::Uuid) -> Option<us
         }
         for characteristic in service.characteristics().await.ok()? {
             if characteristic.uuid().await.ok()? == witchat_protocol::constants::CHARACTERISTIC_UUID {
-                return characteristic.mtu().await.ok();
+                return characteristic.mtu().await.ok().map(command_payload);
             }
         }
     }
@@ -241,6 +255,14 @@ mod tests {
     fn parses_windows_peripheral_ids() {
         assert_eq!(parse_address("AA:BB:CC:DD:EE:FF"), Some(0xAABB_CCDD_EEFF));
         assert_eq!(parse_address("not-a-mac"), None);
+    }
+
+    #[test]
+    fn the_bluez_command_capacity_is_the_mtu_minus_the_write_header() {
+        assert_eq!(command_payload(517), 514);
+        assert_eq!(command_payload(23), DEFAULT_COMMAND_PAYLOAD);
+        assert_eq!(command_payload(3), 0);
+        assert_eq!(command_payload(0), 0, "an MTU below the header saturates");
     }
 }
 

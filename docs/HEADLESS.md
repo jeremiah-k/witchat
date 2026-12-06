@@ -54,7 +54,7 @@ Router-level dedup and fragment tables keep their existing caps. Clients must fi
 - `message` — one public text received.
 - `send_result` — an admitted send emits `queued` followed by a terminal result; an immediate refusal emits only its refusal, see below.
 - `goodbye` — last line: `reason` (`eof`, `requested`, `interrupt`, `input_failed`, `output_failed`),
-  `radio_released`, `os_held_links`, `os_held_links_known`. `radio_released: true`
+  `radio_released`, `os_held_links`, `os_held_links_known`, `os_unknown_links`. `radio_released: true`
   confirms that Witchat settled its native I/O and released its radio owners.
   On Linux, dropping the BlueR registration handles requests GATT and
   advertisement unregistration. The locked BlueR API does not return the
@@ -62,7 +62,13 @@ Router-level dedup and fragment tables keep their existing caps. Clients must fi
   `os_held_links` lists positively observed connections after release;
   `os_held_links_known: false` means the scoped census was incomplete (for
   example, a failed native query or timeout). An empty list alone is not
-  evidence of no held connections. On Linux the inbound census records addresses observed in
+  evidence of no held connections. `os_unknown_links` lists observed
+  addresses the census asked about but could not settle — the query failed
+  or never answered them. The census gives each observed address exactly
+  one verdict: held (`os_held_links`), confirmed gone, or unknown
+  (`os_unknown_links`), so the unknown list is disjoint from the held list,
+  and a non-empty `os_unknown_links` keeps `os_held_links_known` false.
+  The next run should ask about those addresses again. On Linux the inbound census records addresses observed in
   writes and socket acquisitions. It is incomplete when a notification socket
   can hide subscribers. Outbound addresses are queried through the adapter.
   Coverage is bounded to 64 observed addresses per role. The

@@ -27,45 +27,87 @@ pub enum PeripheralError {
 #[cfg(windows)]
 pub(crate) type Startup = tokio::task::JoinHandle<Result<Server, PeripheralError>>;
 
+/// Settle the registered Windows startup: wait for it within
+/// `PERIPHERAL_STARTUP_BOUND`, install its server, or shut the server down
+/// behind the closed write fence, because the radio owner is stopping and
+/// `Drop for Server` is only a best-effort cleanup. The registry entry is
+/// taken by whoever settles it first, so concurrent attempts cannot both
+/// act on one startup.
+#[cfg(windows)]
+async fn settle_windows_startup(
+    startup: &tokio::sync::Mutex<Option<Startup>>,
+    fence: &crate::write_frame::WriteFence,
+    latch: &std::sync::atomic::AtomicBool,
+    server: &std::sync::Mutex<Option<Server>>,
+) -> Result<(), PeripheralError> {
+    let mut startup = startup.lock().await;
+    let Some(task) = startup.as_mut() else {
+        return Ok(());
+    };
+    match tokio::time::timeout(crate::central::PERIPHERAL_STARTUP_BOUND, &mut *task).await {
+        // The startup task stays registered for the next caller to
+        // settle, so a stalled native start cannot hold the caller
+        // forever.
+        Err(_) => Err(PeripheralError::Other(format!(
+            "Windows peripheral startup did not settle within {:?}",
+            crate::central::PERIPHERAL_STARTUP_BOUND
+        ))),
+        Ok(result) => {
+            startup.take();
+            let started = result.map_err(|err| {
+                latch.store(true, std::sync::atomic::Ordering::SeqCst);
+                PeripheralError::Other(err.to_string())
+            })??;
+            if fence.is_closed() {
+                let released = started.shutdown().await;
+                tracing::info!(
+                    released,
+                    "shut down a Windows GATT server that finished starting after the radio stopped"
+                );
+                return Err(PeripheralError::Unsupported("BLE radio is stopping"));
+            }
+            *server.lock().unwrap_or_else(|p| p.into_inner()) = Some(started);
+            Ok(())
+        }
+    }
+}
+
+/// One more bounded settlement attempt for a startup that outlived the
+/// shutdown's gate wait: wait for the gate within the disconnect bound,
+/// then run the same settlement, which shuts a late server down behind the
+/// closed write fence. The report that spawned this stays conservative;
+/// the gate serializes the attempt against a start that still runs, and
+/// whoever takes the registry entry first settles it, so no server is
+/// shut down twice.
+#[cfg(windows)]
+pub(crate) fn settle_startup_detached(
+    gate: std::sync::Arc<tokio::sync::Mutex<()>>,
+    startup: std::sync::Arc<tokio::sync::Mutex<Option<Startup>>>,
+    fence: std::sync::Arc<crate::write_frame::WriteFence>,
+    latch: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    server: std::sync::Arc<std::sync::Mutex<Option<Server>>>,
+) {
+    tokio::spawn(async move {
+        let _gate = match tokio::time::timeout(crate::central::SHUTDOWN_DISCONNECT, gate.lock()).await {
+            Ok(gate) => gate,
+            Err(_) => return,
+        };
+        let _ = settle_windows_startup(&startup, &fence, &latch, &server).await;
+    });
+}
+
 impl BleCentral {
     // Both callers hold peripheral_gate. The handle remains in the registry
     // if the caller waiting for startup is cancelled or the wait elapses.
     #[cfg(windows)]
     pub(crate) async fn finish_windows_startup(&self) -> Result<(), PeripheralError> {
-        let mut startup = self.peripheral_startup.lock().await;
-        let Some(task) = startup.as_mut() else {
-            return Ok(());
-        };
-        match tokio::time::timeout(crate::central::PERIPHERAL_STARTUP_BOUND, &mut *task).await {
-            // The startup task stays registered for the next caller to
-            // settle, so a stalled native start cannot hold the caller
-            // forever.
-            Err(_) => Err(PeripheralError::Other(format!(
-                "Windows peripheral startup did not settle within {:?}",
-                crate::central::PERIPHERAL_STARTUP_BOUND
-            ))),
-            Ok(result) => {
-                startup.take();
-                let started = result.map_err(|err| {
-                    self.native_operation_unknown.store(true, std::sync::atomic::Ordering::SeqCst);
-                    PeripheralError::Other(err.to_string())
-                })??;
-                if self.write_fence.is_closed() {
-                    // The radio owner is stopping: never drop a running
-                    // server silently — `Drop for Server` only makes a
-                    // best-effort cleanup — so shut it down and keep the
-                    // report conservative.
-                    let released = started.shutdown().await;
-                    tracing::info!(
-                        released,
-                        "shut down a Windows GATT server that finished starting after the radio stopped"
-                    );
-                    return Err(PeripheralError::Unsupported("BLE radio is stopping"));
-                }
-                *self.server.lock().unwrap_or_else(|p| p.into_inner()) = Some(started);
-                Ok(())
-            }
-        }
+        settle_windows_startup(
+            &self.peripheral_startup,
+            &self.write_fence,
+            &self.native_operation_unknown,
+            &self.server,
+        )
+        .await
     }
 
     /// Read the advertising status of the running server. Returns `Ok(Some)`

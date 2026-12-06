@@ -392,10 +392,13 @@ pub struct BleCentral {
     pub(crate) write_fence: Arc<WriteFence>,
     pub(crate) events: broadcast::Sender<BleEvent>,
     pub(crate) include_testnet: bool,
+    // The server slot, the startup registry and the peripheral gate are
+    // shared so a shutdown that gave up its gate can spawn one detached
+    // settlement attempt with owned clones.
     #[cfg(any(windows, target_os = "linux"))]
-    pub(crate) server: std::sync::Mutex<Option<crate::peripheral::Server>>,
+    pub(crate) server: std::sync::Arc<std::sync::Mutex<Option<crate::peripheral::Server>>>,
     #[cfg(windows)]
-    pub(crate) peripheral_startup: Mutex<Option<crate::peripheral::Startup>>,
+    pub(crate) peripheral_startup: std::sync::Arc<Mutex<Option<crate::peripheral::Startup>>>,
     /// The outstanding Windows advertising status query, reused until it
     /// settles (see `windows_advertising_status`).
     #[cfg(windows)]
@@ -408,7 +411,7 @@ pub struct BleCentral {
     #[cfg(target_os = "linux")]
     notification_adapter: std::sync::Mutex<Option<bluer::Adapter>>,
     #[cfg(any(windows, target_os = "linux"))]
-    pub(crate) peripheral_gate: Mutex<()>,
+    pub(crate) peripheral_gate: std::sync::Arc<Mutex<()>>,
 }
 
 /// Name and power state of the first adapter, without scanning.
@@ -458,9 +461,9 @@ impl BleCentral {
             events,
             include_testnet: false,
             #[cfg(any(windows, target_os = "linux"))]
-            server: std::sync::Mutex::new(None),
+            server: std::sync::Arc::new(std::sync::Mutex::new(None)),
             #[cfg(windows)]
-            peripheral_startup: Mutex::new(None),
+            peripheral_startup: std::sync::Arc::new(Mutex::new(None)),
             #[cfg(windows)]
             advertising_status_query: std::sync::Mutex::new(None),
             #[cfg(windows)]
@@ -470,7 +473,7 @@ impl BleCentral {
             #[cfg(target_os = "linux")]
             notification_adapter: std::sync::Mutex::new(None),
             #[cfg(any(windows, target_os = "linux"))]
-            peripheral_gate: Mutex::new(()),
+            peripheral_gate: std::sync::Arc::new(Mutex::new(())),
         })
     }
 
@@ -1360,6 +1363,19 @@ impl BleCentral {
             Ok(gate) => Some(gate),
             Err(_) => {
                 warn!("peripheral startup still holds its gate; the shutdown report stays conservative");
+                // The registered startup would otherwise never be settled:
+                // one detached attempt waits for the gate and runs the
+                // same bounded settlement, which shuts a late server down
+                // behind the closed write fence. This report stays
+                // conservative regardless of how that attempt ends.
+                #[cfg(windows)]
+                crate::peripheral::settle_startup_detached(
+                    self.peripheral_gate.clone(),
+                    self.peripheral_startup.clone(),
+                    self.write_fence.clone(),
+                    self.native_operation_unknown.clone(),
+                    self.server.clone(),
+                );
                 None
             }
         };

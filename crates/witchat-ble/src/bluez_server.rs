@@ -777,24 +777,7 @@ mod server {
                 }
             })
             .await;
-            match result {
-                Ok(Ok(Some(()))) => {
-                    frame.complete(true);
-                    Ok(())
-                }
-                Ok(Ok(None)) => {
-                    frame.refuse();
-                    Ok(())
-                }
-                Ok(Err(err)) => {
-                    frame.fail();
-                    Err(err)
-                }
-                Err(_) => {
-                    frame.fail();
-                    Err(io::Error::new(io::ErrorKind::TimedOut, "notification timed out"))
-                }
-            }
+            settle_socket_frame(frame, result)
         }
     }
 
@@ -817,6 +800,34 @@ mod server {
             return Ok(None);
         }
         fence.try_datagram(frame, || send(&frame.data))
+    }
+
+    /// The receipt decision for one socket attempt. The timeout arm can only
+    /// fire before `try_send`, so nothing was submitted and `fail` settles
+    /// the receipt as refused; a native failure stays uncertain because the
+    /// datagram may have reached the daemon.
+    fn settle_socket_frame(
+        frame: WriteFrame,
+        result: Result<io::Result<Option<()>>, tokio::time::error::Elapsed>,
+    ) -> io::Result<()> {
+        match result {
+            Ok(Ok(Some(()))) => {
+                frame.complete(true);
+                Ok(())
+            }
+            Ok(Ok(None)) => {
+                frame.refuse();
+                Ok(())
+            }
+            Ok(Err(err)) => {
+                frame.fail();
+                Err(err)
+            }
+            Err(_) => {
+                frame.fail();
+                Err(io::Error::new(io::ErrorKind::TimedOut, "notification timed out"))
+            }
+        }
     }
 
     #[cfg(test)]

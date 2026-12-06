@@ -106,7 +106,7 @@ mod platform {
 /// step powers every adapter left off back on before the error is
 /// returned, so `Ok(())` is evidence for the whole radio and the desktop's
 /// recovery record is cleared only then.
-#[cfg(any(target_os = "linux", test))]
+#[cfg(target_os = "linux")]
 async fn cycle_adapters<T, E, F, Fut>(adapters: &[T], off_for: Duration, set_powered: F) -> Result<(), String>
 where
     F: Fn(&T, bool) -> Fut,

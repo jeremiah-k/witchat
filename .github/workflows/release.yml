@@ -117,11 +117,33 @@ jobs:
           fi
       - name: Release notes are the CHANGELOG.md section for this version
         run: |
-          if python3 -c 'import os, re, sys; v = re.escape(os.environ["VERSION"]); sys.exit(0 if re.search(rf"^## {v}[ \t]+\(unreleased\)", open("src/CHANGELOG.md").read(), re.I | re.M) else 1)'; then
-            if [ "$GITHUB_EVENT_NAME" = push ] && [ "$GITHUB_REF_TYPE" = tag ]; then echo "CHANGELOG.md still says $VERSION (unreleased)"; exit 1; fi
-            echo "::warning::CHANGELOG.md still says $VERSION (unreleased); a tag push would stop here"
+          if [ "$GITHUB_EVENT_NAME" = push ] && [ "$GITHUB_REF_TYPE" = tag ]; then
+            python3 - <<'PYTHON'
+          import datetime
+          import os
+          import re
+          from pathlib import Path
+
+          version = os.environ["VERSION"]
+          headings = re.findall(
+              rf"^## {re.escape(version)}(?:[ \t]+[^\n]*)?$",
+              Path("src/CHANGELOG.md").read_text(),
+              re.MULTILINE,
+          )
+          if len(headings) != 1:
+              raise SystemExit(f"CHANGELOG.md requires one heading for {version}")
+          date = re.fullmatch(
+              rf"## {re.escape(version)} \(([0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}})\)", headings[0]
+          )
+          if date is None:
+              raise SystemExit(f"CHANGELOG.md requires a date for {version}")
+          try:
+              datetime.date.fromisoformat(date[1])
+          except ValueError as error:
+              raise SystemExit(f"Invalid release date for {version}: {date[1]}") from error
+          PYTHON
           fi
-          awk -v v="$VERSION" '($0 == "## " v || index($0, "## " v " ") == 1) {on=1; next} on && /^## / {exit} on {print}' src/CHANGELOG.md \
+          awk -v v="$VERSION" 'on && /^## / {exit} ($0 == "## " v || index($0, "## " v " ") == 1) {on=1; next} on {print}' src/CHANGELOG.md \
             | python3 -c 'import os, re, sys, urllib.parse; repo = os.environ["GITHUB_REPOSITORY"]; ref = urllib.parse.quote(os.environ["GITHUB_REF_NAME"], safe="/"); sys.stdout.write(re.sub(r"\]\((\./)?([A-Za-z][^):]*)\)", lambda m: f"](https://github.com/{repo}/blob/{ref}/{m.group(2)})", sys.stdin.read()))' > NOTES.md
           test -s NOTES.md || { echo "CHANGELOG.md has no '## $VERSION' section"; exit 1; }
           cat NOTES.md

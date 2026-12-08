@@ -2,7 +2,7 @@
 
 LitChat uses a Cargo workspace. The app package builds the `litchat` executable; the other crates are internal libraries. The `litchat-xtask` package builds the portable distribution. The workspace is intentionally `publish = false`: a GitHub release ships binaries rather than publishing these internal crates to crates.io.
 
-Published archives are built by the `release` workflow on GitHub-hosted runners (`windows-latest` and `ubuntu-latest`); local builds in "Prepare and test" and "Portable archives" are for inspection, rehearsal, and learning the packaging, never to upload as a release.
+Published archives are built by the `release` workflow on GitHub-hosted runners (`windows-latest` and `ubuntu-24.04`). The Linux archive needs glibc 2.39 or later, and the workflow fails if the binary requires a newer glibc symbol version. Local builds in "Prepare and test" and "Portable archives" are for inspection, rehearsal, and learning the packaging, never to upload as a release.
 
 ## Prepare and test
 

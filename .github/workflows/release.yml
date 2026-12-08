@@ -53,7 +53,9 @@ jobs:
           path: litchat-*.zip
 
   linux:
-    runs-on: ubuntu-latest
+    # Keep the build host on the oldest supported image: the binary carries the
+    # host's glibc symbol versions, and ubuntu-latest moves to newer releases.
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
         with:
@@ -62,6 +64,13 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y libdbus-1-dev pkg-config libssl-dev
       - run: cargo test --locked --workspace
       - run: cargo build --locked -p litchat-app --release
+      # The archive is portable, so the binary must not need a glibc newer than
+      # the one on the pinned build host.
+      - name: The binary keeps the glibc 2.39 floor
+        run: |
+          highest=$(objdump -T target/release/litchat | grep -o 'GLIBC_[0-9.]*' | sed 's/GLIBC_//' | sort -t. -k1,1n -k2,2n -u | tail -n 1)
+          echo "highest required glibc symbol version: $highest"
+          python3 -c 'import sys; floor = sys.argv[1].split("."); found = sys.argv[2].split("."); sys.exit(0 if tuple(map(int, found)) <= tuple(map(int, floor)) else 1)' 2.39 "$highest"
       - run: cargo run --locked -q -p litchat-xtask -- dist target/release/litchat dist/linux
       - run: cd dist/linux && sha256sum -c litchat.sha256 && test -s LICENSE && test -s THIRD-PARTY-NOTICES.txt
       - run: |

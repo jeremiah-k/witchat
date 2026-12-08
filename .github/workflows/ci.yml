@@ -50,7 +50,8 @@ jobs:
           path: dist/windows/
 
   test-linux:
-    runs-on: ubuntu-latest
+    # Same build host as the release workflow, so CI exercises the shipped floor.
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
         with:
@@ -62,6 +63,11 @@ jobs:
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo test --locked --workspace
       - run: cargo build --locked -p litchat-app --release
+      - name: The binary keeps the glibc 2.39 floor
+        run: |
+          highest=$(objdump -T target/release/litchat | grep -o 'GLIBC_[0-9.]*' | sed 's/GLIBC_//' | sort -t. -k1,1n -k2,2n -u | tail -n 1)
+          echo "highest required glibc symbol version: $highest"
+          python3 -c 'import sys; floor = sys.argv[1].split("."); found = sys.argv[2].split("."); sys.exit(0 if tuple(map(int, found)) <= tuple(map(int, floor)) else 1)' 2.39 "$highest"
       - run: cargo run --locked -q -p litchat-xtask -- dist target/release/litchat dist/linux
       - run: cd dist/linux && sha256sum -c litchat.sha256 && test -s LICENSE && test -s THIRD-PARTY-NOTICES.txt
       - uses: actions/upload-artifact@v7

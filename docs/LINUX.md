@@ -4,6 +4,8 @@ LitChat is a fork of Witchat; upstream Witchat releases and test results do not 
 
 Same Rust workspace. BlueZ is required for BLE.
 
+The Linux release archive is built on Ubuntu 24.04 and needs glibc 2.39 or later (Ubuntu 24.04, Linux Mint 22, Debian 13). On an older system, build from source as shown below.
+
 ```
 sudo apt-get update
 sudo apt-get install -y build-essential pkg-config libdbus-1-dev libssl-dev

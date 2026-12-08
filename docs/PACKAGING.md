@@ -20,7 +20,7 @@ cargo build --locked --release -p litchat-app
 
 ## Portable archives
 
-Linux: `bash scripts/build-linux.sh` creates `dist/linux/litchat`. Windows: `powershell -File scripts/build-windows.ps1` creates `dist/windows/litchat.exe`. Each script runs tests, builds, and uses `litchat-xtask` to copy the binary, write the checksum and provenance manifest, enforce the dependency license policy, and ship `LICENSE` and `THIRD-PARTY-NOTICES.txt`.
+Linux: `bash scripts/build-linux.sh` creates `dist/linux/litchat`. Windows: `powershell -File scripts/build-windows.ps1` creates `dist/windows/litchat.exe`. Each script runs tests, builds, and uses `litchat-xtask` to copy the binary, write the checksum and provenance manifest, enforce the dependency license policy, and ship `LICENSE` and `THIRD-PARTY-NOTICES.txt`. For every crate linked into the binary, `THIRD-PARTY-NOTICES.txt` carries the crate name, version, license relied on, repository, copyright notices, full text of that license, and any `NOTICE` files verbatim.
 
 Inspect the output directory before archiving; use a fresh `dist` directory for each build to avoid including unrelated stale files. On Linux:
 
@@ -45,7 +45,7 @@ The workspace minimum is declared, not a claim that every locked dependency was 
 
 1. Push the `develop` branch to the existing Witchat repository when ready. Do not push LitChat commits to upstream Witchat or to upstream PR branches; the repository itself stays Witchat.
 2. Run CI on Linux and Windows. Run the `release` workflow manually (`workflow_dispatch`) to rehearse. On commits carrying this workflow, a manual run never creates or edits a GitHub release, even when started from a tag (do not dispatch against the inherited `v0.1.0` tag, whose older workflow lacks this guard); the `prepare` job uploads the `litchat-release-rehearsal` artifact (`litchat-rehearsal-windows-x86_64.zip`, `litchat-rehearsal-linux-x86_64.tar.gz`, `SHA256SUMS.txt`, and `NOTES.md`). Every workflow and job runs with `contents: read` except the tag-push-only `draft` job, which holds `contents: write`.
-3. Download and inspect both archives. Verify archive and binary hashes, `LICENSE`, `THIRD-PARTY-NOTICES.txt`, JSON provenance, app name and version, icons, fresh data paths, startup entry, and notification identity. Exercise the GUI, `--diag`, supervised hello/shutdown, and real radio flows with the corresponding device/controller.
+3. Download and inspect both archives. Verify archive and binary hashes, `LICENSE`, `THIRD-PARTY-NOTICES.txt` (name, version, license relied on, repository, copyright notices, full license texts, and verbatim `NOTICE` files for every linked crate), JSON provenance, app name and version, icons, fresh data paths, startup entry, and notification identity. Exercise the GUI, `--diag`, supervised hello/shutdown, and real radio flows with the corresponding device/controller.
 4. Once qualified, update the `0.2.0 (unreleased)` changelog heading to the release date, commit it, and push the clean tag `litchat-v0.2.0`. LitChat release tags use the `litchat-v<version>` namespace; bare `v*` tags do not trigger this workflow and the inherited upstream `v0.1.0` tag is not a LitChat release. Pushing `litchat-v0.2.0` checks that the tag matches `litchat-v<crate-version>` and the changelog is dated, then creates a draft GitHub release titled `LitChat 0.2.0` with `litchat-0.2.0-windows-x86_64.zip`, `litchat-0.2.0-linux-x86_64.tar.gz`, and `SHA256SUMS.txt`.
 5. Inspect the draft and publish manually. Preserve the commit and checksums used for qualification.
 

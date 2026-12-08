@@ -34,8 +34,10 @@ jobs:
           if ((Get-FileHash dist/windows/litchat.exe -Algorithm SHA256).Hash -ne $expected) {
             throw "LitChat binary checksum mismatch"
           }
-          if (!(Test-Path dist/windows/LICENSE) -or !(Test-Path dist/windows/THIRD-PARTY-NOTICES.txt)) {
-            throw "LitChat package is missing license notices"
+          foreach ($f in "dist/windows/LICENSE", "dist/windows/THIRD-PARTY-NOTICES.txt") {
+            if (!(Test-Path $f) -or ((Get-Item $f).Length -le 0)) {
+              throw "LitChat package is missing or has empty license notice: $f"
+            }
           }
       - shell: pwsh
         run: |

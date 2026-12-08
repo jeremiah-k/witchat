@@ -6,7 +6,7 @@ Published archives are built by the `release` workflow on GitHub-hosted runners 
 
 ## Prepare and test
 
-Use a supported stable Rust toolchain (the workspace declares 1.90; the supplied review toolchain is 1.100.1), and the platform dependencies in [LINUX.md](LINUX.md) or [WINDOWS.md](WINDOWS.md). From the repository root:
+Use a supported stable Rust toolchain with the platform dependencies in [LINUX.md](LINUX.md) or [WINDOWS.md](WINDOWS.md). From the repository root:
 
 ```sh
 cargo metadata --locked --no-deps --format-version 1

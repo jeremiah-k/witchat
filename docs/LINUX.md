@@ -8,7 +8,7 @@ The Linux release archive is built on Ubuntu 24.04 and needs glibc 2.39 or later
 
 ```
 sudo apt-get update
-sudo apt-get install -y build-essential pkg-config libdbus-1-dev libssl-dev
+sudo apt-get install -y build-essential pkg-config libdbus-1-dev libssl-dev python3
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 source "$HOME/.cargo/env"
 bash scripts/build-linux.sh
@@ -27,7 +27,9 @@ Packet-oriented notification writers require at least the minimum mesh packet si
 
 The separate [BitChat Desktop](https://github.com/youhanasheriff/bitchat-desktop) Linux preview provides GTK4 discovery. LitChat on Linux uses the iced messenger from this repository.
 
-The planned public download is this portable binary in a `.tar.gz`, with `litchat.sha256` beside it, shipped in the same release as the Windows zip. Unzip and run it; there is no distro package. Copying the folder to a USB stick does not replace the checksum.
+The release tarball contains the executable, its checksum, build provenance,
+and license notices. Extract it into a dedicated directory and verify
+`litchat.sha256` before running the executable.
 
 ## Headless relay
 
@@ -40,7 +42,7 @@ Run it as a user service from the repo (one line each):
 3. `sudo loginctl enable-linger "$USER" && loginctl show-user "$USER" -p Linger` (starts at boot without a login)
 4. `journalctl --user -u litchat-relay -n 50 --no-pager` (the same lines also go to `~/.local/share/litchat/relay/logs`)
 
-Stop it with `systemctl --user disable --now litchat-relay`. The user unit orders after `bluetooth.target` only (systemd user managers do not provide `network-online.target`), and Nostr relay connections retry once network connectivity is up. The relay connects to Nostr relays directly unless its own `relay/social.json` has a `tor_proxy` (copy the field from your main `social.json`). Run the relay or the GUI on one machine, not both: they share the Bluetooth adapter, so whichever starts second exits and names the one already running (the unit retries every 10 s, so the relay resumes once the window app quits).
+Stop it with `systemctl --user disable --now litchat-relay`. BlueZ runs as a system service. Enable it separately and check the relay logs after starting the user unit. Nostr relay connections retry when network connectivity is available. The relay connects to Nostr relays directly unless its own `relay/social.json` has a `tor_proxy` (copy the field from your main `social.json`). Run the relay or the GUI on one machine, not both: they share the Bluetooth adapter, so whichever starts second exits and names the one already running (the unit retries every 10 s, so the relay resumes once the window app quits).
 
 For the [Linux lab](../CONTRIBUTING.md#linux-lab), check the relay service and inhibitor. For a traffic check, send between two phones that cannot reach each other directly and that are isolated from all other forwarding nodes (or otherwise have no alternative multi-hop path). The receiving phone displaying the message alone does not attribute the hop to this relay: the relay's periodic `relayed:` count in `journalctl --user -u litchat-relay` must rise across the send while the unit and inhibitor are active.
 

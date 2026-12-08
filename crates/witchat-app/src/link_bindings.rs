@@ -77,7 +77,6 @@ impl LinkBindings {
         self.links.contains_key(id)
     }
 
-    #[cfg(test)]
     pub fn down(&mut self, link: &str) {
         self.links.remove(link);
     }

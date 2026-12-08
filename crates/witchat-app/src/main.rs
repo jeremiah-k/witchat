@@ -13,6 +13,7 @@ mod fanout;
 mod geo_dm;
 mod geo_lab;
 mod geo_link;
+mod headless_mesh;
 mod history;
 mod identity_store;
 mod inbox;
@@ -113,6 +114,11 @@ struct Args {
     #[arg(long)]
     relay: bool,
 
+    /// Headless public-mesh node for another process to own: versioned
+    /// newline-delimited JSON on stdin/stdout, Bluetooth only, no WAN.
+    #[arg(long, conflicts_with_all = ["relay", "scan", "geohash", "geo_lab", "qr_lab", "diag", "ble_links", "background"])]
+    headless_mesh: bool,
+
     /// With --relay: let the PC sleep as usual. By default a relay holds
     /// off idle sleep while on mains power.
     #[arg(long, requires = "relay")]
@@ -124,6 +130,13 @@ fn main() -> Result<()> {
     if args.relay {
         app_dirs::use_profile(relay_mode::PROFILE);
     }
+    let _headless_instance = if args.headless_mesh {
+        let instance = headless_mesh::claim_radio(instance::claim("headless"), std::io::stdout().lock())?;
+        app_dirs::use_profile(headless_mesh::PROFILE);
+        Some(instance)
+    } else {
+        None
+    };
     if args.diag {
         return cli::run_diag();
     }
@@ -131,12 +144,19 @@ fn main() -> Result<()> {
         return ble_links::run();
     }
     let settings = social::Social::default_path().and_then(|path| social::Social::load(&path).ok()).unwrap_or_default();
-    let log_dir = logging::init(settings.verbose_logs)?;
+    let log_dir = if args.headless_mesh {
+        // stdout carries the protocol; console logs go to stderr.
+        logging::init_headless(settings.verbose_logs)?
+    } else {
+        logging::init(settings.verbose_logs)?
+    };
     tracing::info!(
         build = %diag::report::build_line(),
         log_dir = %log_dir.display(),
         mode = if args.relay {
             "relay"
+        } else if args.headless_mesh {
+            "headless"
         } else if args.scan {
             "scan"
         } else if args.geohash.is_some() {
@@ -161,6 +181,10 @@ fn main() -> Result<()> {
     if let Some(geohash) = args.geohash {
         return cli::run_geohash_cli(geohash, args.nick);
     }
+    let radio = mesh_worker::Radio { testnet: args.testnet, advertise: !args.no_advertise, low_power: args.low_power };
+    if args.headless_mesh {
+        return headless_mesh::run(radio, args.nick);
+    }
     let mode = if args.relay {
         "relay"
     } else if args.scan {
@@ -171,7 +195,6 @@ fn main() -> Result<()> {
     let Some(_instance) = claim_radio(mode, args.background)? else {
         return Ok(());
     };
-    let radio = mesh_worker::Radio { testnet: args.testnet, advertise: !args.no_advertise, low_power: args.low_power };
     if args.relay || args.scan {
         console_stop::install();
     }
@@ -224,4 +247,28 @@ fn claim_radio(mode: &str, background: bool) -> Result<Option<instance::Instance
         return Ok(None);
     }
     anyhow::bail!(message)
+}
+
+#[cfg(test)]
+mod mode_tests {
+    use super::*;
+
+    #[test]
+    fn headless_rejects_other_modes_before_startup() {
+        for mode in [
+            "--relay",
+            "--scan",
+            "--geohash=abc",
+            "--geo-lab=abc",
+            "--qr-lab=mine",
+            "--diag",
+            "--ble-links",
+            "--background",
+        ] {
+            let error = Args::try_parse_from(["witchat", "--headless-mesh", mode]).unwrap_err();
+            assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
+        }
+        assert!(Args::try_parse_from(["witchat", "--headless-mesh", "--no-advertise", "--low-power", "--nick=bridge"])
+            .is_ok());
+    }
 }

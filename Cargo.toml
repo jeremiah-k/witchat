@@ -1,28 +1,28 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/witchat-protocol",
-    "crates/witchat-crypto",
-    "crates/witchat-core",
-    "crates/witchat-ble",
-    "crates/witchat-nostr",
-    "crates/witchat-app",
+    "crates/litchat-protocol",
+    "crates/litchat-crypto",
+    "crates/litchat-core",
+    "crates/litchat-ble",
+    "crates/litchat-nostr",
+    "crates/litchat-app",
     "xtask",
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "MIT"
-repository = "https://github.com/witchat/witchat"
+repository = "https://github.com/jeremiah-k/witchat"
 rust-version = "1.90"
 
 [workspace.dependencies]
-witchat-protocol = { path = "crates/witchat-protocol" }
-witchat-crypto = { path = "crates/witchat-crypto" }
-witchat-core = { path = "crates/witchat-core" }
-witchat-ble = { path = "crates/witchat-ble" }
-witchat-nostr = { path = "crates/witchat-nostr" }
+litchat-protocol = { path = "crates/litchat-protocol" }
+litchat-crypto = { path = "crates/litchat-crypto" }
+litchat-core = { path = "crates/litchat-core" }
+litchat-ble = { path = "crates/litchat-ble" }
+litchat-nostr = { path = "crates/litchat-nostr" }
 
 anyhow = "1"
 thiserror = "2"

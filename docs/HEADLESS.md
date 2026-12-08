@@ -1,6 +1,6 @@
 # Headless public-mesh interface
 
-`witchat --headless-mesh` runs the existing mesh worker with no window and
+`litchat --headless-mesh` runs the existing mesh worker with no window and
 speaks versioned newline-delimited JSON on stdin/stdout, so another process
 can own the node. It is opt-in, local to one machine, and Bluetooth-only:
 the mode never constructs the Nostr transport, a Tor proxy, or any other WAN
@@ -8,14 +8,15 @@ link — `--relay` is deliberately not reused because its setup loads relay
 settings and dials Nostr relays.
 
 The node identity is dedicated: files live in the `headless` profile folder
-(under the platform data directory: `$XDG_DATA_HOME` or `~/.local/share` on Linux,
+(under the platform data directory: `$XDG_DATA_HOME/litchat` or `~/.local/share/litchat` on Linux,
 roaming application data on Windows; see `hello.identity` for the actual path), never the user's chat
 identity. Console logs go to stderr and the rotating file log; **stdout
 carries protocol lines only**.
 
 The node claims the same per-user Bluetooth lock as the desktop app,
-`--relay`, and `--scan`. Stop other Witchat modes under that account before
-starting the node. If the lock is held or unavailable, the node emits one
+`--relay`, and `--scan`. Stop other LitChat modes under that account before
+starting the node. Stop Witchat on the same controller as well; LitChat uses
+a separate lock. If the lock is held or unavailable, the node emits one
 startup `error` and exits unsuccessfully before opening Bluetooth.
 
 Protocol version: `1`. Every line — both directions — is one JSON object
@@ -70,7 +71,7 @@ Router-level dedup and fragment tables keep their existing caps. Clients must fi
 - `send_result` — an admitted send emits `queued` followed by a terminal result; an immediate refusal emits only its refusal, see below.
 - `goodbye` — last line: `reason` (`eof`, `requested`, `interrupt`, `input_failed`, `output_failed`),
   `radio_released`, `os_held_links`, `os_held_links_known`, `os_unknown_links`. `radio_released: true`
-  confirms that Witchat settled its native I/O and released its radio owners.
+  confirms that LitChat settled its native I/O and released its radio owners.
   On Linux, dropping the BlueR registration handles requests GATT and
   advertisement unregistration. The locked BlueR API does not return the
   daemon's replies, so the flag cannot confirm either unregistration.
@@ -150,7 +151,7 @@ acquisition address alone — for that delivery.
 
 ### Public files
 
-Start Witchat with both `--headless-mesh` and `--headless-public-files` to
+Start LitChat with both `--headless-mesh` and `--headless-public-files` to
 enable the `send_public_file` command and the `file` event. Files are
 broadcast on the public BLE mesh. The native file packet carries a filename,
 MIME type, and bytes. Its bytes use standard padded base64 on stdin/stdout.
@@ -164,7 +165,7 @@ bytes. The MIME type and content must pass the mesh file format's validation.
 The 96 KiB payload ceiling leaves room for the signed envelope and metadata.
 The encoded file must also fit within the phone's 256-fragment limit.
 Packet-only links with smaller capacities, such as 185 bytes per packet, have
-a lower usable file size. Witchat excludes links that cannot carry the full
+a lower usable file size. LitChat excludes links that cannot carry the full
 transfer. Independently of capacity, the Android assembler expires a fragment
 set 30 seconds after its first fragment. At the fragment write rates observed
 on Android phones (about 236-300 ms per write), a ceiling-size transfer of
@@ -268,8 +269,8 @@ sync cache, leaving the next send decision with the parent.
 ## Running it
 
 ```bash
-witchat --headless-mesh              # advertise + scan (both roles)
-witchat --headless-mesh --no-advertise   # central-only
+litchat --headless-mesh              # advertise + scan (both roles)
+litchat --headless-mesh --no-advertise   # central-only
 ```
 
 `--testnet`, `--low-power` and `--nick` are shared with the other modes.
@@ -277,7 +278,7 @@ The single-instance lock uses mode name `headless`.
 
 ## Tests
 
-`crates/witchat-app/src/headless_mesh/tests.rs` and its child modules drive
+`crates/litchat-app/src/headless_mesh/tests.rs` and its child modules drive
 the node with a fake radio. They cover stable keys, packet provenance,
 handoff evidence, admission limits, and shutdown. The Unix process test
 keeps stdin open well past the shutdown budget, sends a shutdown command,

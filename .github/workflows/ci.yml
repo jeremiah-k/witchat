@@ -23,11 +23,11 @@ jobs:
           components: clippy
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
-      - run: cargo build -p witchat-app --release
-      - run: cargo run -q -p witchat-xtask -- dist target/release/witchat.exe dist/windows
+      - run: cargo build -p litchat-app --release
+      - run: cargo run -q -p litchat-xtask -- dist target/release/litchat.exe dist/windows
       - uses: actions/upload-artifact@v7
         with:
-          name: witchat-windows
+          name: litchat-windows
           path: dist/windows/
 
   test-linux:
@@ -40,10 +40,10 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y libdbus-1-dev pkg-config libssl-dev
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
-      - run: cargo build -p witchat-app --release
-      - run: cargo run -q -p witchat-xtask -- dist target/release/witchat dist/linux
-      - run: cd dist/linux && sha256sum -c witchat.sha256
+      - run: cargo build -p litchat-app --release
+      - run: cargo run -q -p litchat-xtask -- dist target/release/litchat dist/linux
+      - run: cd dist/linux && sha256sum -c litchat.sha256
       - uses: actions/upload-artifact@v7
         with:
-          name: witchat-linux
+          name: litchat-linux
           path: dist/linux/

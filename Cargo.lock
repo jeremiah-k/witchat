@@ -2989,6 +2989,139 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
 
 [[package]]
+name = "litchat-app"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "base64",
+ "chacha20poly1305",
+ "chrono",
+ "clap",
+ "embed-resource",
+ "iced",
+ "image",
+ "keyring",
+ "litchat-ble",
+ "litchat-core",
+ "litchat-crypto",
+ "litchat-nostr",
+ "litchat-protocol",
+ "notify-rust",
+ "qrcode",
+ "rand 0.8.8",
+ "rfd",
+ "rqrr",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tokio",
+ "tracing",
+ "tracing-appender",
+ "tracing-subscriber",
+ "tray-icon",
+ "uuid",
+ "windows 0.61.3",
+ "zbus 5.19.0",
+ "zeroize",
+]
+
+[[package]]
+name = "litchat-ble"
+version = "0.2.0"
+dependencies = [
+ "async-trait",
+ "bluer",
+ "btleplug",
+ "futures",
+ "litchat-protocol",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "uuid",
+ "windows 0.61.3",
+]
+
+[[package]]
+name = "litchat-core"
+version = "0.2.0"
+dependencies = [
+ "ed25519-dalek",
+ "hex",
+ "litchat-crypto",
+ "litchat-protocol",
+ "rand 0.8.8",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "litchat-crypto"
+version = "0.2.0"
+dependencies = [
+ "chacha20poly1305",
+ "ed25519-dalek",
+ "litchat-protocol",
+ "rand 0.8.8",
+ "serde",
+ "serde_json",
+ "snow",
+ "thiserror 2.0.21",
+ "x25519-dalek",
+ "zeroize",
+]
+
+[[package]]
+name = "litchat-nostr"
+version = "0.2.0"
+dependencies = [
+ "base64",
+ "chacha20poly1305",
+ "hmac",
+ "litchat-protocol",
+ "nostr",
+ "nostr-sdk",
+ "rand 0.8.8",
+ "rustls",
+ "secp256k1",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-rustls",
+ "tokio-socks",
+ "tracing",
+ "webpki-roots 1.0.9",
+]
+
+[[package]]
+name = "litchat-protocol"
+version = "0.2.0"
+dependencies = [
+ "flate2",
+ "hex",
+ "hmac",
+ "sha2",
+ "thiserror 2.0.21",
+ "uuid",
+]
+
+[[package]]
+name = "litchat-xtask"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "hex",
+ "serde",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
 name = "litemap"
 version = "0.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6605,139 +6738,6 @@ name = "wit-bindgen"
 version = "0.57.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
-
-[[package]]
-name = "witchat-app"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "base64",
- "chacha20poly1305",
- "chrono",
- "clap",
- "embed-resource",
- "iced",
- "image",
- "keyring",
- "notify-rust",
- "qrcode",
- "rand 0.8.8",
- "rfd",
- "rqrr",
- "serde",
- "serde_json",
- "sha2",
- "tokio",
- "tracing",
- "tracing-appender",
- "tracing-subscriber",
- "tray-icon",
- "uuid",
- "windows 0.61.3",
- "witchat-ble",
- "witchat-core",
- "witchat-crypto",
- "witchat-nostr",
- "witchat-protocol",
- "zbus 5.19.0",
- "zeroize",
-]
-
-[[package]]
-name = "witchat-ble"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "bluer",
- "btleplug",
- "futures",
- "thiserror 2.0.21",
- "tokio",
- "tracing",
- "uuid",
- "windows 0.61.3",
- "witchat-protocol",
-]
-
-[[package]]
-name = "witchat-core"
-version = "0.1.0"
-dependencies = [
- "ed25519-dalek",
- "hex",
- "rand 0.8.8",
- "serde",
- "serde_json",
- "sha2",
- "tracing",
- "uuid",
- "witchat-crypto",
- "witchat-protocol",
-]
-
-[[package]]
-name = "witchat-crypto"
-version = "0.1.0"
-dependencies = [
- "chacha20poly1305",
- "ed25519-dalek",
- "rand 0.8.8",
- "serde",
- "serde_json",
- "snow",
- "thiserror 2.0.21",
- "witchat-protocol",
- "x25519-dalek",
- "zeroize",
-]
-
-[[package]]
-name = "witchat-nostr"
-version = "0.1.0"
-dependencies = [
- "base64",
- "chacha20poly1305",
- "hmac",
- "nostr",
- "nostr-sdk",
- "rand 0.8.8",
- "rustls",
- "secp256k1",
- "serde",
- "serde_json",
- "sha2",
- "thiserror 2.0.21",
- "tokio",
- "tokio-rustls",
- "tokio-socks",
- "tracing",
- "webpki-roots 1.0.9",
- "witchat-protocol",
-]
-
-[[package]]
-name = "witchat-protocol"
-version = "0.1.0"
-dependencies = [
- "flate2",
- "hex",
- "hmac",
- "sha2",
- "thiserror 2.0.21",
- "uuid",
-]
-
-[[package]]
-name = "witchat-xtask"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "chrono",
- "hex",
- "serde",
- "serde_json",
- "sha2",
-]
 
 [[package]]
 name = "writeable"

@@ -20,15 +20,15 @@ if ($env:Path -notlike "*$cargoBin*") {
 & $cargo test --workspace
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-& $cargo build -p witchat-app --release
+& $cargo build -p litchat-app --release
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 $meta = & $cargo metadata --format-version 1 --no-deps | ConvertFrom-Json
-$exe = Join-Path $meta.target_directory "release\witchat.exe"
+$exe = Join-Path $meta.target_directory "release\litchat.exe"
 $out = Join-Path $root "dist\windows"
 
-& $cargo run -q -p witchat-xtask -- dist $exe $out
+& $cargo run -q -p litchat-xtask -- dist $exe $out
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 Get-ChildItem $out | Select-Object Name, Length, LastWriteTime
-Write-Host "Portable binary: dist\windows\witchat.exe (verify: Get-FileHash dist\windows\witchat.exe; compare with witchat.exe.sha256)"
+Write-Host "Portable binary: dist\windows\litchat.exe (verify: Get-FileHash dist\windows\litchat.exe; compare with litchat.exe.sha256)"

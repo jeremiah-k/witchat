@@ -40,8 +40,8 @@ pub fn render(metadata: &Value, root: &str) -> Result<String> {
     }
 
     let mut out = String::from(
-        "witchat third-party notices\n\
-         Generated from Cargo.lock by `cargo run -p witchat-xtask -- dist`.\n\
+        "LitChat third-party notices\n\
+         Generated from Cargo.lock by `cargo run -p litchat-xtask -- dist`.\n\
          Crates linked into this binary, with their declared SPDX license.\n\
          Where an expression offers more than one license, this build uses a permissive option.\n\
          Full license texts ship inside each crate's source on crates.io.\n\n",
@@ -198,7 +198,7 @@ mod tests {
         json!({
             "workspace_members": ["app"],
             "packages": [
-                {"id": "app", "name": "witchat-app", "version": "0.1.0", "license": "MIT", "repository": null},
+                {"id": "app", "name": "litchat-app", "version": "0.1.0", "license": "MIT", "repository": null},
                 {"id": "a", "name": "alpha", "version": "1.0.0", "license": "MIT OR Apache-2.0", "repository": "https://example.com/alpha"},
                 {"id": "b", "name": "beta", "version": "2.0.0", "license": null, "license_file": "LICENSE", "repository": null},
                 {"id": "build", "name": "cc", "version": "1.2.0", "license": "MIT", "repository": null},
@@ -226,10 +226,10 @@ mod tests {
 
     #[test]
     fn lists_only_shipped_third_party_crates() {
-        let text = render(&sample(), "witchat-app").unwrap();
+        let text = render(&sample(), "litchat-app").unwrap();
         assert!(text.contains("alpha 1.0.0\n  license: MIT OR Apache-2.0\n  source:  https://example.com/alpha"));
         assert!(text.contains("beta 2.0.0\n  license: see license file in crate"));
-        assert!(!text.contains("witchat-app"), "workspace crate listed");
+        assert!(!text.contains("litchat-app"), "workspace crate listed");
         assert!(!text.contains("cc 1.2.0"), "build dependency listed");
         assert!(!text.contains("proptest"), "dev dependency listed");
         assert!(!text.contains("serde_derive"), "proc-macro listed");
@@ -262,12 +262,12 @@ mod tests {
             p["source"] = json!("registry+https://github.com/rust-lang/crates.io-index");
         }
         meta["packages"][1]["license"] = json!("MPL-2.0");
-        let bad = disallowed(&meta, "witchat-app").unwrap();
+        let bad = disallowed(&meta, "litchat-app").unwrap();
         assert_eq!(bad, ["alpha 1.0.0 (MPL-2.0)", "beta 2.0.0 ()"]);
     }
 
     #[test]
     fn reads_app_version() {
-        assert_eq!(package_version(&sample(), "witchat-app").unwrap(), "0.1.0");
+        assert_eq!(package_version(&sample(), "litchat-app").unwrap(), "0.1.0");
     }
 }

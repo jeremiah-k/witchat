@@ -1,8 +1,10 @@
 [package]
-name = "witchat-xtask"
+name = "litchat-xtask"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
 description = "Release helpers: checksums, provenance, dependency notices"
 publish = false
 

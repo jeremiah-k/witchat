@@ -1,4 +1,4 @@
-//! `cargo run -p witchat-xtask -- dist <binary> <out-dir>`
+//! `cargo run -p litchat-xtask -- dist <binary> <out-dir>`
 //!
 //! Copies a release binary into `out-dir` with what a stranger needs to
 //! trust an unsigned download: `<name>.sha256` (sha256sum format), `<name>.json`
@@ -14,7 +14,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-const APP_PACKAGE: &str = "witchat-app";
+const APP_PACKAGE: &str = "litchat-app";
 
 #[derive(Serialize)]
 struct Manifest {

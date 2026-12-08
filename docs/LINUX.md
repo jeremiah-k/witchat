@@ -1,5 +1,7 @@
 # Linux
 
+LitChat is a fork of Witchat; upstream Witchat releases and test results do not qualify LitChat. See [identity and compatibility](FORK.md).
+
 Same Rust workspace. BlueZ is required for BLE.
 
 ```
@@ -8,7 +10,7 @@ sudo apt-get install -y build-essential pkg-config libdbus-1-dev libssl-dev
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 source "$HOME/.cargo/env"
 bash scripts/build-linux.sh
-./dist/linux/witchat --scan
+./dist/linux/litchat --scan
 ```
 
 Add your user to the `bluetooth` group, then log out and back in:
@@ -17,32 +19,32 @@ Add your user to the `bluetooth` group, then log out and back in:
 sudo usermod -aG bluetooth "$USER"
 ```
 
-Witchat scans for phones and publishes the Bitchat GATT service through BlueZ (`GattManager1` and `LEAdvertisingManager1`) so phones can connect to the PC. The status line reads `advertising bitchat service via BlueZ…` or `central-only: <reason>` if peripheral setup fails. The debug log records `accepted GATT write` for complete packets and partial writes. Admitted BlueZ notification sockets log `phone subscribed to our GATT server` and appear as `in:bluez:<acquisition-address>` links, distinct from `in:<address>` write ingress. A socket can serve multiple subscribers; relay selection does not exclude the socket solely because its acquisition address matches ingress. Each successful local socket write hands BlueZ one complete packet or fragment within the socket’s capacity. `--no-advertise` turns off the peripheral role.
+LitChat scans for phones and publishes the Bitchat GATT service through BlueZ (`GattManager1` and `LEAdvertisingManager1`) so phones can connect to the PC. The status line reads `advertising bitchat service via BlueZ…` or `central-only: <reason>` if peripheral setup fails. The debug log records `accepted GATT write` for complete packets and partial writes. Admitted BlueZ notification sockets log `phone subscribed to our GATT server` and appear as `in:bluez:<acquisition-address>` links, distinct from `in:<address>` write ingress. A socket can serve multiple subscribers; relay selection does not exclude the socket solely because its acquisition address matches ingress. Each successful local socket write hands BlueZ one complete packet or fragment within the socket’s capacity. `--no-advertise` turns off the peripheral role.
 
 Packet-oriented notification writers require at least the minimum mesh packet size. Do not split a packet into arbitrary 20-byte notifications: peers that decode each notification independently cannot reconstruct that stream. BlueZ versions differ in socket fanout and can share a socket across subscribers; a successful send describes the socket, not any phone's receipt. Qualify concurrent subscribers and mixed MTUs separately. A daemon that does not support notification acquisition may leave the peripheral receive-only; use the central path in that case.
 
-The independent [BitChat Desktop](https://github.com/youhanasheriff/bitchat-desktop) Linux preview provides GTK4 discovery. Witchat on Linux uses the iced messenger from this repository.
+The separate [BitChat Desktop](https://github.com/youhanasheriff/bitchat-desktop) Linux preview provides GTK4 discovery. LitChat on Linux uses the iced messenger from this repository.
 
-The public download is this portable binary in a `.tar.gz`, with `witchat.sha256` beside it, shipped in the same release as the Windows zip. Unzip and run it; there is no distro package. Copying the folder to a USB stick does not replace the checksum.
+The planned public download is this portable binary in a `.tar.gz`, with `litchat.sha256` beside it, shipped in the same release as the Windows zip. Unzip and run it; there is no distro package. Copying the folder to a USB stick does not replace the checksum.
 
 ## Headless relay
 
-`witchat --relay` relays for the mesh with no window, for a box left on. It is its own node: identity, settings and logs live in a `relay` folder under the data dir (`~/.local/share/witchat/relay`), so private messages to your own identity never land on a process nobody reads. While on mains power it holds a logind `idle` inhibitor (`systemd-inhibit --list` shows it); `--allow-sleep` turns that off. Every 15 minutes it logs what it did for the mesh, as counts.
+`litchat --relay` relays for the mesh with no window, for a box left on. It is its own node: identity, settings and logs live in a `relay` folder under the data dir (`~/.local/share/litchat/relay`), so private messages to your own identity never land on a process nobody reads. While on mains power it holds a logind `idle` inhibitor (`systemd-inhibit --list` shows it); `--allow-sleep` turns that off. Every 15 minutes it logs what it did for the mesh, as counts.
 
 Run it as a user service from the repo (one line each):
 
-1. `mkdir -p ~/.local/bin ~/.config/systemd/user && cp dist/linux/witchat ~/.local/bin/ && cp scripts/witchat-relay.service ~/.config/systemd/user/`
-2. `systemctl --user daemon-reload && systemctl --user enable --now witchat-relay && systemctl --user status witchat-relay --no-pager`
+1. `mkdir -p ~/.local/bin ~/.config/systemd/user && cp dist/linux/litchat ~/.local/bin/ && cp scripts/litchat-relay.service ~/.config/systemd/user/`
+2. `systemctl --user daemon-reload && systemctl --user enable --now litchat-relay && systemctl --user status litchat-relay --no-pager`
 3. `sudo loginctl enable-linger "$USER" && loginctl show-user "$USER" -p Linger` (starts at boot without a login)
-4. `journalctl --user -u witchat-relay -n 50 --no-pager` (the same lines also go to `~/.local/share/witchat/relay/logs`)
+4. `journalctl --user -u litchat-relay -n 50 --no-pager` (the same lines also go to `~/.local/share/litchat/relay/logs`)
 
-Stop it with `systemctl --user disable --now witchat-relay`. The relay connects to Nostr relays directly unless its own `relay/social.json` has a `tor_proxy` (copy the field from your main `social.json`). Run the relay or the GUI on one machine, not both: they share the Bluetooth adapter, so whichever starts second exits and names the one already running (the unit retries every 10 s, so the relay resumes once the window app quits).
+Stop it with `systemctl --user disable --now litchat-relay`. The relay connects to Nostr relays directly unless its own `relay/social.json` has a `tor_proxy` (copy the field from your main `social.json`). Run the relay or the GUI on one machine, not both: they share the Bluetooth adapter, so whichever starts second exits and names the one already running (the unit retries every 10 s, so the relay resumes once the window app quits).
 
-For the [Linux lab](../CONTRIBUTING.md#linux-lab), check the relay service and inhibitor. For a traffic check, send between two phones that cannot reach each other directly and that are isolated from all other forwarding nodes (or otherwise have no alternative multi-hop path). The receiving phone displaying the message alone does not attribute the hop to this relay: the relay's periodic `relayed:` count in `journalctl --user -u witchat-relay` must rise across the send while the unit and inhibitor are active.
+For the [Linux lab](../CONTRIBUTING.md#linux-lab), check the relay service and inhibitor. For a traffic check, send between two phones that cannot reach each other directly and that are isolated from all other forwarding nodes (or otherwise have no alternative multi-hop path). The receiving phone displaying the message alone does not attribute the hop to this relay: the relay's periodic `relayed:` count in `journalctl --user -u litchat-relay` must rise across the send while the unit and inhibitor are active.
 
 ## Headless Bluetooth interface
 
-Use `witchat --headless-mesh` when another application owns the process. The
+Use `litchat --headless-mesh` when another application owns the process. The
 [headless protocol](HEADLESS.md) describes the command stream, local send
 results, and shutdown handshake. A `sent_local` result whose `links` field
 contains an `in:bluez:` writer confirms that every frame reached the same local
@@ -50,7 +52,7 @@ notification socket. Check the receiving app to establish delivery.
 
 ## Tor (opt-in)
 
-Same witchat setting as Windows ([WINDOWS.md](WINDOWS.md)): settings > **TOR**, then a local SOCKS5 address. witchat does not bundle Tor.
+Same LitChat setting as Windows ([WINDOWS.md](WINDOWS.md)): settings > **TOR**, then a local SOCKS5 address. LitChat does not bundle Tor.
 
 - **Tor Browser:** download from [https://www.torproject.org/download/](https://www.torproject.org/download/), leave it connected, use `127.0.0.1:9150`.
 - **System tor:** `sudo apt-get install tor` (or your distro's package). The daemon usually listens on `127.0.0.1:9050`. Confirm with `systemctl status tor` and a log line `Bootstrapped 100%`.
@@ -64,11 +66,11 @@ Turn **route relays through tor** off in settings to send location channels and 
 - **Tor Browser:** quit the browser (closes port 9150).
 - **System tor:** `sudo systemctl stop tor` (until reboot), or `sudo systemctl disable --now tor` so it stays off.
 
-Closing the window leaves witchat in the tray when a notification-area host is running (StatusNotifier / KDE / GNOME panel). Notifications for private messages and mentions use `org.freedesktop.Notifications` and never include the message text.
+Closing the window leaves LitChat in the tray when a notification-area host is running (StatusNotifier / KDE / GNOME panel). Notifications for private messages and mentions use `org.freedesktop.Notifications` and never include the message text.
 
 Identity is `identity.json` under the platform data dir. When a session Secret Service (GNOME Keyring, KWallet, KeePassXC, …) is running, the file is an envelope around ciphertext and the wrap key lives in the keyring; the 24 h DM outbox is sealed the same way. Without a keyring the identity is mode `0600` plaintext and the outbox stays in memory. Windows uses DPAPI for both.
 
-CI builds the Linux binary in [`.github/workflows/ci.yml`](../.github/workflows/ci.yml). Downloads are GitHub Releases built by CI from the tagged commit.
+CI builds the Linux binary in [`.github/workflows/ci.yml`](../.github/workflows/ci.yml). Release downloads are built by CI from a tagged `litchat-v<version>` commit.
 
 ### Notification scope
 
@@ -83,15 +85,15 @@ contribution; socket closure alone does not prove departure from a shared
 connection. While a writer remains live, a timer checks both pinned bounds and nearly full capacity ledgers even when no phone writes. Checks normally share a 30-second interval; a new address facing a full table can request an earlier check, at most once per second. Only revision-matched confirmed departures remove contributions. The bounded ledger retains the minimum of any overflow
 observations until the radio owner ends. A capacity below the minimum frame
 size prevents transmission; it is never rounded upward. Delivery to subscribers whose
-capacity Witchat never observed, and multi-phone delivery with mixed
+capacity LitChat never observed, and multi-phone delivery with mixed
 MTUs, still require native qualification. The peripheral notification
 path requires an AcquireNotify socket. A phone that negotiates a capacity
 smaller than a complete packet or fragment needs an outbound central
 path. The subscription log records link admission, not every acquisition. A socket that cannot carry a minimum mesh frame is not admitted. On BlueZ releases with per-ATT sockets, the scope is still conservatively treated as unknown unless the API proves exclusivity; a smaller observed peer may therefore constrain a dedicated socket. The remote GATT StartNotify operation configures the remote CCC; local BlueZ then uses AcquireNotify when supported. A daemon that falls back to local StartNotify cannot use this socket-only notification method.
 
-During shutdown Witchat joins its notification tasks and drops the
+During shutdown LitChat joins its notification tasks and drops the
 advertisement and GATT handles. The BlueZ library requests unregistration
-asynchronously, and Witchat never sees the daemon's reply: a report that
+asynchronously, and LitChat never sees the daemon's reply: a report that
 the radio released is a receipt for settled local teardown, not a
 daemon-acknowledged unregistration, and a notification supervisor that
 fails to join keeps the release unconfirmed. The held-link census is
@@ -121,7 +123,7 @@ eviction is distinct from the ten-minute frame-age check, which only runs
 when the assembler receives more bytes.
 A header that declares more payload than the decoder could ever accept
 resets the stream at once instead of waiting for those recoveries.
-While a notification link is live for the write's address, Witchat
+While a notification link is live for the write's address, LitChat
 attributes those frames to that link (`in:bluez:<acquisition-address>` with
 its generation) so the phone's announce binds the link for directed traffic;
 without a live link, frames carry the bare `in:<address>` ingress id and
@@ -149,7 +151,7 @@ evidence at exit is unchanged. A link entry that now belongs to a newer
 generation is left to that generation's writer. The quarantine is not lifted
 early: no backend in use reports whether a cancelled native operation actually
 settled — WinRT cancels a dropped write without acknowledgment and BlueZ may
-still be processing a write whose reply witchat discarded — so a later connect
+still be processing a write whose reply LitChat discarded, so a later connect
 or disconnect on the same device proves only itself. A radio reset or app
 restart starts a fresh radio owner with an empty quarantine. Quarantine
 membership is per address: a full address history makes the shutdown census

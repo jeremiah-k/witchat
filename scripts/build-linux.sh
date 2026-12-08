@@ -2,9 +2,9 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 cargo test --workspace
-cargo build -p witchat-app --release
+cargo build -p litchat-app --release
 TARGET_DIR="$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')"
-cargo run -q -p witchat-xtask -- dist "$TARGET_DIR/release/witchat" dist/linux
-chmod +x dist/linux/witchat
+cargo run -q -p litchat-xtask -- dist "$TARGET_DIR/release/litchat" dist/linux
+chmod +x dist/linux/litchat
 ls -l dist/linux
-echo "Portable binary: dist/linux/witchat (verify: cd dist/linux && sha256sum -c witchat.sha256)"
+echo "Portable binary: dist/linux/litchat (verify: cd dist/linux && sha256sum -c litchat.sha256)"

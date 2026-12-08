@@ -1,6 +1,7 @@
 MIT License
 
 Copyright (c) 2026 witchat contributors
+Copyright (c) 2026 LitChat contributors
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -26,3 +27,5 @@ The BitChat wire protocol is specified by the official iOS/macOS client
 (permissionlesstech/bitchat), released under the Unlicense. Witchat
 reimplements that protocol independently and does not copy
 permissionlesstech/bitchat-android (GPL-3.0).
+
+LitChat is a fork of Witchat (https://github.com/BarefootJoey/witchat).

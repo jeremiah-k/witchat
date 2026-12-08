@@ -55,7 +55,7 @@ In this repo:
 
 ```
 . .\scripts\use-rust.ps1
-cargo run -p litchat-app
+cargo run --locked -p litchat-app
 ```
 
 `scripts\use-rust.ps1` runs in a child scope, so dot-sourcing updates `PATH` for the current session without changing the caller's `$ErrorActionPreference` or variables.
@@ -198,7 +198,7 @@ Then you can delete `C:\Program Files\Tor` and `C:\ProgramData\Tor` if you want 
 
 ## Identity
 
-Noise/Ed25519 keys live in `%APPDATA%\litchat\litchat\data\identity.json` (Roaming, not Local), encrypted with DPAPI for the current Windows user (`"protection": "dpapi"`). Logs stay under `%LOCALAPPDATA%\litchat\litchat\data\logs` and the filename uses UTC (`litchat.yyyy-mm-dd.log`). Another account, or a copy of the file on another PC, cannot decrypt it; software running as you can. A plaintext file from an older LitChat is encrypted on first start. Favorites, verification, contacts and joined channels sit beside it in `social.sealed`, encrypted the same way; settings stay readable in `social.json`. Panic wipe replaces all of them.
+Noise/Ed25519 keys live in `%APPDATA%\litchat\litchat\data\identity.json` (Roaming, not Local), encrypted with DPAPI for the current Windows user (`"protection": "dpapi"`). Logs stay under `%LOCALAPPDATA%\litchat\litchat\data\logs` and the filename uses UTC (`litchat.yyyy-mm-dd.log`). Another account, or a copy of the file on another PC, cannot decrypt it; software running as you can. An existing LitChat plaintext file is encrypted on first start. Favorites, verification, contacts and joined channels sit beside it in `social.sealed`, encrypted the same way; settings stay readable in `social.json`. Panic wipe replaces all of them.
 
 ## Headless relay
 

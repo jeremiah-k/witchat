@@ -11,7 +11,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   TAG_PREFIX: litchat-v
@@ -138,6 +138,9 @@ jobs:
     needs: [prepare]
     if: github.event_name == 'push' && github.ref_type == 'tag'
     runs-on: ubuntu-latest
+    # Needed by gh release create to create the draft GitHub release and attach assets.
+    permissions:
+      contents: write
     steps:
       - uses: actions/download-artifact@v8
         with:

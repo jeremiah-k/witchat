@@ -57,7 +57,7 @@ use anyhow::Result;
 use clap::Parser;
 
 #[derive(Parser, Debug)]
-#[command(name = "litchat", about = "Independent BitChat-compatible desktop client")]
+#[command(name = "litchat", about = "LitChat desktop and headless Bitchat client")]
 struct Args {
     /// Terminal BLE interop spike instead of the GUI.
     #[arg(long)]

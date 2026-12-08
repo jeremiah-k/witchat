@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
-description = "Identity, Noise XX, and Ed25519 signing for litchat"
+description = "Identity, Noise XX, and Ed25519 signing for LitChat"
 publish = false
 
 [dependencies]

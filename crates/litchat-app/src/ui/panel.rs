@@ -327,7 +327,7 @@ fn info_tab() -> Element<'static, Message> {
     items.push(note(concat!(
         "LitChat ",
         env!("CARGO_PKG_VERSION"),
-        " · MIT license · an independent client, not affiliated with the official bitchat apps."
+        " · MIT license · a fork of Witchat, aiming for Bitchat compatibility."
     )));
     column(items).spacing(8).into()
 }

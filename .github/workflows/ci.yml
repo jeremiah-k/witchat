@@ -74,3 +74,39 @@ jobs:
         with:
           name: litchat-linux
           path: dist/linux/
+
+  build-linux-aarch64:
+    # Native arm64 build on the same 24.04 image series so the glibc 2.39 floor
+    # policy applies. Build-and-start check only: not a release asset and no
+    # Raspberry Pi OS, BlueZ, or controller qualification.
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - run: sudo apt-get update && sudo apt-get install -y libdbus-1-dev pkg-config libssl-dev
+      - run: cargo metadata --locked --no-deps --format-version 1 > /dev/null
+      - run: cargo build --locked -p litchat-app --release
+      - name: The binary keeps the glibc 2.39 floor
+        run: |
+          highest=$(objdump -T target/release/litchat | grep -o 'GLIBC_[0-9.]*' | sed 's/GLIBC_//' | sort -t. -k1,1n -k2,2n -u | tail -n 1)
+          echo "highest required glibc symbol version: $highest"
+          python3 -c 'import sys; floor = sys.argv[1].split("."); found = sys.argv[2].split("."); sys.exit(0 if tuple(map(int, found)) <= tuple(map(int, floor)) else 1)' 2.39 "$highest"
+      - name: The binary starts and prints its help line
+        run: |
+          out=$(./target/release/litchat --help)
+          IFS= read -r first <<< "$out"
+          echo "first line of --help: $first"
+          test "$first" = "LitChat desktop and headless Bitchat client"
+      - run: cargo run --locked -q -p litchat-xtask -- dist target/release/litchat dist/linux-aarch64
+      - name: Verify aarch64 package provenance
+        run: |
+          cd dist/linux-aarch64
+          sha256sum -c litchat.sha256
+          test -s LICENSE && test -s THIRD-PARTY-NOTICES.txt
+          python3 -c 'import json, sys; target = json.load(open("litchat.json"))["target"]; print("provenance target:", target); sys.exit(0 if target == "aarch64-unknown-linux-gnu" else 1)'
+      - uses: actions/upload-artifact@v7
+        with:
+          name: litchat-linux-aarch64
+          path: dist/linux-aarch64/

@@ -66,6 +66,7 @@ pub(crate) fn within_outbound_budget(packet: &Packet) -> bool {
 pub struct MeshRouter {
     pub identity: Identity,
     pub(crate) public_only: bool,
+    public_files: bool,
     pub peers: PeerTable,
     pub sessions: SessionTable,
     pub(crate) assembler: FragmentAssembler,
@@ -91,6 +92,7 @@ impl MeshRouter {
         Self {
             identity,
             public_only: false,
+            public_files: false,
             peers: PeerTable::default(),
             sessions: SessionTable::default(),
             assembler: FragmentAssembler::new(),
@@ -112,6 +114,15 @@ impl MeshRouter {
     /// Public mesh participant. Private control and content never reach its router.
     pub fn new_public(identity: Identity) -> Self {
         Self { public_only: true, assembler: FragmentAssembler::public_only(), ..Self::new(identity) }
+    }
+
+    /// Public mesh with bounded, signed file transfers.
+    pub fn new_public_with_files(identity: Identity) -> Self {
+        Self {
+            public_files: true,
+            assembler: FragmentAssembler::public_only_with_file_limit(crate::files::PUBLIC_FILE_MAX_FRAME_BYTES),
+            ..Self::new_public(identity)
+        }
     }
 
     pub fn local_peer_id(&self) -> PeerId {
@@ -196,6 +207,7 @@ impl MeshRouter {
         let broadcast = crate::gossip::Gossip::broadcast(packet);
         let public_type = |ty| {
             matches!(MessageType::from_u8(ty), Some(MessageType::Message | MessageType::Announce | MessageType::Leave))
+                || (self.public_files && ty == MessageType::FileTransfer as u8)
         };
         if packet.type_id == MessageType::RequestSync as u8 {
             // A sync request may be broadcast to the all-ones recipient or
@@ -212,7 +224,10 @@ impl MeshRouter {
                 }
             });
         }
-        broadcast && public_type(packet.type_id)
+        broadcast
+            && public_type(packet.type_id)
+            && (packet.type_id != MessageType::FileTransfer as u8
+                || packet.payload.len() <= crate::files::PUBLIC_FILE_MAX_FRAME_BYTES)
     }
 
     pub fn ingest_packet(&mut self, packet: Packet) -> Ingest {
@@ -234,10 +249,23 @@ impl MeshRouter {
         );
         // Fragment retention belongs to the assembler. A repair piece may
         // have been observed before its assembly was evicted or expired.
-        if !matches!(
-            MessageType::from_u8(packet.type_id),
-            Some(MessageType::Fragment | MessageType::VoiceFrame | MessageType::PrekeyBundle)
-        ) && !self.mark_seen(&packet, &mut out.duplicate)
+        // A public file is not a deduplication fact until its sender and
+        // contents have been verified. A later announce can make it admissible.
+        let file_key =
+            (self.public_only && packet.type_id == MessageType::FileTransfer as u8).then(|| Self::dedup_key(&packet));
+        if let Some(key) = &file_key {
+            if self.seen.contains(key) {
+                out.duplicate = Some(key.clone());
+                self.drop_packet("duplicate");
+                return out;
+            }
+        }
+        if file_key.is_none()
+            && !matches!(
+                MessageType::from_u8(packet.type_id),
+                Some(MessageType::Fragment | MessageType::VoiceFrame | MessageType::PrekeyBundle)
+            )
+            && !self.mark_seen(&packet, &mut out.duplicate)
         {
             tracing::trace!(ty = type_name, "drop: duplicate");
             self.drop_packet("duplicate");
@@ -267,14 +295,21 @@ impl MeshRouter {
                         chunk = frag.data.len(),
                         "fragment"
                     );
-                    if frag.original_type != MessageType::PrekeyBundle as u8 {
+                    let file = frag.original_type == MessageType::FileTransfer as u8;
+                    let public_file = self.public_only && file;
+                    if !public_file && frag.original_type != MessageType::PrekeyBundle as u8 {
                         self.remember_public(&packet);
                     }
                     let broadcast = crate::gossip::Gossip::broadcast(&packet);
                     let original_type = frag.original_type;
-                    if let Some((mut reassembled, history)) =
-                        self.assembler.ingest_observed_from(packet.sender_id, frag, broadcast, packet.is_rsr)
-                    {
+                    let file_piece_id = (public_file && broadcast).then(|| witchat_protocol::gcs::packet_id(&packet));
+                    if let Some((mut reassembled, history, repair)) = self.assembler.ingest_with_repair(
+                        packet.sender_id,
+                        frag,
+                        broadcast,
+                        packet.is_rsr,
+                        file_piece_id,
+                    ) {
                         if reassembled.type_id != original_type
                             || reassembled.sender_id != packet.sender_id
                             || (self.public_only && !self.allows_public_packet(&reassembled))
@@ -283,19 +318,33 @@ impl MeshRouter {
                             return out;
                         }
                         reassembled.is_rsr |= history;
+                        // Keep the signed wire metadata for the original repair stream.
+                        let sender_id = reassembled.sender_id;
+                        let recipient_id = reassembled.recipient_id;
+                        let timestamp = reassembled.timestamp;
+                        let ttl = reassembled.ttl;
                         if history {
                             reassembled.ttl = 0;
                         }
                         let accepted = self.ingest_packet(reassembled);
-                        if accepted.accepted
-                            || !accepted.events.is_empty()
-                            || !accepted.outbox.is_empty()
-                            || accepted.relay.is_some()
+                        if (public_file && accepted.public_file.is_some())
+                            || (!public_file
+                                && (accepted.accepted
+                                    || !accepted.events.is_empty()
+                                    || !accepted.outbox.is_empty()
+                                    || accepted.relay.is_some()))
                         {
                             if self.completed_streams.len() == COMPLETED_STREAM_CAP {
                                 self.completed_streams.pop_front();
                             }
                             self.completed_streams.push_back(stream);
+                            for piece in repair {
+                                let mut fragment = Packet::new(MessageType::Fragment as u8, sender_id, piece.encode());
+                                fragment.recipient_id = recipient_id;
+                                fragment.timestamp = timestamp;
+                                fragment.ttl = ttl;
+                                self.remember_public(&fragment);
+                            }
                         }
                         return accepted;
                     }
@@ -337,6 +386,11 @@ impl MeshRouter {
         }
         let sender_hex = sender.hex.clone();
         self.dispatch(sender, packet, &mut out);
+        if out.public_file.is_some() {
+            if let Some(key) = file_key {
+                self.mark_key_seen(key, &mut out.duplicate);
+            }
+        }
         if out.relay.is_some() {
             self.stats.relayed += 1;
             *self.stats.relayed_by_type.entry(type_name).or_default() += 1;
@@ -507,7 +561,10 @@ impl MeshRouter {
 
     /// False for a duplicate, whose key is then left in `duplicate`.
     pub(crate) fn mark_seen(&mut self, packet: &Packet, duplicate: &mut Option<String>) -> bool {
-        let key = Self::dedup_key(packet);
+        self.mark_key_seen(Self::dedup_key(packet), duplicate)
+    }
+
+    fn mark_key_seen(&mut self, key: String, duplicate: &mut Option<String>) -> bool {
         if !self.seen.insert(key.clone()) {
             *duplicate = Some(key);
             return false;
@@ -529,12 +586,19 @@ pub struct PublicMessageEvidence {
     pub verified: Option<bool>,
 }
 
+pub struct PublicFileEvidence {
+    pub payload_digest: [u8; 32],
+    pub gossip: bool,
+    pub ttl: u8,
+}
+
 #[derive(Default)]
 pub struct Ingest {
     /// Verified admission that may not produce an outward effect (e.g. a historical prekey bundle).
     pub(crate) accepted: bool,
     pub events: Vec<MeshEvent>,
     pub public_message: Option<PublicMessageEvidence>,
+    pub public_file: Option<PublicFileEvidence>,
     pub relay: Option<Packet>,
     /// Further relays besides [`Ingest::relay`], each going through the same
     /// relay scheduler (jitter and duplicate cancellation) rather than the
@@ -676,6 +740,40 @@ mod tests {
         assert_eq!(ingest.drain_relays().collect::<Vec<_>>(), vec![immediate, deferred]);
         assert!(ingest.relay.is_none() && ingest.relays.is_empty(), "the relays drain once");
         assert!(ingest.drain_relays().next().is_none(), "an ingest without relays yields none");
+    }
+
+    #[test]
+    fn an_unverified_sender_leaves_the_evidence_absent_not_guessed() {
+        let sender = MeshRouter::new(Identity::generate("sender"));
+        let mut receiver = MeshRouter::new_public(Identity::generate("receiver"));
+        // A corrupted signature teaches the announce without verifying it,
+        // which is what a hostile relay or a noisy link produces.
+        let mut announce = sender.build_announce().unwrap();
+        announce.signature = Some([7; 64]);
+        let seen = receiver.ingest_packet(announce);
+        let peer_id = sender.identity.peer_id();
+        assert!(seen
+            .events
+            .iter()
+            .any(|event| matches!(event, MeshEvent::PeerDiscovered(peer, _) if *peer == peer_id)));
+        assert!(!receiver.peers.get(&peer_id).unwrap().verified, "the corrupted announce never verified");
+        let packet = sender.build_public_message_at("plain text", 1234).unwrap();
+        let evidence = receiver.ingest_packet(packet).public_message.unwrap();
+        assert_eq!(evidence.verified, None, "no verified key means no verification claim");
+        assert!(!evidence.gossip);
+    }
+
+    #[test]
+    fn a_tampered_message_from_a_verified_sender_reports_verified_false() {
+        let sender = MeshRouter::new_public(Identity::generate("sender"));
+        let mut receiver = MeshRouter::new_public(Identity::generate("receiver"));
+        receiver.ingest_packet(sender.build_announce().unwrap());
+        let mut packet = sender.build_public_message_at("tamper me", 1234).unwrap();
+        let last = packet.payload.len() - 1;
+        packet.payload[last] ^= 0x20;
+        let evidence = receiver.ingest_packet(packet).public_message.unwrap();
+        assert_eq!(evidence.verified, Some(false), "the announced key checked the signature and refused it");
+        assert!(!evidence.gossip);
     }
 
     #[test]

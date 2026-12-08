@@ -1,3 +1,4 @@
+mod files;
 mod lifecycle;
 mod send;
 
@@ -36,6 +37,7 @@ struct FakeState {
     disconnected_links: HashSet<String>,
     scan_status: Option<(bool, String)>,
     next_generation: u64,
+    packet_capacity: Option<usize>,
 }
 
 impl FakeRadio {
@@ -130,6 +132,7 @@ impl FakeRadio {
     async fn write(&self, frame: &[u8], skip: &[String], targets: Option<&[LinkKey]>) -> Vec<LinkKey> {
         let (accept, gate) = {
             let mut state = self.state.lock().unwrap();
+            assert!(state.packet_capacity.is_none_or(|capacity| frame.len() <= capacity));
             state.frames.push((frame.to_vec(), skip.to_vec()));
             let accept = if let Some((first, second)) = &state.alternate {
                 let flip = state.frames.len() % 2 == 1;
@@ -167,6 +170,7 @@ impl FrameSink for FakeRadio {
         frame: &[u8],
         skip: &[String],
         targets: Option<&[LinkKey]>,
+        _file: bool,
     ) -> Vec<witchat_ble::LinkHandoff> {
         let links = self.write(frame, skip, targets).await;
         let scripted = self.state.lock().unwrap().receipts.pop_front();
@@ -183,6 +187,23 @@ impl FrameSink for FakeRadio {
                 }
             })
             .collect()
+    }
+
+    async fn link_targets(&self) -> Option<Vec<witchat_ble::LinkTarget>> {
+        let state = self.state.lock().unwrap();
+        let capacity = state.packet_capacity?;
+        Some(
+            state
+                .observed_links
+                .iter()
+                .map(|(key, _)| witchat_ble::LinkTarget {
+                    key: key.clone(),
+                    write_limit: Some(capacity),
+                    packet_capacity: Some(capacity),
+                    long_write: false,
+                })
+                .collect(),
+        )
     }
 
     async fn write_limit(&self) -> Option<usize> {
@@ -265,6 +286,10 @@ impl PeerNode {
 }
 
 async fn harness(default_links: &[&str]) -> Harness {
+    harness_with_files(default_links, false).await
+}
+
+async fn harness_with_files(default_links: &[&str], public_files: bool) -> Harness {
     let radio = Arc::new(FakeRadio::new(default_links));
     let node = PeerNode::new();
     let (cmd_tx, cmd_rx) = mpsc::channel(32);
@@ -272,6 +297,7 @@ async fn harness(default_links: &[&str]) -> Harness {
     let events = radio.events();
     let task: tokio::task::JoinHandle<ShutdownReason> = tokio::spawn(run_node(
         Identity::generate("headless-node"),
+        public_files,
         RadioStartup {
             ready: true,
             advertising: false,
@@ -298,7 +324,11 @@ impl Harness {
     }
 
     async fn wait_for_matching(&mut self, kind: &str, pred: impl Fn(&Value) -> bool) -> Value {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        self.wait_for_within(kind, pred, Duration::from_secs(5)).await
+    }
+
+    async fn wait_for_within(&mut self, kind: &str, pred: impl Fn(&Value) -> bool, budget: Duration) -> Value {
+        let deadline = tokio::time::Instant::now() + budget;
         loop {
             assert!(tokio::time::Instant::now() < deadline, "timed out waiting for a {kind} event");
             let line = tokio::time::timeout_at(deadline, self.evt_rx.recv())

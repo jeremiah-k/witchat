@@ -108,6 +108,7 @@ fn print_event(event: &UiEvent) {
         UiEvent::FavoritedBy { id, on, .. } => println!("* {id} {} you", if *on { "favorited" } else { "unfavorited" }),
         UiEvent::Linking { name, .. } => println!("* radio saw {name}"),
         UiEvent::LinkLost(id) => println!("* link lost {id}"),
+        UiEvent::LinkSettled(id) => println!("* link up {id}"),
         UiEvent::Session { id, state } => println!("* {id}: {state}"),
         UiEvent::Receipt { message_id, state } => {
             let label = match state {
@@ -125,6 +126,9 @@ fn print_event(event: &UiEvent) {
             println!("[{flag}] {}: {}", line.from, line.content);
         }
         UiEvent::Progress { id, percent } => println!("* sending {id}: {percent}%"),
+        UiEvent::TransferFailed { id, uncertain } => {
+            println!("* transfer {id}: {}", if *uncertain { "handoff unconfirmed" } else { "no handoff" })
+        }
         UiEvent::Talking { id, on, public } => {
             let place = if *public { " in #mesh" } else { "" };
             println!("* {id} {}{place}", if *on { "is talking (live)" } else { "stopped talking" })

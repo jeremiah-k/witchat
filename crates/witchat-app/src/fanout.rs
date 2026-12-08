@@ -1,6 +1,7 @@
 //! Which links a packet goes out on (iOS `BLEFanoutSelector`). A phone
-//! linked both ways (we write to it, it subscribes to us) gets one copy,
-//! not two; a relayed packet never goes back to the peer it came from; a
+//! linked both ways (we write to it, it subscribes to us) gets one copy
+//! on exclusive links; shared notification sockets can reach other peers
+//! and remain eligible. A relayed packet skips its exclusive ingress; a
 //! directed packet goes only to its recipient when the recipient is linked;
 //! other broadcasts go to a deterministic subset once a role has more than
 //! three links.
@@ -26,10 +27,27 @@ pub struct Plan {
 }
 
 /// `ingress` is the link a relayed packet arrived on.
+#[cfg(test)]
 pub fn plan(packet: &Packet, links: &[LinkView<'_>], ingress: Option<&str>) -> Plan {
     let ingress_peer = ingress.and_then(|id| links.iter().find(|l| l.id == id)?.peer);
-    let allowed: Vec<&LinkView<'_>> =
-        links.iter().filter(|l| Some(l.id) != ingress && (ingress_peer.is_none() || l.peer != ingress_peer)).collect();
+    plan_from(packet, links, ingress, ingress_peer, &[])
+}
+
+pub fn plan_from(
+    packet: &Packet,
+    links: &[LinkView<'_>],
+    ingress: Option<&str>,
+    ingress_peer: Option<&str>,
+    excluded: &[String],
+) -> Plan {
+    let allowed: Vec<&LinkView<'_>> = links
+        .iter()
+        .filter(|link| {
+            (possibly_shared(link.id)
+                || (Some(link.id) != ingress && (ingress_peer.is_none() || link.peer != ingress_peer)))
+                && !excluded.iter().any(|id| id == link.id)
+        })
+        .collect();
 
     if let Some(to) = recipient(packet) {
         let direct: Vec<&LinkView<'_>> = allowed.iter().copied().filter(|l| l.peer == Some(to.as_str())).collect();
@@ -41,8 +59,11 @@ pub fn plan(packet: &Packet, links: &[LinkView<'_>], ingress: Option<&str>) -> P
         } else {
             collapse(&allowed)
         };
-        let noise = [MessageType::NoiseEncrypted as u8, MessageType::NoiseHandshake as u8].contains(&packet.type_id);
-        return Plan { skip: others(links, &chosen), skip_single: Vec::new(), spool: chosen.is_empty() && noise };
+        return Plan {
+            skip: others(links, &chosen),
+            skip_single: Vec::new(),
+            spool: chosen.is_empty() && can_hold_directed(packet),
+        };
     }
 
     // Announces bind links to peers, so every duplicate link needs one.
@@ -51,12 +72,24 @@ pub fn plan(packet: &Packet, links: &[LinkView<'_>], ingress: Option<&str>) -> P
     let mut plan = Plan { skip: others(links, &chosen), ..Plan::default() };
     if subsets(packet.type_id) {
         let seed = message_id(packet);
-        let (inbound, outbound): (Vec<&str>, Vec<&str>) =
-            chosen.iter().map(|l| l.id).partition(|id| id.starts_with("in:"));
+        // Rank exclusive writers only: a shared socket is never skipped, so
+        // ranking it alongside exclusive links would let it displace one.
+        let exclusive: Vec<&str> = chosen.iter().map(|l| l.id).filter(|id| !possibly_shared(id)).collect();
+        let (inbound, outbound): (Vec<&str>, Vec<&str>) = exclusive.into_iter().partition(|id| id.starts_with("in:"));
         let keep: HashSet<&str> = subset(&outbound, &seed).into_iter().chain(subset(&inbound, &seed)).collect();
-        plan.skip_single = chosen.iter().map(|l| l.id).filter(|id| !keep.contains(id)).map(str::to_string).collect();
+        plan.skip_single = chosen
+            .iter()
+            .map(|l| l.id)
+            .filter(|id| !possibly_shared(id) && !keep.contains(id))
+            .map(str::to_string)
+            .collect();
     }
     plan
+}
+
+pub(crate) fn can_hold_directed(packet: &Packet) -> bool {
+    matches!(MessageType::from_u8(packet.type_id), Some(MessageType::NoiseEncrypted | MessageType::NoiseHandshake))
+        && recipient(packet).is_some()
 }
 
 /// The recipient's peer id, for a packet addressed to one peer.
@@ -81,21 +114,34 @@ fn subsets(type_id: u8) -> bool {
     ![MessageType::Fragment as u8, MessageType::Announce as u8, MessageType::RequestSync as u8].contains(&type_id)
 }
 
-/// One link per bound peer: the newest outbound link (we write, and Windows
-/// paces writes per link), else the oldest inbound one. Unbound links pass.
+/// The acquisition address does not identify every subscriber of a BlueZ
+/// socket. Treat its fanout scope as unknown until a native API can prove it.
+pub(crate) fn possibly_shared(id: &str) -> bool {
+    id.starts_with("in:bluez:")
+}
+
+/// One exclusive link per bound peer: the newest outbound link (we write, and Windows
+/// paces writes per link), else the oldest inbound one. Equal ages break by
+/// link id — greater outbound, smaller inbound — so one writer survives a
+/// tie and `link_bindings::bind` still retires nothing at equal ages.
+/// Unbound links pass.
 fn collapse<'a, 'b>(links: &[&'b LinkView<'a>]) -> Vec<&'b LinkView<'a>> {
     let better = |a: &LinkView<'_>, b: &LinkView<'_>| match (a.inbound(), b.inbound()) {
         (false, true) => true,
         (true, false) => false,
-        (false, false) => a.up_at > b.up_at,
-        (true, true) => a.up_at < b.up_at,
+        (false, false) => a.up_at > b.up_at || (a.up_at == b.up_at && a.id > b.id),
+        (true, true) => a.up_at < b.up_at || (a.up_at == b.up_at && a.id < b.id),
     };
     links
         .iter()
         .copied()
-        .filter(|l| match l.peer {
-            None => true,
-            Some(peer) => !links.iter().any(|o| o.id != l.id && o.peer == Some(peer) && better(o, l)),
+        .filter(|l| {
+            possibly_shared(l.id)
+                || l.peer.is_none_or(|peer| {
+                    !links
+                        .iter()
+                        .any(|o| !possibly_shared(o.id) && o.id != l.id && o.peer == Some(peer) && better(o, l))
+                })
         })
         .collect()
 }
@@ -167,6 +213,32 @@ mod tests {
     }
 
     #[test]
+    fn equal_attachment_ages_keep_one_exclusive_writer_per_peer() {
+        let t0 = Instant::now();
+        let links = [link("AA", Some("p1"), 10, t0), link("BB", Some("p1"), 10, t0)];
+        let broadcast = plan(&packet(MessageType::Message, None), &links, None);
+        assert_eq!(broadcast.skip, ["AA"], "the greater outbound id wins the tie");
+
+        let links = [link("in:AA", Some("p1"), 10, t0), link("in:BB", Some("p1"), 10, t0)];
+        let inbound = plan(&packet(MessageType::Message, None), &links, None);
+        assert_eq!(inbound.skip, ["in:BB"], "the smaller inbound id wins the tie");
+
+        let recipient = packet(MessageType::NoiseEncrypted, Some([2; 8]));
+        let links = [link("AA", Some(P2_HEX), 10, t0), link("BB", Some(P2_HEX), 10, t0)];
+        let directed = plan(&recipient, &links, None);
+        assert_eq!(directed.skip, ["AA"], "directed sends collapse the same way");
+    }
+
+    #[test]
+    fn a_shared_socket_remains_eligible_for_relay_to_other_subscribers() {
+        let t0 = Instant::now();
+        let links = [link("in:bluez:AA", Some("p1"), 10, t0), link("AA", Some("p1"), 10, t0)];
+        let plan = plan(&packet(MessageType::Message, None), &links, Some("in:bluez:AA"));
+        assert_eq!(plan.skip, ["AA"]);
+        assert!(!plan.skip_single.contains(&"in:bluez:AA".to_owned()));
+    }
+
+    #[test]
     fn directed_packets_go_only_to_a_linked_recipient() {
         let t0 = Instant::now();
         let links = [link("AA", Some(P2_HEX), 10, t0), link("BB", Some(P2_HEX), 1, t0), link("CC", Some("p3"), 10, t0)];
@@ -205,6 +277,24 @@ mod tests {
         assert!(first.skip_single[0].starts_with('A'));
         for ty in [MessageType::Fragment, MessageType::RequestSync, MessageType::Announce] {
             assert!(plan_for(ty, &links).skip_single.is_empty(), "{ty:?} goes everywhere");
+        }
+    }
+
+    #[test]
+    fn a_shared_socket_never_displaces_an_exclusive_writer_from_the_subset() {
+        let t0 = Instant::now();
+        let ids = ["in:bluez:AA", "in:A1", "in:A2", "in:A3"];
+        let links: Vec<LinkView<'_>> = ids.iter().map(|id| link(id, None, 1, t0)).collect();
+        // Several seeds: ranking the shared link alongside the exclusive
+        // ones (the old behaviour) drops an exclusive writer for most seeds.
+        for n in 0..8u8 {
+            let mut p = packet(MessageType::Message, None);
+            p.payload = vec![b'0' + n];
+            let plan = plan(&p, &links, None);
+            for id in ["in:A1", "in:A2", "in:A3"] {
+                assert!(!plan.skip_single.contains(&id.to_owned()), "seed {n}: {id} must keep single-frame packets");
+            }
+            assert!(!plan.skip_single.contains(&"in:bluez:AA".to_owned()), "seed {n}: shared links are never skipped");
         }
     }
 

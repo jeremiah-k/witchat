@@ -1,8 +1,9 @@
 # systemd user unit for `litchat --relay` (docs/LINUX.md "Headless relay").
+# User managers do not provide system network-online.target; Nostr relay
+# connections retry automatically once network connectivity comes up.
 [Unit]
-Description=litchat mesh relay (no window)
-After=bluetooth.target network-online.target
-Wants=network-online.target
+Description=LitChat mesh relay (no window)
+After=bluetooth.target
 
 [Service]
 ExecStart=%h/.local/bin/litchat --relay

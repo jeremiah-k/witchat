@@ -58,6 +58,7 @@ In this repo:
 cargo run -p litchat-app
 ```
 
+`scripts\use-rust.ps1` runs in a child scope, so dot-sourcing updates `PATH` for the current session without changing the caller's `$ErrorActionPreference` or variables.
 
 Or call cargo by full path:
 
@@ -93,7 +94,7 @@ This is Defender, not a broken binary.
 4. Optional (admin PowerShell, from that folder):  
    `Add-MpPreference -AttackSurfaceReductionOnlyExclusions (Get-Location).Path`
 
-Do not turn ransomware protection off globally. Each `dist\windows\litchat.exe` ships with `litchat.exe.sha256`, `litchat.exe.json` (git rev, target, build time), and `THIRD-PARTY-NOTICES.txt`. Compare with `Get-FileHash dist\windows\litchat.exe` before allowing it. A per-user Setup installer is not shipped.
+Do not turn ransomware protection off globally. Each `dist\windows\litchat.exe` ships with `litchat.exe.sha256`, `litchat.exe.json` (git rev, target, build time), `LICENSE`, and `THIRD-PARTY-NOTICES.txt`. Compare with `Get-FileHash dist\windows\litchat.exe` before allowing it. A per-user Setup installer is not shipped.
 
 ## Tor (opt-in)
 

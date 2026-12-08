@@ -24,7 +24,7 @@ Operational notes before running LitChat:
 - **Desktop features:** keeps running in the tray, notifications that never show message text, slash commands with completion.
 - **Safety:** QR and fingerprint verification, `/block`, triple-click panic wipe.
 - **Portable package:** no installer. Your identity stays in your user account, so replacing the folder keeps your keys.
-- **Build verification:** SHA-256 checksums, a provenance JSON, and third-party notices beside the program.
+- **Build verification:** SHA-256 checksums, a provenance JSON, MIT license and third-party notices beside the program.
 - **First start on Windows:** the browser and SmartScreen report an unknown publisher for unsigned builds. Check the hash before continuing, and do not turn Defender off.
 
 ## Download
@@ -33,7 +33,7 @@ LitChat's source is on the `develop` branch of the Witchat repository, where Lit
 
 Your keys, favorites, and settings stay with your user account, so a newer zip does not reset them and a copy of the folder does not carry them to another computer. On Windows that is `%APPDATA%\litchat\litchat\data`. On Linux it is `$XDG_DATA_HOME/litchat` (normally `~/.local/share/litchat`). Windows logs use `%LOCALAPPDATA%\litchat\litchat\data\logs`; Linux logs sit beside the data. LitChat starts with a new identity and does not import or erase Witchat data. Stop Witchat before using LitChat on the same Bluetooth controller. **Panic wipe** clears it. **Start at login** is off until you turn it on; that setting is what adds a startup entry. More on the keys: [Honest limits](#honest-limits).
 
-The planned Windows exe is unsigned. Each archive carries a `.sha256`, a provenance `.json` (git commit, compiler, build time) and `THIRD-PARTY-NOTICES.txt`. What changed and what is known not to work yet: [CHANGELOG.md](CHANGELOG.md).
+The planned Windows exe is unsigned. Each archive carries a `.sha256`, a provenance `.json` (git commit, compiler, build time), `LICENSE` and `THIRD-PARTY-NOTICES.txt`. What changed and what is known not to work yet: [CHANGELOG.md](CHANGELOG.md).
 
 ### First run: the warnings
 
@@ -50,7 +50,7 @@ Trust the file when its hash matches this Release, and only then. A match means 
 
 - **Linux:** needs BlueZ. There is no publisher dialog. `tar -xzf litchat-*.tar.gz && sha256sum -c litchat.sha256` prints OK, then `./litchat`. Notes: [docs/LINUX.md](docs/LINUX.md).
 
-The [identity and compatibility notes](docs/FORK.md) list the isolated paths and unchanged interfaces.
+For building portable packages and qualifying a release, see [Packaging](docs/PACKAGING.md). The [identity and compatibility notes](docs/FORK.md) list the isolated paths and unchanged interfaces.
 
 ## Quick start
 

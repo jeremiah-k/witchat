@@ -1,97 +1,153 @@
 name: release
 
-# Push a tag like v0.2.0 to build both portable binaries from that commit and
-# attach them to a DRAFT GitHub Release. Publishing the draft stays manual.
+# Push a tag like litchat-v0.2.0 to build both portable binaries from that commit
+# and attach them to a DRAFT GitHub Release. Publishing the draft stays manual.
 # Run it by hand (workflow_dispatch) to rehearse: same builds, notes and sums,
 # uploaded as an artifact, no Release.
 on:
   push:
-    tags: ['v*']
+    # YAML disallows expressions in trigger filters; keep in sync with env.TAG_PREFIX.
+    tags: ['litchat-v*']
   workflow_dispatch:
 
 permissions:
   contents: write
 
 env:
-  NAME: ${{ github.ref_type == 'tag' && github.ref_name || 'rehearsal' }}
+  TAG_PREFIX: litchat-v
 
 jobs:
   windows:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
-      - run: cargo test --workspace
-      - run: cargo build -p litchat-app --release
-      - run: cargo run -q -p litchat-xtask -- dist target/release/litchat.exe dist/windows
+      - run: cargo test --locked --workspace
+      - run: cargo build --locked -p litchat-app --release
+      - run: cargo run --locked -q -p litchat-xtask -- dist target/release/litchat.exe dist/windows
+      - name: Verify Windows package
+        shell: pwsh
+        run: |
+          $expected = ((Get-Content dist/windows/litchat.exe.sha256 -Raw).Trim() -split '\s+')[0]
+          if ((Get-FileHash dist/windows/litchat.exe -Algorithm SHA256).Hash -ne $expected) {
+            throw "LitChat binary checksum mismatch"
+          }
+          if (!(Test-Path dist/windows/LICENSE) -or !(Test-Path dist/windows/THIRD-PARTY-NOTICES.txt)) {
+            throw "LitChat package is missing license notices"
+          }
       - shell: pwsh
-        run: Compress-Archive -Path dist/windows/* -DestinationPath "litchat-$env:NAME-windows-x86_64.zip"
+        run: |
+          $label = 'rehearsal'
+          if ($env:GITHUB_EVENT_NAME -eq 'push' -and $env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME.StartsWith($env:TAG_PREFIX, [System.StringComparison]::Ordinal)) {
+            $rest = $env:GITHUB_REF_NAME.Substring($env:TAG_PREFIX.Length)
+            if ($rest) { $label = $rest }
+          }
+          Compress-Archive -Path dist/windows/* -DestinationPath "litchat-$label-windows-x86_64.zip"
       - uses: actions/upload-artifact@v7
         with:
-          name: release-windows
+          name: litchat-release-windows
           path: litchat-*.zip
 
   linux:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - run: sudo apt-get update && sudo apt-get install -y libdbus-1-dev pkg-config libssl-dev
-      - run: cargo test --workspace
-      - run: cargo build -p litchat-app --release
-      - run: cargo run -q -p litchat-xtask -- dist target/release/litchat dist/linux
-      - run: cd dist/linux && sha256sum -c litchat.sha256
-      - run: tar -C dist/linux -czf "litchat-$NAME-linux-x86_64.tar.gz" .
+      - run: cargo test --locked --workspace
+      - run: cargo build --locked -p litchat-app --release
+      - run: cargo run --locked -q -p litchat-xtask -- dist target/release/litchat dist/linux
+      - run: cd dist/linux && sha256sum -c litchat.sha256 && test -s LICENSE && test -s THIRD-PARTY-NOTICES.txt
+      - run: |
+          label=rehearsal
+          if [ "$GITHUB_EVENT_NAME" = push ] && [ "$GITHUB_REF_TYPE" = tag ]; then
+            rest="${GITHUB_REF_NAME#"$TAG_PREFIX"}"
+            if [ "$rest" != "$GITHUB_REF_NAME" ] && [ -n "$rest" ]; then
+              label="$rest"
+            fi
+          fi
+          tar -C dist/linux -czf "litchat-$label-linux-x86_64.tar.gz" .
       - uses: actions/upload-artifact@v7
         with:
-          name: release-linux
+          name: litchat-release-linux
           path: litchat-*.tar.gz
 
-  draft:
+  prepare:
     needs: [windows, linux]
     runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
     steps:
       - uses: actions/checkout@v7
         with:
           path: src
+          persist-credentials: false
       - uses: actions/download-artifact@v8
         with:
-          merge-multiple: true
-      - name: Tag must match the crate version
+          name: litchat-release-windows
+      - uses: actions/download-artifact@v8
+        with:
+          name: litchat-release-linux
+      - id: version
+        name: Tag must match the crate version
         run: |
           tar -xzf litchat-*-linux-x86_64.tar.gz ./litchat.json
           version=$(python3 -c "import json; print(json.load(open('litchat.json'))['version'])")
           rm litchat.json
           echo "VERSION=$version" >> "$GITHUB_ENV"
-          if [ "$GITHUB_REF_TYPE" = tag ]; then
-            test "v$version" = "$GITHUB_REF_NAME" || { echo "tag $GITHUB_REF_NAME != crate v$version"; exit 1; }
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          if [ "$GITHUB_EVENT_NAME" = push ] && [ "$GITHUB_REF_TYPE" = tag ]; then
+            expected="${TAG_PREFIX}${version}"
+            test "$expected" = "$GITHUB_REF_NAME" || { echo "tag $GITHUB_REF_NAME != expected $expected"; exit 1; }
           fi
       - name: Release notes are the CHANGELOG.md section for this version
         run: |
-          if grep -q "^## $VERSION (unreleased)" src/CHANGELOG.md; then
-            if [ "$GITHUB_REF_TYPE" = tag ]; then echo "CHANGELOG.md still says $VERSION (unreleased)"; exit 1; fi
-            echo "::warning::CHANGELOG.md still says $VERSION (unreleased); a tag would stop here"
+          if python3 -c 'import os, re, sys; v = re.escape(os.environ["VERSION"]); sys.exit(0 if re.search(rf"^## {v}[ \t]+\(unreleased\)", open("src/CHANGELOG.md").read(), re.I | re.M) else 1)'; then
+            if [ "$GITHUB_EVENT_NAME" = push ] && [ "$GITHUB_REF_TYPE" = tag ]; then echo "CHANGELOG.md still says $VERSION (unreleased)"; exit 1; fi
+            echo "::warning::CHANGELOG.md still says $VERSION (unreleased); a tag push would stop here"
           fi
-          awk -v v="$VERSION" 'index($0, "## " v) == 1 {on=1; next} on && /^## / {exit} on {print}' src/CHANGELOG.md \
-            | sed -E "s#\]\((\./)?([A-Za-z][^):]*)\)#](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/\2)#g" > NOTES.md
+          awk -v v="$VERSION" '($0 == "## " v || index($0, "## " v " ") == 1) {on=1; next} on && /^## / {exit} on {print}' src/CHANGELOG.md \
+            | python3 -c 'import os, re, sys, urllib.parse; repo = os.environ["GITHUB_REPOSITORY"]; ref = urllib.parse.quote(os.environ["GITHUB_REF_NAME"], safe="/"); sys.stdout.write(re.sub(r"\]\((\./)?([A-Za-z][^):]*)\)", lambda m: f"](https://github.com/{repo}/blob/{ref}/{m.group(2)})", sys.stdin.read()))' > NOTES.md
           test -s NOTES.md || { echo "CHANGELOG.md has no '## $VERSION' section"; exit 1; }
           cat NOTES.md
       - run: sha256sum litchat-* > SHA256SUMS.txt && cat SHA256SUMS.txt
-      - name: Create draft release
-        if: github.ref_type == 'tag'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: >
-          gh release create "${{ github.ref_name }}" litchat-* SHA256SUMS.txt
-          --repo "${{ github.repository }}" --draft --verify-tag
-          --title "LitChat ${{ github.ref_name }}"
-          --notes-file NOTES.md
       - name: Keep the rehearsal
-        if: github.ref_type != 'tag'
+        if: github.event_name != 'push' || github.ref_type != 'tag'
         uses: actions/upload-artifact@v7
         with:
-          name: release-rehearsal
+          name: litchat-release-rehearsal
           path: |
             litchat-*
             SHA256SUMS.txt
             NOTES.md
+      - name: Stage release payload
+        if: github.event_name == 'push' && github.ref_type == 'tag'
+        uses: actions/upload-artifact@v7
+        with:
+          name: litchat-release-payload
+          path: |
+            litchat-*
+            SHA256SUMS.txt
+            NOTES.md
+
+  draft:
+    needs: [prepare]
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: litchat-release-payload
+      - name: Create draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: >
+          gh release create "$GITHUB_REF_NAME" litchat-* SHA256SUMS.txt
+          --repo "$GITHUB_REPOSITORY" --draft --verify-tag
+          --title "LitChat $VERSION"
+          --notes-file NOTES.md

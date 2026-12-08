@@ -17,17 +17,19 @@ if ($env:Path -notlike "*$cargoBin*") {
     $env:Path = "$cargoBin;$env:Path"
 }
 
-& $cargo test --workspace
+& $cargo test --locked --workspace
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-& $cargo build -p litchat-app --release
+& $cargo build --locked -p litchat-app --release
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-$meta = & $cargo metadata --format-version 1 --no-deps | ConvertFrom-Json
+$metaJson = & $cargo metadata --locked --format-version 1 --no-deps
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+$meta = ($metaJson | Out-String) | ConvertFrom-Json
 $exe = Join-Path $meta.target_directory "release\litchat.exe"
 $out = Join-Path $root "dist\windows"
 
-& $cargo run -q -p litchat-xtask -- dist $exe $out
+& $cargo run --locked -q -p litchat-xtask -- dist $exe $out
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 Get-ChildItem $out | Select-Object Name, Length, LastWriteTime

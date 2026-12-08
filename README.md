@@ -10,7 +10,7 @@ Operational notes before running LitChat:
 
 - LitChat uses separate data, log, startup, and credential namespaces from Witchat, with no automatic migration.
 - Do not run Witchat and LitChat on the same Bluetooth controller at the same time.
-- Version `0.2.0` is unreleased. No upstream Witchat release or hardware test result qualifies LitChat.
+- No upstream Witchat release or hardware test result qualifies LitChat.
 
 ## Highlights
 
@@ -29,11 +29,11 @@ Operational notes before running LitChat:
 
 ## Download
 
-LitChat's source is on the `develop` branch of the Witchat repository, where LitChat releases are tagged `litchat-v<version>` (titled `LitChat <version>`); the repository itself remains Witchat. No LitChat release has been published yet. Once available, get `litchat-<version>-windows-x86_64.zip` or `litchat-<version>-linux-x86_64.tar.gz` from [LitChat releases](https://github.com/jeremiah-k/witchat/releases). Unzip the folder and run the program inside it. The portable package has no setup program: nothing is written to Program Files, and there is no uninstall entry. Put the folder in Downloads, on the desktop, or on a USB stick. Delete the folder when you want the program gone.
+LitChat's source is on the `develop` branch of the Witchat repository, where LitChat releases are tagged `litchat-v<version>` (titled `LitChat <version>`); the repository itself remains Witchat. Get `litchat-<version>-windows-x86_64.zip` or `litchat-<version>-linux-x86_64.tar.gz` from [LitChat releases](https://github.com/jeremiah-k/witchat/releases). Unzip the folder and run the program inside it. The portable package has no setup program: nothing is written to Program Files, and there is no uninstall entry. Put the folder in Downloads, on the desktop, or on a USB stick. Delete the folder when you want the program gone.
 
 Your keys, favorites, and settings stay with your user account, so a newer zip does not reset them and a copy of the folder does not carry them to another computer. On Windows that is `%APPDATA%\litchat\litchat\data`. On Linux it is `$XDG_DATA_HOME/litchat` (normally `~/.local/share/litchat`). Windows logs use `%LOCALAPPDATA%\litchat\litchat\data\logs`; Linux logs sit beside the data. LitChat starts with a new identity and does not import or erase Witchat data. Stop Witchat before using LitChat on the same Bluetooth controller. **Panic wipe** clears it. **Start at login** is off until you turn it on; that setting is what adds a startup entry. More on the keys: [Honest limits](#honest-limits).
 
-The planned Windows exe is unsigned. Each archive carries a `.sha256`, a provenance `.json` (git commit, compiler, build time), `LICENSE` and `THIRD-PARTY-NOTICES.txt`. What changed and what is known not to work yet: [CHANGELOG.md](CHANGELOG.md).
+The Windows exe is unsigned. Each archive carries a `.sha256`, a provenance `.json` (git commit, compiler, build time), `LICENSE` and `THIRD-PARTY-NOTICES.txt`. What changed and what is known not to work yet: [CHANGELOG.md](CHANGELOG.md).
 
 ### First run: the warnings
 

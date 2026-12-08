@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.2.0 (unreleased)
+## 0.2.0 (2026-12-08)
 
 LitChat is a fork of Witchat. It aims to be Bitchat compatible and is designed for headless use with MEDRE.
 
@@ -15,4 +15,4 @@ LitChat is a fork of Witchat. It aims to be Bitchat compatible and is designed f
 - Order `scripts/litchat-relay.service` after user-level `bluetooth.target` without the system-only `network-online.target`.
 - Run `scripts/use-rust.ps1` in a child scope so dot-sourcing updates `PATH` without leaking `$ErrorActionPreference` or helper variables, and check the `cargo metadata` exit code in `scripts/build-windows.ps1`.
 
-Version 0.2.0 is unreleased. Earlier Witchat release notes are retained in [UPSTREAM-CHANGELOG.md](UPSTREAM-CHANGELOG.md) for historical context, not as LitChat release or test claims.
+Earlier Witchat release notes are retained in [UPSTREAM-CHANGELOG.md](UPSTREAM-CHANGELOG.md) for historical context, not as LitChat release or test claims.

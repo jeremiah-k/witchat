@@ -2,7 +2,7 @@
 
 LitChat is a fork of [Witchat](https://github.com/BarefootJoey/witchat) under the MIT license, with original copyright and Git history retained. It aims to be Bitchat compatible and is designed for headless use with MEDRE.
 
-LitChat's source is on the `develop` branch of the Witchat repository, where LitChat releases are tagged `litchat-v<version>`. The repository itself remains Witchat. Version `0.2.0` is unreleased, and no upstream Witchat release or hardware result qualifies LitChat. See [upstream release history](../UPSTREAM-CHANGELOG.md).
+LitChat's source is on the `develop` branch of the Witchat repository, where LitChat releases are tagged `litchat-v<version>`. The repository itself remains Witchat. No upstream Witchat release or hardware result qualifies LitChat. See [upstream release history](../UPSTREAM-CHANGELOG.md).
 
 ## Application isolation
 

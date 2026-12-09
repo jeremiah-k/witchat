@@ -117,8 +117,7 @@ jobs:
           fi
       - name: Release notes are the CHANGELOG.md section for this version
         run: |
-          if [ "$GITHUB_EVENT_NAME" = push ] && [ "$GITHUB_REF_TYPE" = tag ]; then
-            python3 - <<'PYTHON'
+          if ! python3 - <<'PYTHON'
           import datetime
           import os
           import re
@@ -142,6 +141,11 @@ jobs:
           except ValueError as error:
               raise SystemExit(f"Invalid release date for {version}: {date[1]}") from error
           PYTHON
+          then
+            if [ "$GITHUB_EVENT_NAME" = push ] && [ "$GITHUB_REF_TYPE" = tag ]; then
+              exit 1
+            fi
+            echo "::warning::The changelog heading would block a tag release. See the validation error above."
           fi
           awk -v v="$VERSION" 'on && /^## / {exit} ($0 == "## " v || index($0, "## " v " ") == 1) {on=1; next} on {print}' src/CHANGELOG.md \
             | python3 -c 'import os, re, sys, urllib.parse; repo = os.environ["GITHUB_REPOSITORY"]; ref = urllib.parse.quote(os.environ["GITHUB_REF_NAME"], safe="/"); sys.stdout.write(re.sub(r"\]\((\./)?([A-Za-z][^):]*)\)", lambda m: f"](https://github.com/{repo}/blob/{ref}/{m.group(2)})", sys.stdin.read()))' > NOTES.md

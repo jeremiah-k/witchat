@@ -124,7 +124,7 @@ fn dist(binary: &Path, out: &Path) -> Result<()> {
     }
     let binary = ensure_regular_source(binary)?;
     let out = ensure_safe_output_dir(out)?;
-    let target = host_target()?;
+    let target = dist_target()?;
     let metadata = cargo_metadata(&target)?;
     let blocked = notices::disallowed(&metadata, APP_PACKAGE)?;
     if !blocked.is_empty() {
@@ -183,6 +183,21 @@ fn host_target() -> Result<String> {
         .context("rustc -vV printed no host line")
 }
 
+/// The platform the dist binary was built for. Cross builds set
+/// LITCHAT_DIST_TARGET so provenance stays truthful; otherwise the host
+/// triple is the answer, as for every first-party build so far.
+fn dist_target() -> Result<String> {
+    let explicit = std::env::var("LITCHAT_DIST_TARGET").ok();
+    dist_target_from(explicit.as_deref())
+}
+
+fn dist_target_from(explicit: Option<&str>) -> Result<String> {
+    if let Some(target) = explicit.map(str::trim).filter(|target| !target.is_empty()) {
+        return Ok(target.to_string());
+    }
+    host_target()
+}
+
 fn cargo_metadata(target: &str) -> Result<serde_json::Value> {
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
     let json = run(&cargo, &["metadata", "--format-version", "1", "--locked", "--filter-platform", target])?;
@@ -236,6 +251,22 @@ mod tests {
         let err = dist(&fake_bin, &out_dir).expect_err("wrong platform binary name must fail");
         let expected = if cfg!(windows) { "litchat.exe" } else { "litchat" };
         assert!(err.to_string().contains(expected), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn dist_target_uses_explicit_override_and_falls_back_to_host() {
+        let host = host_target().unwrap();
+
+        // A cross build names its target so provenance stays truthful.
+        assert_eq!(dist_target_from(Some("armv7-unknown-linux-gnueabihf")).unwrap(), "armv7-unknown-linux-gnueabihf");
+        // Whitespace around the value is trimmed.
+        assert_eq!(
+            dist_target_from(Some("  armv7-unknown-linux-gnueabihf ")).unwrap(),
+            "armv7-unknown-linux-gnueabihf"
+        );
+        // Empty or absent values fall back to the host triple.
+        assert_eq!(dist_target_from(Some("   ")).unwrap(), host);
+        assert_eq!(dist_target_from(None).unwrap(), host);
     }
 
     #[cfg(unix)]

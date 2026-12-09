@@ -43,6 +43,23 @@ tar -xzf "$archive" -C "$directory" &&
   ./litchat
 ```
 
+## 32-bit ARM boards
+
+The armhf archive targets ARMv7 Linux with a hard-float userspace and glibc
+2.39 or newer. Check the board with `dpkg --print-architecture` and
+`getconf GNU_LIBC_VERSION`. Use the headless commands on displayless
+boards:
+
+```sh
+./litchat --help
+./litchat --scan
+```
+
+The Bluetooth scan requires a working BlueZ service and a supported
+controller. The build checks startup under QEMU. Verify scanning and an
+exchange with another Bluetooth peer on the board before deploying it as
+a relay or a bridge backend.
+
 ## Headless relay
 
 `litchat --relay` relays for the mesh with no window, for a box left on. It is its own node: identity, settings and logs live in a `relay` folder under the data dir (`~/.local/share/litchat/relay`), so private messages to your own identity never land on a process nobody reads. While on mains power it holds a logind `idle` inhibitor (`systemd-inhibit --list` shows it); `--allow-sleep` turns that off. Every 15 minutes it logs what it did for the mesh, as counts.

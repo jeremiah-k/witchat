@@ -8,7 +8,7 @@ The Linux release archive is built on Ubuntu 24.04 and needs glibc 2.39 or later
 
 ```
 sudo apt-get update
-sudo apt-get install -y build-essential pkg-config libdbus-1-dev libssl-dev python3
+sudo apt-get install -y build-essential pkg-config libdbus-1-dev libssl-dev python3 curl
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 source "$HOME/.cargo/env"
 bash scripts/build-linux.sh
@@ -27,9 +27,21 @@ Packet-oriented notification writers require at least the minimum mesh packet si
 
 The separate [BitChat Desktop](https://github.com/youhanasheriff/bitchat-desktop) Linux preview provides GTK4 discovery. LitChat on Linux uses the iced messenger from this repository.
 
+## Run a Linux release
+
 The release tarball contains the executable, its checksum, build provenance,
-and license notices. Extract it into a dedicated directory and verify
-`litchat.sha256` before running the executable.
+and license notices. From the directory containing the download, set
+`archive` to the filename you downloaded. Extract it into a fresh directory
+and check the executable before starting it:
+
+```bash
+archive=litchat-0.2.0-linux-x86_64.tar.gz
+directory=$(mktemp -d ./litchat.XXXXXX)
+tar -xzf "$archive" -C "$directory" &&
+  cd "$directory" &&
+  sha256sum -c litchat.sha256 &&
+  ./litchat
+```
 
 ## Headless relay
 

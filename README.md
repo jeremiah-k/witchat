@@ -48,7 +48,7 @@ Trust the file when its hash matches this Release, and only then. A match means 
 5. A blue window titled "Windows protected your PC" is SmartScreen. The publisher line says unknown. Click **More info**, confirm the name is `litchat.exe`, then **Run anyway**. Windows remembers that file, so the next start is quiet.
 6. A toast that says "Risky action blocked", or a window that says "Access is denied", usually means the folder is on the Desktop or inside OneDrive. Defender's ransomware rule is blocking an unsigned program from writing there. Open **Windows Security → Protection history**, select that event, and choose **Allow on device**. Then start `litchat.exe` again from File Explorer. If it still will not start, the remaining clicks are in [docs/WINDOWS.md](docs/WINDOWS.md#defender-risky-action-blocked--access-is-denied).
 
-- **Linux:** needs BlueZ. There is no publisher dialog. `tar -xzf litchat-*.tar.gz && sha256sum -c litchat.sha256` prints OK, then `./litchat`. Notes: [docs/LINUX.md](docs/LINUX.md).
+- **Linux:** needs BlueZ. There is no publisher dialog. Follow the [Linux extraction and checksum commands](docs/LINUX.md#run-a-linux-release), then run `./litchat` from the extraction directory.
 
 For building portable packages and qualifying a release, see [Packaging](docs/PACKAGING.md). The [identity and compatibility notes](docs/FORK.md) list the isolated paths and unchanged interfaces.
 

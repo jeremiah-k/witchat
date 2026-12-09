@@ -22,6 +22,7 @@ async fn public_files_require_opt_in() {
     h.line(&command(b"sample")).await;
     let error = h.wait_for("error").await;
     assert_eq!(error["request_id"], "file-request");
+    assert_eq!(error["reason"], "send_public_file requires --headless-public-files");
     assert_eq!(h.stop().await, ShutdownReason::Eof);
 }
 

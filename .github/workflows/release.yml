@@ -1,6 +1,6 @@
 name: release
 
-# Push a tag like litchat-v0.2.0 to build both portable binaries from that commit
+# Push a tag like litchat-v0.2.0 to build the portable binaries from that commit
 # and attach them to a DRAFT GitHub Release. Publishing the draft stays manual.
 # Run it by hand (workflow_dispatch) to rehearse: same builds, notes and sums,
 # uploaded as an artifact, no Release.
@@ -87,8 +87,74 @@ jobs:
           name: litchat-release-linux
           path: litchat-*.tar.gz
 
+  linux-armhf:
+    # Cross-build the 32-bit ARM archive for boards such as the Luckfox Pico
+    # Mini. Used headless only (--relay, --scan, --headless-mesh); no GUI is
+    # shipped for this target. Tests already ran on x86_64 in the linux job.
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: armv7-unknown-linux-gnueabihf
+      - name: Install the cross toolchain and the armhf libdbus headers
+        run: |
+          sudo dpkg --add-architecture armhf
+          sudo tee /etc/apt/sources.list.d/armhf-ports.sources > /dev/null <<'SOURCES'
+          Types: deb
+          URIs: http://ports.ubuntu.com/ubuntu-ports
+          Suites: noble noble-updates noble-security
+          Components: main
+          Architectures: armhf
+          Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
+          SOURCES
+          sudo sed -i 's/^Types: deb$/Types: deb\nArchitectures: amd64/' /etc/apt/sources.list.d/*.sources
+          sudo sed -i 's/^Types: deb-src$/Types: deb-src\nArchitectures: amd64/' /etc/apt/sources.list.d/*.sources
+          sudo sed -i 's/^deb /deb [arch=amd64] /' /etc/apt/sources.list
+          for f in /etc/apt/sources.list.d/*.list; do [ -e "$f" ] && sudo sed -i 's/^deb /deb [arch=amd64] /' "$f"; done
+          sudo apt-get update
+          sudo apt-get install -y gcc-arm-linux-gnueabihf qemu-user-static libdbus-1-dev:armhf
+      - run: cargo build --locked --release --target armv7-unknown-linux-gnueabihf -p litchat-app
+        env:
+          CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_LINKER: arm-linux-gnueabihf-gcc
+          PKG_CONFIG_ALLOW_CROSS: '1'
+          PKG_CONFIG_LIBDIR: /usr/lib/arm-linux-gnueabihf/pkgconfig
+          PKG_CONFIG_SYSROOT_DIR: /
+      - name: The binary keeps the glibc 2.39 floor
+        run: |
+          highest=$(readelf -W --dyn-syms target/armv7-unknown-linux-gnueabihf/release/litchat | grep -o 'GLIBC_[0-9.]*' | sed 's/GLIBC_//' | sort -t. -k1,1n -k2,2n -u | tail -n 1)
+          echo "highest required glibc symbol version: $highest"
+          python3 -c 'import sys; floor = sys.argv[1].split("."); found = sys.argv[2].split("."); sys.exit(0 if tuple(map(int, found)) <= tuple(map(int, floor)) else 1)' 2.39 "$highest"
+      - name: The cross-built binary starts under qemu and prints its help line
+        run: |
+          out=$(qemu-arm-static -L /usr/arm-linux-gnueabihf ./target/armv7-unknown-linux-gnueabihf/release/litchat --help)
+          IFS= read -r first <<< "$out"
+          echo "first line of --help: $first"
+          test "$first" = "LitChat desktop and headless Bitchat client"
+      - run: cargo run --locked -q -p litchat-xtask -- dist target/armv7-unknown-linux-gnueabihf/release/litchat dist/linux-armhf
+        env:
+          LITCHAT_DIST_TARGET: armv7-unknown-linux-gnueabihf
+      - run: cd dist/linux-armhf && sha256sum -c litchat.sha256 && test -s LICENSE && test -s THIRD-PARTY-NOTICES.txt
+      - name: Provenance names the armhf target
+        run: python3 -c 'import json, sys; target = json.load(open("dist/linux-armhf/litchat.json"))["target"]; print("provenance target:", target); sys.exit(0 if target == "armv7-unknown-linux-gnueabihf" else 1)'
+      - run: |
+          label=rehearsal
+          if [ "$GITHUB_EVENT_NAME" = push ] && [ "$GITHUB_REF_TYPE" = tag ]; then
+            rest="${GITHUB_REF_NAME#"$TAG_PREFIX"}"
+            if [ "$rest" != "$GITHUB_REF_NAME" ] && [ -n "$rest" ]; then
+              label="$rest"
+            fi
+          fi
+          tar -C dist/linux-armhf -czf "litchat-$label-linux-armhf.tar.gz" .
+      - uses: actions/upload-artifact@v7
+        with:
+          name: litchat-release-linux-armhf
+          path: litchat-*linux-armhf.tar.gz
+
   prepare:
-    needs: [windows, linux]
+    needs: [windows, linux, linux-armhf]
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.version.outputs.version }}
@@ -103,6 +169,9 @@ jobs:
       - uses: actions/download-artifact@v8
         with:
           name: litchat-release-linux
+      - uses: actions/download-artifact@v8
+        with:
+          name: litchat-release-linux-armhf
       - id: version
         name: Tag must match the crate version
         run: |

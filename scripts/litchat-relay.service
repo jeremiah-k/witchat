@@ -3,7 +3,6 @@
 # connections retry automatically once network connectivity comes up.
 [Unit]
 Description=LitChat mesh relay (no window)
-After=bluetooth.target
 
 [Service]
 ExecStart=%h/.local/bin/litchat --relay

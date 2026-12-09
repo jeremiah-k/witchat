@@ -13,7 +13,7 @@ function Resolve-Cargo {
 
 $cargo = Resolve-Cargo
 $cargoBin = Split-Path -Parent $cargo
-if ($env:Path -notlike "*$cargoBin*") {
+if (($env:Path -split ';') -notcontains $cargoBin) {
     $env:Path = "$cargoBin;$env:Path"
 }
 

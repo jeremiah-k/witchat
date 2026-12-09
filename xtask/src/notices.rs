@@ -806,12 +806,26 @@ fn extract_copyright_lines(sources: &[(String, String)]) -> Vec<String> {
     let mut seen: BTreeSet<String> = BTreeSet::new();
     let mut result: Vec<String> = Vec::new();
     for (_rel, content) in sources {
-        for line in content.lines() {
-            if is_concrete_copyright_line(line) {
-                let cleaned = clean_copyright_line(line);
-                if !cleaned.is_empty() && seen.insert(cleaned.clone()) {
-                    result.push(cleaned);
+        let mut lines = content.lines().peekable();
+        while let Some(line) = lines.next() {
+            if !is_concrete_copyright_line(line) {
+                continue;
+            }
+            let mut notice = clean_copyright_line(line);
+            if notice.to_ascii_lowercase().starts_with("copyrights in ") {
+                // Project-wide notices can be wrapped across physical lines.
+                while let Some(next) = lines.peek() {
+                    let continuation = clean_copyright_line(next);
+                    if continuation.is_empty() || is_concrete_copyright_line(next) {
+                        break;
+                    }
+                    notice.push(' ');
+                    notice.push_str(&continuation);
+                    lines.next();
                 }
+            }
+            if seen.insert(notice.clone()) {
+                result.push(notice);
             }
         }
     }
@@ -1492,6 +1506,17 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
         let text = render(&meta, "litchat-app").unwrap();
         assert!(text.contains(notice_body.trim_end()), "NOTICE file not included verbatim:\n{text}");
         assert!(text.contains("Copyright 2024 Noticer Foundation"), "NOTICE copyright missing:\n{text}");
+    }
+
+    #[test]
+    fn preserves_wrapped_project_copyright_notices() {
+        let file = "Copyrights in the Rand project are retained by their contributors. No\n\
+                    copyright assignment is required to contribute to the Rand project.\n\
+                    \nFor full authorship information, see the version control history.";
+        assert_eq!(
+            extract_copyright_lines(&[("COPYRIGHT".to_string(), file.to_string())]),
+            ["Copyrights in the Rand project are retained by their contributors. No copyright assignment is required to contribute to the Rand project."]
+        );
     }
 
     #[test]

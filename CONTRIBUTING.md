@@ -35,7 +35,7 @@ CI runs the same on Windows and Linux; Bluetooth code differs per OS, so a PR is
 
 - **The official iOS/macOS source (Unlicense) is the wire reference.** When you match a behavior, name the iOS type or constant in a comment or test, so it can be re-checked when upstream changes.
 - **No code from `bitchat-android`.** It is GPL-3.0.
-- **Permissive dependencies only** (MIT, BSD, Apache-2.0, ISC, Zlib and the like). `cargo run -p litchat-xtask -- dist <binary> <dir>` refuses to package anything else; run it after adding a crate.
+- **Permissive dependencies only** (MIT, BSD, Apache-2.0, ISC, Zlib and the like). `cargo run --locked -p litchat-xtask -- dist <binary> <dir>` refuses to package anything else; run it after adding a crate.
 - **Privacy fails closed.** No keys, tokens or private message text in logs. With Tor on, nothing connects directly. Notifications never show message text. Unsent private messages touch disk only sealed.
 - **Windows and Linux ship together** for everything outside the radio and OS integrations.
 - **Tests come with the change.** Protocol and routing are tested with two or three in-memory routers; `crates/litchat-core/src/private_chat/tests.rs` shows the pattern.

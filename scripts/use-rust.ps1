@@ -10,9 +10,10 @@
     if (-not (Test-Path $cargo)) {
         throw "cargo.exe not found at $cargo. Install rustup from https://rustup.rs then open a new terminal."
     }
-    if ($env:Path -notlike "*$bin*") {
+    if (($env:Path -split ';') -notcontains $bin) {
         $env:Path = "$bin;$env:Path"
     }
     Write-Host "cargo: $((Get-Command cargo -ErrorAction Stop).Source)"
-    & cargo --version
+    & $cargo --version
+    if ($LASTEXITCODE -ne 0) { throw "cargo --version failed (exit $LASTEXITCODE)" }
 }

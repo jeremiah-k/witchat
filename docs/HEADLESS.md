@@ -152,9 +152,11 @@ acquisition address alone — for that delivery.
 ### Public files
 
 Start LitChat with both `--headless-mesh` and `--headless-public-files` to
-enable the `send_public_file` command and the `file` event. Files are
-broadcast on the public BLE mesh. The native file packet carries a filename,
-MIME type, and bytes. Its bytes use standard padded base64 on stdin/stdout.
+enable the `send_public_file` command and the `file` event. Without
+`--headless-public-files`, a `send_public_file` request gets an `error`
+naming `--headless-public-files`. Files are broadcast on the public BLE
+mesh. The native file packet carries a filename, MIME type, and bytes. Its
+bytes use standard padded base64 on stdin/stdout.
 
 ```json
 {"v":1,"type":"send_public_file","request_id":"file-1","filename":"note.bin","mime_type":"application/octet-stream","data_b64":"aGVsbG8="}

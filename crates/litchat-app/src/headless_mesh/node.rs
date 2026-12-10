@@ -422,6 +422,9 @@ impl<S: HeadlessRadio> Node<S> {
         match value.get("type").and_then(Value::as_str).unwrap_or("") {
             "send_public" => self.send_public(request_id, &value),
             "send_public_file" if self.public_files => self.send_public_file(request_id, &value),
+            "send_public_file" => {
+                self.error(request_id.as_deref(), "send_public_file requires --headless-public-files")
+            }
             "radio_state" => self.radio_state(),
             "shutdown" => self.shutdown = Some(ShutdownReason::Requested),
             other => self.error(request_id.as_deref(), &format!("unknown type {other:?}")),

@@ -192,8 +192,10 @@ traffic, eligible fragments, and, only with `--headless-public-files`, signed
 broadcast files within the frame ceiling. Private handshakes, directed text,
 voice, prekey bundles, courier envelopes, board posts, group messages, Nostr
 carriers, pings, pongs, and `AnnounceV2` are discarded before dispatch. Public
-sync requests and answers are limited to public message, announce, leave,
-fragment, and (when enabled) file bits; board, group, and prekey data stay out.
+sync requests and answers are limited to the public message, announce, and
+fragment bits; with `--headless-public-files` a file travels and is repaired
+only as fragment pieces, and leave, board, group, prekey, and file-transfer
+sync bits are refused or ignored.
 Announces in this mode advertise no private capabilities and trigger no prekey,
 vouch, group, board, or courier work.
 

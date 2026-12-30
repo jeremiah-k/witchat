@@ -10,19 +10,23 @@ The node identity is dedicated: files live in the `headless` profile folder
 under the platform data directory (`~/.local/share/witchat/headless` on Linux,
 `%APPDATA%\witchat\witchat\data\headless` on Windows; see `hello.identity` for
 the actual path), never the user's chat identity. Console logs go to stderr and
-the daily rotating file log under `headless/logs`; **stdout carries protocol
-lines only**.
+the daily rotating file log under `~/.local/share/witchat/headless/logs` on
+Linux and `%LOCALAPPDATA%\witchat\witchat\data\headless\logs` on Windows;
+**stdout carries protocol lines only**.
 
 The node claims the shared per-user Bluetooth lock under mode `headless`. Stop
 other Witchat modes for that account before starting it. If the lock is held
 or unavailable, the node writes one startup `error` line and exits
 unsuccessfully before opening Bluetooth.
 
-On Linux the optional passphrase gate runs before the node starts. An existing
-identity protected by Secret Service still needs its original keyring; a
-passphrase file cannot unlock it. For a passphrase-protected or new profile,
-stdin is the protocol pipe, so use `--passphrase-file` (or a systemd credential)
-rather than the terminal prompt; there is no prompt fallback in headless mode.
+On Linux the optional passphrase gate runs before the node starts. When a
+session Secret Service keyring is available, the gate bypasses the passphrase
+and ignores `--passphrase-file` (and `--passphrase`); an identity sealed with a
+passphrase cannot be unlocked while that keyring is available. An existing
+Secret Service-protected identity needs its keyring unlocked. For a
+passphrase-protected or new profile without an available keyring, stdin is the
+protocol pipe, so use `--passphrase-file` (or a systemd credential); there is no
+terminal prompt fallback in headless mode.
 
 Protocol version: `1`. Every line, in both directions, is one JSON object with a
 `"v"` field. Unknown `type`, missing or wrong `v`, malformed JSON, invalid
@@ -142,8 +146,9 @@ Malformed `send_public` commands (missing or non-string `request_id` or `text`)
 or a `send_public_file` without a string `request_id` produce an `error` event,
 not a `send_result`; other invalid file fields use `invalid`. Refusals that
 build no packet use the states above. Every result carries `request_id`, `state`, `key` (from `queued` on; null for
-refusals that never built a packet), `frames`, `missed_frames` (both null until
-a terminal outcome exists), and `detail` on states other than `queued`. Only a
+refusals that never built a packet), `frames`, and `missed_frames` (both null
+until a terminal outcome exists). `detail` is present on every state except
+`sent`, which omits the key; `queued` carries `"detail": null`. Only a
 `sent` send is remembered for public sync; failed or uncertain sends stay out of
 the sync cache, leaving the next decision to the caller. Public broadcast has no
 reassembly acknowledgment. Do not automatically resubmit `partial` or

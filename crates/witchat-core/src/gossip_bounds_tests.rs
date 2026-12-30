@@ -50,7 +50,9 @@ fn stale_group_messages_bundles_and_fragments_are_not_kept() {
     assert_eq!((gossip.group_messages.len(), gossip.bundles.len(), gossip.fragments.len()), (0, 0, 0));
     gossip.seen(&typed(MessageType::GroupMessage, vec![1], now), now);
     gossip.seen(&bundle(1, 1, now), now);
-    gossip.seen(&typed(MessageType::Fragment, vec![2; 16], now), now);
+    let fresh_piece =
+        Fragment { id: [2; 8], index: 0, total: 1, original_type: MessageType::Message as u8, data: vec![2; 3] };
+    gossip.seen(&typed(MessageType::Fragment, fresh_piece.encode(), now), now);
     assert_eq!((gossip.group_messages.len(), gossip.bundles.len(), gossip.fragments.len()), (1, 1, 1));
 }
 
@@ -60,9 +62,8 @@ fn stale_group_messages_bundles_and_fragments_are_not_kept() {
 fn only_fragments_of_gossip_served_types_are_kept() {
     let now = now_millis();
     let piece = |carried: u8| {
-        let mut payload = vec![7; 16];
-        payload[12] = carried;
-        typed(MessageType::Fragment, payload, now)
+        let fragment = Fragment { id: [7; 8], index: 0, total: 1, original_type: carried, data: vec![1] };
+        typed(MessageType::Fragment, fragment.encode(), now)
     };
     let mut gossip = Gossip::default();
     for carried in [0x03, 0x11, 0x21, 0x29, 0x2C, 0xEE] {

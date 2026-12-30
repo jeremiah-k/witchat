@@ -1,0 +1,163 @@
+use super::*;
+use witchat_crypto::{sign_packet, Identity};
+use witchat_protocol::request_sync::PUBLIC_MESSAGES;
+use witchat_protocol::{FilePacket, MessageType, RequestSync};
+
+fn signed_public(router: &MeshRouter, content: &str, timestamp_ms: u64) -> Packet {
+    let mut packet = Packet::new(MessageType::Message as u8, router.identity.sender_id(), content.as_bytes().to_vec());
+    packet.ttl = DEFAULT_TTL;
+    packet.timestamp = timestamp_ms;
+    assert!(sign_packet(&mut packet, router.identity.signing_key()));
+    packet
+}
+
+fn signed_request(router: &MeshRouter, peer: &MeshRouter, types: u64) -> Packet {
+    let ask = RequestSync { types: Some(types), ..RequestSync::empty_ask() };
+    let mut packet = Packet::new(MessageType::RequestSync as u8, router.identity.sender_id(), ask.encode())
+        .with_recipient(peer.identity.peer_id().routing_bytes().unwrap());
+    packet.ttl = 0;
+    assert!(sign_packet(&mut packet, router.identity.signing_key()));
+    packet
+}
+
+fn gif() -> FilePacket {
+    FilePacket {
+        name: Some("cat.gif".into()),
+        mime: Some("image/gif".into()),
+        content: b"GIF89a-not-really-a-cat".to_vec(),
+    }
+}
+
+#[test]
+fn a_public_router_announces_without_private_capabilities_or_asks() {
+    let alice = MeshRouter::new_public(Identity::generate("alice"));
+    let mut bob = MeshRouter::new_public(Identity::generate("bob"));
+    let announce = alice.build_announce().unwrap();
+    let decoded = Announcement::decode(&announce.payload).unwrap();
+    assert!(decoded.capabilities.is_none(), "public-only does not advertise private capabilities");
+    assert!(decoded.bridge_geohash.is_none(), "public-only does not advertise a bridge");
+
+    let ingest = bob.ingest_packet(announce);
+    let asks: Vec<&Packet> = ingest.outbox.iter().filter(|p| p.type_id == MessageType::RequestSync as u8).collect();
+    assert!(!asks.is_empty(), "a direct public peer is still asked to sync");
+    for ask in asks {
+        let sync = RequestSync::decode(&ask.payload).unwrap();
+        let allowed = PUBLIC_MESSAGES | (1 << witchat_protocol::request_sync::sync_bit(MessageType::Fragment).unwrap());
+        assert_eq!(sync.types.map(|types| types & !allowed), Some(0), "only public message/fragment bits");
+    }
+    for packet in &ingest.outbox {
+        let requested = RequestSync::decode(&packet.payload).and_then(|sync| sync.types);
+        if let Some(types) = requested {
+            let prekey = 1 << witchat_protocol::request_sync::sync_bit(MessageType::PrekeyBundle).unwrap();
+            assert_eq!(types & prekey, 0, "no prekey ask in public-only mode");
+        }
+    }
+}
+
+#[test]
+fn public_only_rejects_every_private_or_unsupported_type_before_state() {
+    let alice = MeshRouter::new(Identity::generate("alice"));
+    let mut bob = MeshRouter::new_public(Identity::generate("bob"));
+    bob.ingest_packet(alice.build_announce().unwrap());
+    let before = (bob.sync_stats().held_messages, bob.sync_stats().held_bundles);
+    let rejected = [
+        MessageType::NoiseHandshake,
+        MessageType::NoiseEncrypted,
+        MessageType::VoiceFrame,
+        MessageType::PrekeyBundle,
+        MessageType::CourierEnvelope,
+        MessageType::BoardPost,
+        MessageType::GroupMessage,
+        MessageType::NostrCarrier,
+        MessageType::Ping,
+        MessageType::Pong,
+        MessageType::AnnounceV2,
+        MessageType::RequestSync,
+    ];
+    for ty in rejected {
+        let mut packet = Packet::new(ty as u8, alice.identity.sender_id(), vec![1; 16]);
+        packet.ttl = DEFAULT_TTL;
+        if ty == MessageType::RequestSync {
+            packet.ttl = 1; // a real request with nonzero TTL is refused by the gate
+        }
+        if ty == MessageType::NoiseEncrypted {
+            packet.recipient_id = Some(bob.identity.peer_id().routing_bytes().unwrap());
+        }
+        let ingest = bob.ingest_packet(packet);
+        assert!(ingest.events.is_empty(), "{ty:?}: event");
+        assert!(ingest.relay.is_none(), "{ty:?}: relay");
+        assert!(ingest.outbox.is_empty(), "{ty:?}: outbox");
+    }
+    assert_eq!(bob.sync_stats().held_messages, before.0);
+    assert_eq!(bob.sync_stats().held_bundles, before.1);
+}
+
+#[test]
+fn public_messages_carry_live_and_gossip_provenance() {
+    let alice = MeshRouter::new_public(Identity::generate("alice"));
+    let mut bob = MeshRouter::new_public(Identity::generate("bob"));
+    bob.ingest_packet(alice.build_announce().unwrap());
+    let live = signed_public(&alice, "hello", witchat_protocol::packet::now_millis());
+    let ingest = bob.ingest_packet(live);
+    assert!(matches!(ingest.public_message, Some(PublicMessageEvidence { gossip: false, ttl: 7 })));
+    assert!(ingest.events.iter().any(|e| matches!(e, MeshEvent::PublicMessage(l) if l.content == "hello")));
+
+    assert!(bob.build_request_sync(&alice.local_peer_id()).is_some());
+    let mut replay = signed_public(&alice, "old hello", witchat_protocol::packet::now_millis() - 10_000);
+    replay.ttl = 0;
+    replay.is_rsr = true;
+    let ingest = bob.ingest_packet(replay);
+    assert!(matches!(ingest.public_message, Some(PublicMessageEvidence { gossip: true, ttl: 0 })));
+}
+
+#[test]
+fn public_files_are_opt_in_and_retry_after_a_late_announce() {
+    let alice = MeshRouter::new_public(Identity::generate("alice"));
+    let packet = alice.build_public_file(&gif()).unwrap();
+    let mut no_files = MeshRouter::new_public(Identity::generate("bob"));
+    no_files.ingest_packet(alice.build_announce().unwrap());
+    let ingest = no_files.ingest_packet(packet.clone());
+    assert!(ingest.events.is_empty() && ingest.relay.is_none(), "file mode is off");
+
+    let mut bob = MeshRouter::new_public_with_files(Identity::generate("carol"));
+    let early = bob.ingest_packet(packet.clone());
+    assert!(early.events.is_empty() && early.relay.is_none(), "unknown sender is not relayed");
+    bob.ingest_packet(alice.build_announce().unwrap());
+    let ingest = bob.ingest_packet(packet);
+    let file = ingest.events.iter().find_map(|e| match e {
+        MeshEvent::FileReceived(file) => Some(file),
+        _ => None,
+    });
+    let file = file.expect("retry after announce is admissible");
+    assert_eq!(file.mime, "image/gif");
+    assert!(ingest.public_file.is_some());
+    assert!(ingest.relay.is_some());
+}
+
+#[test]
+fn a_public_file_over_the_api_limit_is_refused_before_relay() {
+    let alice = MeshRouter::new_public_with_files(Identity::generate("alice"));
+    let mut bob = MeshRouter::new_public_with_files(Identity::generate("bob"));
+    bob.ingest_packet(alice.build_announce().unwrap());
+    let mut huge = gif();
+    huge.content = vec![b'G', b'I', b'F', b'8', b'9', b'a'];
+    huge.content.resize(crate::files::PUBLIC_FILE_MAX_BYTES + 1, 0);
+    let packet = alice.build_public_file(&huge).unwrap();
+    let ingest = bob.ingest_packet(packet);
+    assert!(ingest.events.is_empty(), "over the API ceiling");
+    assert!(ingest.relay.is_none(), "rejected files are not relayed");
+}
+
+#[test]
+fn a_public_sync_request_with_private_type_bits_is_refused() {
+    let alice = MeshRouter::new(Identity::generate("alice"));
+    let mut bob = MeshRouter::new_public(Identity::generate("bob"));
+    bob.ingest_packet(alice.build_announce().unwrap());
+    let private_bits = 1 << witchat_protocol::request_sync::sync_bit(MessageType::GroupMessage).unwrap();
+    let request = signed_request(&alice, &bob, PUBLIC_MESSAGES | private_bits);
+    let ingest = bob.ingest_packet(request);
+    assert!(ingest.outbox.is_empty(), "outside public selector is dropped");
+    let public_request = signed_request(&alice, &bob, PUBLIC_MESSAGES);
+    let ingest = bob.ingest_packet(public_request);
+    assert!(ingest.outbox.iter().any(|p| p.type_id == MessageType::Announce as u8), "public request still answers");
+}

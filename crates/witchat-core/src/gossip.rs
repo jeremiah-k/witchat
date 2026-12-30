@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use witchat_crypto::{sign_packet, verify_packet_with};
 use witchat_protocol::gcs::{self, Membership};
 use witchat_protocol::request_sync::{sync_bit, PUBLIC_MESSAGES};
-use witchat_protocol::{MessageType, Packet, PeerId, PrekeyBundle, RequestSync};
+use witchat_protocol::{Fragment, MessageType, Packet, PeerId, PrekeyBundle, RequestSync};
 
 /// iOS `syncSeenCapacity`.
 const MESSAGE_CAP: usize = 1000;
@@ -29,7 +29,7 @@ const MAX_AGE_MS: u64 = 900_000;
 /// iOS `stalePeerTimeoutSeconds`: older announces are not offered.
 const ANNOUNCE_FRESH_MS: u64 = 60_000;
 /// iOS `bleMaxTimestampSkewMs`-style bound on future-dated packets.
-const MAX_FUTURE_MS: u64 = 120_000;
+pub const MAX_FUTURE_MS: u64 = 120_000;
 const GCS_MAX_BYTES: usize = 400;
 const GCS_FPR: f64 = 0.01;
 const ASK_EVERY: Duration = Duration::from_secs(15);
@@ -42,6 +42,9 @@ const BUNDLE_MAX_AGE_MS: u64 = 24 * 60 * 60 * 1000;
 const ASK_BUNDLES_EVERY: Duration = Duration::from_secs(60);
 /// iOS `fragmentCapacity`, `maxFragmentBytes`, `fragmentSyncIntervalSeconds`.
 const FRAGMENT_CAP: usize = 600;
+/// Cap on fragment packets in one sync reply, so a repair burst cannot
+/// exceed a bounded outbound queue and drop its own tail.
+const FRAGMENTS_PER_ANSWER: usize = 32;
 const FRAGMENT_BYTES: usize = 1024 * 1024;
 const ASK_FRAGMENTS_EVERY: Duration = Duration::from_secs(30);
 /// iOS BLE cleanup: a broadcast reassembly quiet this long is asked for
@@ -99,6 +102,14 @@ impl Gossip {
         packet.recipient_id.is_none_or(|r| r == [0xff; 8])
     }
 
+    /// Metadata every receiver can assemble. The requester's assembler
+    /// refuses undecodable or out-of-range pieces, so a reply that spent its
+    /// cap on them would never advance the requester's filter and repair
+    /// would stall on the same pieces forever.
+    fn usable_fragment(packet: &Packet) -> bool {
+        Fragment::decode(&packet.payload).is_some_and(|fragment| fragment.total > 0 && fragment.index < fragment.total)
+    }
+
     pub(crate) fn seen(&mut self, packet: &Packet, now_ms: u64) {
         if !Self::broadcast(packet) {
             return;
@@ -133,7 +144,9 @@ impl Gossip {
             // iOS (upstream #2440): only a piece of a type sync serves, read
             // from the fragment header, so we never offer one a phone drops.
             Some(MessageType::Fragment)
-                if Self::fresh(packet, now_ms, MAX_AGE_MS) && crate::sync_asks::carries_served_type(packet) =>
+                if Self::fresh(packet, now_ms, MAX_AGE_MS)
+                    && crate::sync_asks::carries_served_type(packet)
+                    && Self::usable_fragment(packet) =>
             {
                 self.fragments.insert(clean(packet));
             }
@@ -229,6 +242,17 @@ impl Gossip {
         request(&self.candidates(now_ms), core_types(), true)
     }
 
+    /// Public-only ask: no group-message bit and no group candidates.
+    pub(crate) fn ask_public(&mut self, now_ms: u64) -> RequestSync {
+        self.prune(now_ms);
+        let candidates: Vec<&Packet> = self
+            .candidates(now_ms)
+            .into_iter()
+            .filter(|packet| MessageType::from_u8(packet.type_id) != Some(MessageType::GroupMessage))
+            .collect();
+        request(&candidates, PUBLIC_MESSAGES, true)
+    }
+
     /// The prekey-bundle round: what we hold, no time cursor.
     pub(crate) fn ask_bundles(&mut self, now_ms: u64) -> RequestSync {
         self.prune(now_ms);
@@ -287,9 +311,14 @@ impl Gossip {
                 Some(ids) => p.payload.get(..8).is_some_and(|stream| ids.iter().any(|id| id[..] == *stream)),
                 None => req.since.is_none_or(|s| p.timestamp >= s),
             };
-            out.extend(
-                self.fragments.iter().filter(|(id, p)| wanted(p) && !have.might_contain(id)).map(|(_, p)| p.clone()),
-            );
+            let mut held: Vec<&Packet> = self
+                .fragments
+                .iter()
+                .map(|(_, p)| p)
+                .filter(|p| wanted(p) && Self::usable_fragment(p) && !have.might_contain(&gcs::packet_id(p)))
+                .collect();
+            held.sort_by_key(|p| (std::cmp::Reverse(p.timestamp), gcs::packet_id(p)));
+            out.extend(held.into_iter().take(FRAGMENTS_PER_ANSWER).cloned());
         }
         for packet in &mut out {
             packet.ttl = 0;

@@ -37,6 +37,8 @@ pub fn frames_for_link(packet: &Packet, link_limit: Option<usize>) -> Vec<Vec<u8
 
 pub struct MeshRouter {
     pub identity: Identity,
+    pub(crate) public_only: bool,
+    pub(crate) public_files: bool,
     pub peers: PeerTable,
     pub sessions: SessionTable,
     pub(crate) assembler: FragmentAssembler,
@@ -66,6 +68,8 @@ impl MeshRouter {
     pub fn new(identity: Identity) -> Self {
         Self {
             identity,
+            public_only: false,
+            public_files: false,
             peers: PeerTable::default(),
             sessions: SessionTable::default(),
             assembler: FragmentAssembler::new(),
@@ -88,6 +92,17 @@ impl MeshRouter {
         }
     }
 
+    /// Public mesh participant. Private control and content never reach its
+    /// router, and it advertises no private capabilities.
+    pub fn new_public(identity: Identity) -> Self {
+        Self { public_only: true, ..Self::new(identity) }
+    }
+
+    /// Public mesh participant that also accepts opt-in broadcast files.
+    pub fn new_public_with_files(identity: Identity) -> Self {
+        Self { public_only: true, public_files: true, ..Self::new(identity) }
+    }
+
     pub fn local_peer_id(&self) -> PeerId {
         self.identity.peer_id()
     }
@@ -98,8 +113,10 @@ impl MeshRouter {
             self.identity.noise_public().to_vec(),
             self.identity.signing_public().to_vec(),
         );
-        announcement.capabilities = Some(self.local_capabilities());
-        announcement.bridge_geohash = self.carrier.bridge.clone();
+        announcement.capabilities = (!self.public_only).then(|| self.local_capabilities());
+        if !self.public_only {
+            announcement.bridge_geohash = self.carrier.bridge.clone();
+        }
         let neighbors = self.diag.neighbors(std::time::Instant::now());
         announcement.direct_neighbors = (!neighbors.is_empty()).then_some(neighbors);
         let payload = announcement.encode()?;
@@ -110,12 +127,17 @@ impl MeshRouter {
     }
 
     pub fn build_public_message(&self, content: &str) -> Option<Packet> {
+        self.build_public_message_at(content, witchat_protocol::packet::now_millis())
+    }
+
+    pub fn build_public_message_at(&self, content: &str, timestamp_ms: u64) -> Option<Packet> {
         // Official iOS/Android put the UTF-8 body in the packet payload
         // (`BLEService.sendMessage` / `BluetoothMeshService`). The older
         // `BitchatMessage.toBinaryPayload()` envelope is not on the wire.
         let mut packet =
             Packet::new(MessageType::Message as u8, self.identity.sender_id(), content.as_bytes().to_vec());
         packet.ttl = DEFAULT_TTL;
+        packet.timestamp = timestamp_ms;
         sign_packet(&mut packet, self.identity.signing_key());
         Some(packet)
     }
@@ -155,6 +177,9 @@ impl MeshRouter {
             return None;
         }
         let packet = Packet::decode(raw)?;
+        if self.public_only && !crate::gossip::Gossip::broadcast(&packet) {
+            return None;
+        }
         if packet.is_rsr || packet.ttl < DEFAULT_TTL {
             return None;
         }
@@ -168,8 +193,36 @@ impl MeshRouter {
         self.ingest_packet_via(packet, None)
     }
 
+    pub(crate) fn allows_public_packet(&self, packet: &Packet) -> bool {
+        let broadcast = crate::gossip::Gossip::broadcast(packet);
+        let public_type = |ty| {
+            matches!(MessageType::from_u8(ty), Some(MessageType::Message | MessageType::Announce | MessageType::Leave))
+                || (self.public_files && ty == MessageType::FileTransfer as u8)
+        };
+        if packet.type_id == MessageType::RequestSync as u8 {
+            return broadcast || self.is_for_us(packet);
+        }
+        if packet.type_id == MessageType::Fragment as u8 {
+            return packet.payload.get(12).is_some_and(|ty| {
+                if *ty == MessageType::RequestSync as u8 {
+                    broadcast || self.is_for_us(packet)
+                } else {
+                    broadcast && public_type(*ty)
+                }
+            });
+        }
+        broadcast
+            && public_type(packet.type_id)
+            && (packet.type_id != MessageType::FileTransfer as u8
+                || packet.payload.len() <= crate::files::PUBLIC_FILE_MAX_FRAME_BYTES)
+    }
+
     fn ingest_packet_via(&mut self, packet: Packet, neighbor: Option<&PeerId>) -> Ingest {
         let mut out = Ingest::default();
+        if self.public_only && !self.allows_public_packet(&packet) {
+            self.drop_packet("outside public mesh scope");
+            return out;
+        }
         let type_name = MessageType::from_u8(packet.type_id).map(|t| t.as_str()).unwrap_or("unknown");
         tracing::debug!(
             ty = type_name,
@@ -184,7 +237,20 @@ impl MeshRouter {
         if !self.sync_reply_accepted(&packet, neighbor) || !self.clock_accepted(&packet) {
             return out;
         }
-        if !self.mark_seen(&packet, &mut out.duplicate) {
+        // A public file is not a dedup fact until its sender and contents are
+        // verified; a later announce can make a retry admissible. Fragments
+        // are deduplicated by the assembler and gossip ring instead.
+        let file_key =
+            (self.public_only && packet.type_id == MessageType::FileTransfer as u8).then(|| Self::dedup_key(&packet));
+        if let Some(key) = &file_key {
+            if self.seen.contains(key) {
+                out.duplicate = Some(key.clone());
+                self.drop_packet("duplicate");
+                return out;
+            }
+        }
+        let skip_seen = self.public_only && matches!(MessageType::from_u8(packet.type_id), Some(MessageType::Fragment));
+        if file_key.is_none() && !skip_seen && !self.mark_seen(&packet, &mut out.duplicate) {
             tracing::trace!(ty = type_name, "drop: duplicate");
             self.drop_packet("duplicate");
             return out;
@@ -214,7 +280,7 @@ impl MeshRouter {
                         self.drop_packet("fragment not allowed");
                         return out;
                     }
-                    if !request_sync {
+                    if !request_sync && !(self.public_only && frag.original_type == MessageType::FileTransfer as u8) {
                         self.remember_public(&packet);
                     }
                     // Sync hands our own pieces back; keep them for gossip,
@@ -256,6 +322,11 @@ impl MeshRouter {
         self.count_received(type_name);
         let sender_hex = sender.hex.clone();
         self.dispatch(sender, packet, &mut out);
+        if out.public_file.is_some() {
+            if let Some(key) = file_key {
+                self.mark_key_seen(key);
+            }
+        }
         if out.relay.is_some() {
             self.stats.relayed += 1;
             *self.stats.relayed_by_type.entry(type_name).or_default() += 1;
@@ -295,7 +366,9 @@ impl MeshRouter {
                     if new || renamed {
                         out.events.push(MeshEvent::PeerKnown(sender.clone(), nick));
                     }
-                    self.drain_prekey_bundle(&sender);
+                    if !self.public_only {
+                        self.drain_prekey_bundle(&sender);
+                    }
                 }
                 None => {
                     tracing::debug!(sender = %sender.hex, "drop: replayed announce TLV decode failed");
@@ -324,15 +397,23 @@ impl MeshRouter {
                     self.remember_public(&packet);
                     let direct = trust.direct;
                     let peer = self.peers.upsert_announce(sender.clone(), ann, trust);
-                    self.drain_prekey_bundle(&sender);
-                    self.attempt_vouch(&sender, out);
+                    if !self.public_only {
+                        self.drain_prekey_bundle(&sender);
+                        self.attempt_vouch(&sender, out);
+                    }
                     if direct {
                         out.outbox.extend(self.maybe_request_sync(&sender));
-                        out.outbox.extend(self.maybe_request_prekey_sync(&sender));
+                        if !self.public_only {
+                            out.outbox.extend(self.maybe_request_prekey_sync(&sender));
+                        }
                         out.outbox.extend(self.maybe_request_fragment_sync(&sender));
-                        out.outbox.extend(self.maybe_request_board_sync(&sender));
+                        if !self.public_only {
+                            out.outbox.extend(self.maybe_request_board_sync(&sender));
+                        }
                     }
-                    self.courier_encounter(&sender, out);
+                    if !self.public_only {
+                        self.courier_encounter(&sender, out);
+                    }
                     out.events.push(MeshEvent::PeerDiscovered(peer.id, peer.nickname));
                 } else {
                     tracing::debug!(
@@ -414,6 +495,30 @@ impl MeshRouter {
         }
         true
     }
+
+    fn mark_key_seen(&mut self, key: String) {
+        if self.seen.insert(key.clone()) {
+            self.seen_order.push_back(key);
+            if self.seen_order.len() > DEDUP_CAP {
+                if let Some(old) = self.seen_order.pop_front() {
+                    self.seen.remove(&old);
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PublicMessageEvidence {
+    pub gossip: bool,
+    pub ttl: u8,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PublicFileEvidence {
+    pub gossip: bool,
+    pub ttl: u8,
+    pub payload_digest: [u8; 32],
 }
 
 #[derive(Default)]
@@ -426,6 +531,11 @@ pub struct Ingest {
     pub duplicate: Option<String>,
     /// Group packets for the app to gift-wrap and publish over Nostr.
     pub nostr: Vec<crate::group::NostrSend>,
+    /// Provenance of the public message event, when a public-only router
+    /// admitted one.
+    pub public_message: Option<PublicMessageEvidence>,
+    /// Provenance and signed payload digest of an admitted public file.
+    pub public_file: Option<PublicFileEvidence>,
 }
 
 fn hex_id(bytes: &[u8]) -> String {
@@ -451,3 +561,7 @@ mod liveness_tests;
 #[cfg(test)]
 #[path = "router_bounds_tests.rs"]
 mod bounds_tests;
+
+#[cfg(test)]
+#[path = "public_mesh_tests.rs"]
+mod public_mesh_tests;

@@ -40,6 +40,9 @@ impl MeshRouter {
         };
         tracing::debug!(sender = %sender.hex, chars = content.len(), "public message");
         self.remember_public(packet);
+        if self.public_only {
+            out.public_message = Some(crate::router::PublicMessageEvidence { gossip: packet.is_rsr, ttl: packet.ttl });
+        }
         out.events.push(MeshEvent::PublicMessage(ChatLine {
             id: format!("{}-{}", sender.hex, packet.timestamp),
             from,

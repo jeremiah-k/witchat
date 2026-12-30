@@ -6,6 +6,9 @@ use super::*;
 impl MeshRouter {
     /// Keep a public message or our own announce for gossip sync.
     pub fn remember_public(&mut self, packet: &Packet) {
+        if self.public_only && !self.allows_public_packet(packet) {
+            return;
+        }
         self.gossip.seen(packet, witchat_protocol::packet::now_millis());
     }
 
@@ -25,7 +28,8 @@ impl MeshRouter {
     }
 
     pub fn build_request_sync(&mut self, peer: &PeerId) -> Option<Packet> {
-        let ask = self.gossip.ask(witchat_protocol::packet::now_millis());
+        let now_ms = witchat_protocol::packet::now_millis();
+        let ask = if self.public_only { self.gossip.ask_public(now_ms) } else { self.gossip.ask(now_ms) };
         self.sync_packet(peer, ask)
     }
 
@@ -100,7 +104,7 @@ impl MeshRouter {
     }
 
     pub(crate) fn handle_request_sync(&mut self, sender: &PeerId, packet: &Packet, out: &mut Ingest) {
-        if packet.recipient_id.is_some() && !self.is_for_us(packet) {
+        if !crate::gossip::Gossip::broadcast(packet) && packet.recipient_id.is_some() && !self.is_for_us(packet) {
             return;
         }
         if !self.sync_request_is_genuine(sender, packet) {
@@ -110,6 +114,10 @@ impl MeshRouter {
             self.drop_packet("sync request undecodable");
             return;
         };
+        if self.public_only && req.types.is_some_and(|types| types & !(PUBLIC_MESSAGES | fragment_types()) != 0) {
+            self.drop_packet("sync selector outside public mesh scope");
+            return;
+        }
         if !self.gossip.may_answer(&sender.hex, Instant::now()) {
             self.stats.sync.rate_limited += 1;
             tracing::debug!(peer = %sender.hex, "sync: request rate-limited");
@@ -117,7 +125,10 @@ impl MeshRouter {
         }
         let now_ms = witchat_protocol::packet::now_millis();
         let mut reply = self.gossip.answer(&req, now_ms);
-        if req.wants(MessageType::BoardPost) {
+        if self.public_only {
+            reply.retain(|p| self.allows_public_packet(p));
+        }
+        if !self.public_only && req.wants(MessageType::BoardPost) {
             reply.extend(self.board_replies(&req, now_ms));
         }
         self.stats.sync.answered += 1;

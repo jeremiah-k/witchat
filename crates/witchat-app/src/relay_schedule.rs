@@ -26,7 +26,11 @@ impl RelaySchedule {
     {
         self.pending.retain(|_, task| !task.is_finished());
         if self.pending.len() >= MAX_PENDING {
-            self.pending.clear();
+            // At capacity the waiting set is reset; abort what it held so no
+            // evicted relay keeps running outside the map that `clear` drains.
+            for (_, task) in self.pending.drain() {
+                task.abort();
+            }
         }
         let task = tokio::spawn(async move {
             tokio::time::sleep(delay).await;
@@ -87,5 +91,34 @@ mod tests {
         assert_eq!(schedule.cancelled, 1);
         assert!(!schedule.cancel("b"), "already sent");
         assert_eq!(schedule.cancelled, 1);
+    }
+
+    #[tokio::test]
+    async fn clear_stops_every_waiting_relay() {
+        let sent = Arc::new(AtomicUsize::new(0));
+        let mut schedule = RelaySchedule::default();
+        schedule.schedule("a".into(), Duration::from_millis(20), counter(&sent));
+        schedule.schedule("b".into(), Duration::from_millis(20), counter(&sent));
+        assert_eq!(schedule.clear(), 2, "both were still waiting");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(sent.load(Ordering::SeqCst), 0, "cleared relays never run");
+        assert_eq!(schedule.clear(), 0, "nothing left to cancel");
+    }
+
+    #[tokio::test]
+    async fn a_capacity_reset_aborts_the_evicted_relays() {
+        let sent = Arc::new(AtomicUsize::new(0));
+        let mut schedule = RelaySchedule::default();
+        for i in 0..MAX_PENDING {
+            schedule.schedule(format!("k{i}"), Duration::from_secs(60), counter(&sent));
+        }
+        assert_eq!(schedule.pending.len(), MAX_PENDING);
+        // One more at capacity resets the waiting set; the evicted tasks must
+        // be stopped, not left to relay untracked.
+        schedule.schedule("over".into(), Duration::from_millis(20), counter(&sent));
+        assert_eq!(schedule.pending.len(), 1);
+        assert_eq!(schedule.clear(), 1, "only the surviving relay is still reachable");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(sent.load(Ordering::SeqCst), 0, "no relay survived untracked");
     }
 }

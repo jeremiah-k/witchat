@@ -1,0 +1,16 @@
+# systemd user unit for `witchat --relay` (docs/LINUX.md "Headless relay").
+[Unit]
+Description=witchat mesh relay (no window)
+After=bluetooth.target network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=%h/.local/bin/witchat --relay
+# No keyring and keys locked with a passphrase (docs/LINUX.md): read it
+# from a file kept off this disk, e.g. a USB stick you take away.
+#ExecStart=%h/.local/bin/witchat --relay --passphrase-file /media/usb/witchat-passphrase
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=default.target

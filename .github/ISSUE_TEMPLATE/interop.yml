@@ -1,22 +1,22 @@
 name: Phone interop problem
-description: LitChat and an official Bitchat phone do not see each other, or messages, files or receipts go missing.
+description: witchat and an official bitchat phone do not see each other, or messages, files or receipts go missing.
 labels: [interop]
 body:
   - type: markdown
     attributes:
       value: |
         Interop problems are easiest to fix with both sides' view. On the PC, copy the report from
-        **LitChat/ → debug**. The phone apps have their own debug screens (Android: settings → debug;
+        **witchat/ → debug**. The phone apps have their own debug screens (Android: settings → debug;
         iOS: tap `bitchat/`), and a screenshot of their peer list or mesh graph helps a lot.
   - type: dropdown
     id: phone
     attributes:
       label: Phone app
       options:
-        - Bitchat for Android (Google Play)
-        - Bitchat for Android (GitHub release or F-Droid)
-        - Bitchat for iPhone (App Store)
-        - Bitchat for iPhone (TestFlight or source build)
+        - bitchat for Android (Google Play)
+        - bitchat for Android (GitHub release or F-Droid)
+        - bitchat for iPhone (App Store)
+        - bitchat for iPhone (TestFlight or source build)
     validations:
       required: true
   - type: input
@@ -31,10 +31,13 @@ body:
       label: What fails
       multiple: true
       options:
-        - The phone never appears in LitChat
-        - LitChat never appears on the phone
-        - Public #mesh messages
+        - The phone never appears in witchat
+        - witchat never appears on the phone
+        - "Public #mesh messages"
         - Private messages or handshake
+        - Groups
+        - Mesh notices (📌)
+        - Live push-to-talk
         - Delivery or read receipts
         - Images, voice notes or files
         - Verification (QR)
@@ -52,7 +55,7 @@ body:
   - type: textarea
     id: diag
     attributes:
-      label: LitChat diagnostics report
+      label: witchat diagnostics report
       render: text
     validations:
       required: true

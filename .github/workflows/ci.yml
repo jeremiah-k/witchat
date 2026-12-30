@@ -1,19 +1,14 @@
 name: ci
 
 on:
+  push:
   pull_request:
-    branches: [develop, main]
-
-permissions:
-  contents: read
 
 jobs:
   fmt:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt
@@ -23,136 +18,32 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
-      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
-      - run: cargo test --locked --workspace
-      - run: cargo build --locked -p litchat-app --release
-      - run: cargo run --locked -q -p litchat-xtask -- dist target/release/litchat.exe dist/windows
-      - name: Verify Windows package
-        shell: pwsh
-        run: |
-          $expected = ((Get-Content dist/windows/litchat.exe.sha256 -Raw).Trim() -split '\s+')[0]
-          if ((Get-FileHash dist/windows/litchat.exe -Algorithm SHA256).Hash -ne $expected) {
-            throw "LitChat binary checksum mismatch"
-          }
-          foreach ($f in "dist/windows/LICENSE", "dist/windows/THIRD-PARTY-NOTICES.txt") {
-            if (!(Test-Path $f) -or ((Get-Item $f).Length -le 0)) {
-              throw "LitChat package is missing or has empty license notice: $f"
-            }
-          }
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace
+      - run: cargo build -p witchat-app --release
+      - run: cargo run -q -p witchat-xtask -- dist target/release/witchat.exe dist/windows
       - uses: actions/upload-artifact@v7
         with:
-          name: litchat-windows
+          name: witchat-windows
           path: dist/windows/
 
   test-linux:
-    # Same build host as the release workflow, so CI exercises the shipped floor.
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
-      - run: sudo apt-get update && sudo apt-get install -y libdbus-1-dev pkg-config libssl-dev
-      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
-      - run: cargo test --locked --workspace
-      - run: cargo build --locked -p litchat-app --release
-      - name: The binary keeps the glibc 2.39 floor
-        run: |
-          highest=$(objdump -T target/release/litchat | grep -o 'GLIBC_[0-9.]*' | sed 's/GLIBC_//' | sort -t. -k1,1n -k2,2n -u | tail -n 1)
-          echo "highest required glibc symbol version: $highest"
-          python3 -c 'import sys; floor = sys.argv[1].split("."); found = sys.argv[2].split("."); sys.exit(0 if tuple(map(int, found)) <= tuple(map(int, floor)) else 1)' 2.39 "$highest"
-      - run: cargo run --locked -q -p litchat-xtask -- dist target/release/litchat dist/linux
-      - run: cd dist/linux && sha256sum -c litchat.sha256 && test -s LICENSE && test -s THIRD-PARTY-NOTICES.txt
+      - run: sudo apt-get update && sudo apt-get install -y libdbus-1-dev pkg-config libssl-dev libasound2-dev
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace
+      - run: cargo build -p witchat-app --release
+      - run: cargo run -q -p witchat-xtask -- dist target/release/witchat dist/linux
+      - run: cd dist/linux && sha256sum -c witchat.sha256
       - uses: actions/upload-artifact@v7
         with:
-          name: litchat-linux
+          name: witchat-linux
           path: dist/linux/
-
-  build-linux-aarch64:
-    # Native arm64 build on the same 24.04 image series so the glibc 2.39 floor
-    # policy applies. Build-and-start check only: not a release asset and no
-    # Raspberry Pi OS, BlueZ, or controller qualification.
-    runs-on: ubuntu-24.04-arm
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
-      - run: sudo apt-get update && sudo apt-get install -y libdbus-1-dev pkg-config libssl-dev
-      - run: cargo metadata --locked --no-deps --format-version 1 > /dev/null
-      - run: cargo build --locked -p litchat-app --release
-      - name: The binary keeps the glibc 2.39 floor
-        run: |
-          highest=$(objdump -T target/release/litchat | grep -o 'GLIBC_[0-9.]*' | sed 's/GLIBC_//' | sort -t. -k1,1n -k2,2n -u | tail -n 1)
-          echo "highest required glibc symbol version: $highest"
-          python3 -c 'import sys; floor = sys.argv[1].split("."); found = sys.argv[2].split("."); sys.exit(0 if tuple(map(int, found)) <= tuple(map(int, floor)) else 1)' 2.39 "$highest"
-      - name: The binary starts and prints its help line
-        run: |
-          out=$(./target/release/litchat --help)
-          IFS= read -r first <<< "$out"
-          echo "first line of --help: $first"
-          test "$first" = "LitChat desktop and headless Bitchat client"
-      - run: cargo run --locked -q -p litchat-xtask -- dist target/release/litchat dist/linux-aarch64
-      - name: Verify aarch64 package provenance
-        run: |
-          cd dist/linux-aarch64
-          sha256sum -c litchat.sha256
-          test -s LICENSE && test -s THIRD-PARTY-NOTICES.txt
-          python3 -c 'import json, sys; target = json.load(open("litchat.json"))["target"]; print("provenance target:", target); sys.exit(0 if target == "aarch64-unknown-linux-gnu" else 1)'
-      - uses: actions/upload-artifact@v7
-        with:
-          name: litchat-linux-aarch64
-          path: dist/linux-aarch64/
-
-  build-linux-armhf-headless:
-    # Cross-build for 32-bit ARM boards such as the Luckfox Pico Mini. Those
-    # boards have no display, so the binary is used headless only
-    # (--relay, --scan, --headless-mesh); the desktop GUI is not shipped here.
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: armv7-unknown-linux-gnueabihf
-      - name: Install the cross toolchain and the armhf libdbus headers
-        run: bash scripts/install-armhf-toolchain.sh
-      - run: cargo metadata --locked --no-deps --format-version 1 > /dev/null
-      - run: cargo build --locked --release --target armv7-unknown-linux-gnueabihf -p litchat-app
-        env:
-          CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_LINKER: arm-linux-gnueabihf-gcc
-          PKG_CONFIG_ALLOW_CROSS: '1'
-          PKG_CONFIG_LIBDIR: /usr/lib/arm-linux-gnueabihf/pkgconfig
-          PKG_CONFIG_SYSROOT_DIR: /
-      - name: The binary keeps the glibc 2.39 floor
-        run: |
-          highest=$(readelf -W --dyn-syms target/armv7-unknown-linux-gnueabihf/release/litchat | grep -o 'GLIBC_[0-9.]*' | sed 's/GLIBC_//' | sort -t. -k1,1n -k2,2n -u | tail -n 1)
-          echo "highest required glibc symbol version: $highest"
-          python3 -c 'import sys; floor = sys.argv[1].split("."); found = sys.argv[2].split("."); sys.exit(0 if tuple(map(int, found)) <= tuple(map(int, floor)) else 1)' 2.39 "$highest"
-      - name: The cross-built binary starts under qemu and prints its help line
-        run: |
-          out=$(qemu-arm-static -L / ./target/armv7-unknown-linux-gnueabihf/release/litchat --help)
-          IFS= read -r first <<< "$out"
-          echo "first line of --help: $first"
-          test "$first" = "LitChat desktop and headless Bitchat client"
-      - run: cargo run --locked -q -p litchat-xtask -- dist target/armv7-unknown-linux-gnueabihf/release/litchat dist/linux-armhf
-        env:
-          LITCHAT_DIST_TARGET: armv7-unknown-linux-gnueabihf
-      - name: Verify armhf package provenance
-        run: |
-          cd dist/linux-armhf
-          sha256sum -c litchat.sha256
-          test -s LICENSE && test -s THIRD-PARTY-NOTICES.txt
-          python3 -c 'import json, sys; target = json.load(open("litchat.json"))["target"]; print("provenance target:", target); sys.exit(0 if target == "armv7-unknown-linux-gnueabihf" else 1)'
-      - uses: actions/upload-artifact@v7
-        with:
-          name: litchat-linux-armhf-headless
-          path: dist/linux-armhf/

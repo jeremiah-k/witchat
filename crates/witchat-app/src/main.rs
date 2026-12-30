@@ -21,6 +21,7 @@ mod geo_link;
 mod gossip_archive;
 mod group_file;
 mod gui_console;
+mod headless_mesh;
 mod history;
 mod identity_store;
 mod inbox;
@@ -147,6 +148,18 @@ struct Args {
     #[arg(long)]
     relay: bool,
 
+    /// Headless public-mesh node for another process to own: versioned
+    /// newline-delimited JSON on stdin/stdout, Bluetooth only, no WAN.
+    #[arg(
+        long,
+        conflicts_with_all = ["relay", "scan", "geohash", "geo_lab", "qr_lab", "diag", "ble_links", "background", "gateway", "allow_sleep"]
+    )]
+    headless_mesh: bool,
+
+    /// Enable bounded public BLE file transfers in headless mode.
+    #[arg(long, requires = "headless_mesh")]
+    headless_public_files: bool,
+
     /// With --relay: let the PC sleep as usual. By default a relay holds
     /// off idle sleep while on mains power.
     #[arg(long, requires = "relay")]
@@ -163,7 +176,7 @@ struct Args {
     passphrase: bool,
 
     /// Linux with no session keyring: read the passphrase from the first
-    /// line of this file (for a relay; keep it off the same disk).
+    /// line of this file (for a relay or headless node; keep it off the same disk).
     #[arg(long, value_name = "PATH")]
     passphrase_file: Option<std::path::PathBuf>,
 }
@@ -193,8 +206,34 @@ impl Startup {
 
 fn main() -> Result<()> {
     let args = Args::parse();
-    if args.relay {
-        app_dirs::use_profile(relay_mode::PROFILE);
+    let _headless_instance = if args.headless_mesh {
+        let instance = headless_mesh::claim_radio(instance::claim("headless"), std::io::stdout().lock())?;
+        app_dirs::use_profile(headless_mesh::PROFILE);
+        Some(instance)
+    } else {
+        if args.relay {
+            app_dirs::use_profile(relay_mode::PROFILE);
+        }
+        None
+    };
+    if args.headless_mesh {
+        unlock_keys(&args)?;
+        let verbose = social::Social::default_path()
+            .and_then(|path| social::Social::load(&path).ok())
+            .is_some_and(|social| social.verbose_logs);
+        let log_dir = logging::init_headless(verbose)?;
+        tracing::info!(
+            build = %diag::report::build_line(),
+            log_dir = %log_dir.display(),
+            mode = "headless",
+            testnet = args.testnet,
+            advertise = !args.no_advertise,
+            key_protection = key_protect::Protection::current().describe(),
+            "witchat starting"
+        );
+        let radio =
+            mesh_worker::Radio { testnet: args.testnet, advertise: !args.no_advertise, low_power: args.low_power };
+        return headless_mesh::run(radio, args.nick, args.headless_public_files);
     }
     if args.diag {
         return cli::run_diag();
@@ -269,7 +308,8 @@ fn unlock_keys(args: &Args) -> Result<()> {
     let ask = passphrase_gate::Ask { file: args.passphrase_file.clone(), prompt: args.passphrase };
     let result = passphrase_gate::start(ask, key_protect::linux_keyring_available());
     if let Err(err) = &result {
-        let windowed = !(args.relay || args.scan || std::io::IsTerminal::is_terminal(&std::io::stdin()));
+        let windowed =
+            !(args.relay || args.scan || args.headless_mesh || std::io::IsTerminal::is_terminal(&std::io::stdin()));
         if windowed {
             notice_window::show(notice_window::Level::Error, &format!("{err:#}"));
         }

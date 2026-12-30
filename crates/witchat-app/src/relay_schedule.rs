@@ -47,6 +47,19 @@ impl RelaySchedule {
         }
         waiting
     }
+
+    /// Abort every waiting relay; returns how many were still waiting.
+    pub fn clear(&mut self) -> usize {
+        let mut waiting = 0;
+        for (_, task) in self.pending.drain() {
+            if !task.is_finished() {
+                waiting += 1;
+            }
+            task.abort();
+        }
+        self.cancelled += waiting as u64;
+        waiting
+    }
 }
 
 #[cfg(test)]

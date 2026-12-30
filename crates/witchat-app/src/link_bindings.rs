@@ -93,6 +93,22 @@ impl LinkBindings {
         self.links.iter().filter_map(|(id, l)| Some((id.clone(), l.peer.clone()?))).collect()
     }
 
+    /// Reconcile the live links with an authoritative snapshot after a lagged
+    /// event stream. Existing peer bindings stay; missing rows are added
+    /// unbound with their original up time. Returns the ids added.
+    pub fn reconcile(&mut self, live: &[(String, std::time::Instant)]) -> Vec<String> {
+        let live_ids: std::collections::HashSet<&str> = live.iter().map(|(id, _)| id.as_str()).collect();
+        self.links.retain(|id, _| live_ids.contains(id.as_str()));
+        let mut added = Vec::new();
+        for (id, up_at) in live {
+            if !self.links.contains_key(id) {
+                self.links.insert(id.clone(), Link { up_at: *up_at, peer: None });
+                added.push(id.clone());
+            }
+        }
+        added
+    }
+
     /// Distinct neighbors: each bound peer once, each unbound link as one.
     pub fn degree(&self) -> usize {
         let bound: std::collections::HashSet<&str> = self.links.values().filter_map(|l| l.peer.as_deref()).collect();

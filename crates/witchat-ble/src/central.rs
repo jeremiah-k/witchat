@@ -236,6 +236,9 @@ pub struct BleCentral {
     leftovers: Mutex<LeftoverWatch>,
     scan_alive: AtomicBool,
     low_power: AtomicBool,
+    /// Last scan status announced on [`BleEvent::Radio`], for late subscribers
+    /// and recovery after a lagged event stream.
+    last_radio: std::sync::Mutex<Option<(bool, String)>>,
     /// Set by [`Self::shutdown`]: no more scanning or attaching.
     stopping: AtomicBool,
     pub(crate) events: broadcast::Sender<BleEvent>,
@@ -276,6 +279,7 @@ impl BleCentral {
             leftovers: Mutex::new(LeftoverWatch::default()),
             scan_alive: AtomicBool::new(false),
             low_power: AtomicBool::new(false),
+            last_radio: std::sync::Mutex::new(None),
             stopping: AtomicBool::new(false),
             events,
             include_testnet: false,
@@ -286,6 +290,16 @@ impl BleCentral {
 
     pub fn subscribe(&self) -> broadcast::Receiver<BleEvent> {
         self.events.subscribe()
+    }
+
+    /// Last scan status: `Some((ready, detail))`, or None before the first scan state.
+    pub fn scan_status(&self) -> Option<(bool, String)> {
+        self.last_radio.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    fn send_radio(&self, ready: bool, detail: String) {
+        *self.last_radio.lock().unwrap_or_else(|p| p.into_inner()) = Some((ready, detail.clone()));
+        let _ = self.events.send(BleEvent::Radio { ready, detail });
     }
 
     pub fn include_testnet(&mut self, yes: bool) {
@@ -374,7 +388,7 @@ impl BleCentral {
                 self.drop_all_links().await;
                 if last_ready != Some(false) {
                     last_ready = Some(false);
-                    let _ = self.events.send(BleEvent::Radio { ready: false, detail: radio_off_hint().into() });
+                    self.send_radio(false, radio_off_hint().into());
                 }
                 tokio::time::sleep(Duration::from_secs(2)).await;
                 delay = Duration::from_millis(400);
@@ -404,10 +418,7 @@ impl BleCentral {
                         last_ready = Some(true);
                         let radio = self.radio_state().await;
                         info!(?radio, "scanning for official bitchat service UUID");
-                        let _ = self.events.send(BleEvent::Radio {
-                            ready: true,
-                            detail: "BLE scan started for official service UUID".into(),
-                        });
+                        self.send_radio(true, "BLE scan started for official service UUID".into());
                     }
                 }
                 Err(err) => {
@@ -416,7 +427,7 @@ impl BleCentral {
                     self.drop_all_links().await;
                     if last_ready != Some(false) {
                         last_ready = Some(false);
-                        let _ = self.events.send(BleEvent::Radio { ready: false, detail: explain_scan_error(&err) });
+                        self.send_radio(false, explain_scan_error(&err));
                     }
                     if !is_retryable_scan_error(&err) {
                         tokio::time::sleep(Duration::from_secs(5)).await;
@@ -664,6 +675,15 @@ impl BleCentral {
 
     pub async fn connected_count(&self) -> usize {
         self.links.lock().await.len()
+    }
+
+    /// Current live links and when each came up, for reconciling a lagged
+    /// event stream. Sorted by id.
+    pub async fn link_snapshot(&self) -> Vec<(String, Instant)> {
+        let mut links: Vec<(String, Instant)> =
+            self.links.lock().await.iter().map(|(id, link)| (id.clone(), link.since)).collect();
+        links.sort_by(|a, b| a.0.cmp(&b.0));
+        links
     }
 
     /// Drop an outbound link; the scan loop may reattach after the usual

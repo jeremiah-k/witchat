@@ -128,6 +128,18 @@ fn a_public_photo_goes_in_link_sized_pieces_past_256() {
 }
 
 #[test]
+fn a_fragment_piece_travels_whole_over_a_small_link() {
+    let payload: Vec<u8> = (0..600u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8).collect();
+    let message = Packet::new(MessageType::Message as u8, [7; 8], payload);
+    let piece = split_packet(&message, Some(201)).unwrap().into_iter().next().unwrap();
+    assert_eq!(piece.type_id, MessageType::Fragment as u8);
+    let frames = frames_for_link(&piece, Some(244));
+    assert_eq!(frames.len(), 1, "a piece is never nested inside another fragment");
+    assert_eq!(Packet::decode(&frames[0]).unwrap().payload, piece.payload, "the piece goes out unchanged");
+    assert!(frames[0].len() <= 244, "the stored piece fits the link that would carry it");
+}
+
+#[test]
 fn a_directed_plain_file_keeps_the_256_piece_ceiling() {
     let frames = frames_for_link(&big(MessageType::FileTransfer), Some(524));
     assert_eq!(frames.len(), witchat_protocol::fragment::MAX_FRAGMENTS);

@@ -21,6 +21,13 @@ const RELAYED_FOR_CAP: usize = 4096;
 /// Windows' long writes to the iPhone failed with "too many prepare writes"
 /// (lab, 18 Dec 2026).
 pub fn frames_for_link(packet: &Packet, link_limit: Option<usize>) -> Vec<Vec<u8>> {
+    // A piece of an existing stream is never split again: receivers drop a
+    // fragment inside a fragment (iOS `BLEFragmentHandler`), so a piece that
+    // does not fit one write goes as a single long write. Sync replies of
+    // held pieces take this path.
+    if packet.type_id == MessageType::Fragment as u8 {
+        return packet.encode(false).into_iter().collect();
+    }
     let len = packet.encode(false).map_or(0, |b| b.len());
     let legacy_directed_file = packet.type_id == MessageType::FileTransfer as u8 && packet.recipient_id.is_some();
     let max_pieces = if legacy_directed_file {

@@ -291,8 +291,23 @@ impl Gossip {
         self.answer_for(None, req, now_ms)
     }
 
+    /// The cursor slot a capped fragment reply advances: the requester plus
+    /// the stream selection its answer is drawn from, normalized (sorted,
+    /// deduplicated ids), or `*` for the general round whose list is every
+    /// held fragment. One cursor per slot keeps two alternating selections
+    /// from spending each other's progress.
+    fn fragment_cursor_key(requester: &str, fragment_ids: &Option<Vec<[u8; 8]>>) -> String {
+        let Some(ids) = fragment_ids else { return format!("{requester}|*") };
+        let mut ids: Vec<&[u8; 8]> = ids.iter().collect();
+        ids.sort_unstable();
+        ids.dedup();
+        let joined: Vec<String> = ids.iter().map(|id| witchat_protocol::hexutil::encode(*id)).collect();
+        format!("{requester}|{}", joined.join(","))
+    }
+
     /// Like [`Self::answer`], tracking capped fragment reply progress per
-    /// requester so concurrent neighbours do not consume each other's turns.
+    /// requester and selection so concurrent neighbours and alternating
+    /// repair streams do not consume each other's turns.
     pub(crate) fn answer_for(&mut self, requester: Option<&str>, req: &RequestSync, now_ms: u64) -> Vec<Packet> {
         self.prune(now_ms);
         let have = Membership::new(req.p, req.m, &req.data);
@@ -330,7 +345,7 @@ impl Gossip {
             held.sort_by_key(|p| (std::cmp::Reverse(p.timestamp), gcs::packet_id(p)));
             let len = held.len();
             if len > 0 {
-                let cursor_key = requester.unwrap_or("").to_owned();
+                let cursor_key = Self::fragment_cursor_key(requester.unwrap_or(""), &req.fragment_ids);
                 let cursor = self.fragment_cursors.get(&cursor_key).copied().unwrap_or(0);
                 let start = cursor % len;
                 let take = FRAGMENTS_PER_ANSWER.min(len);

@@ -403,3 +403,50 @@ fn capped_fragment_answers_track_each_requester_separately() {
     assert_eq!(a1.union(&a2).count(), 64, "peer-a advances across both halves");
     assert_eq!(b1.union(&b2).count(), 64, "peer-b advances across both halves");
 }
+
+#[test]
+fn alternating_fragment_selections_keep_their_own_cursor() {
+    let now = now_millis();
+    let mut gossip = Gossip::default();
+    for stream in [0xAA, 0xBB] {
+        for index in 0..64u16 {
+            let piece = Fragment {
+                id: [stream; 8],
+                index,
+                total: 64,
+                original_type: MessageType::Message as u8,
+                data: vec![index as u8; 3],
+            };
+            gossip.seen(&typed(MessageType::Fragment, piece.encode(), now), now);
+        }
+    }
+    assert_eq!(gossip.fragments.len(), 128);
+    let ask = |stream: u8| RequestSync {
+        types: Some(fragment_types()),
+        fragment_ids: Some(vec![[stream; 8]]),
+        ..RequestSync::empty_ask()
+    };
+    let received = |packets: Vec<Packet>| -> Vec<(u8, u16)> {
+        packets
+            .iter()
+            .map(|p| {
+                let fragment = Fragment::decode(&p.payload).expect("an answered fragment decodes");
+                (fragment.id[0], fragment.index)
+            })
+            .collect()
+    };
+    let mut a = Vec::new();
+    let mut b = Vec::new();
+    for _ in 0..2 {
+        a.extend(received(gossip.answer_for(Some("peer"), &ask(0xAA), now)));
+        b.extend(received(gossip.answer_for(Some("peer"), &ask(0xBB), now)));
+    }
+    for (stream, got) in [(0xAA, a), (0xBB, b)] {
+        assert_eq!(got.len(), 64, "stream {stream:#x} was answered twice at 32 pieces");
+        assert!(got.iter().all(|(id, _)| *id == stream));
+        let mut indices: Vec<u16> = got.iter().map(|(_, index)| *index).collect();
+        indices.sort_unstable();
+        indices.dedup();
+        assert_eq!(indices.len(), 64, "stream {stream:#x} completes across the alternating requests");
+    }
+}

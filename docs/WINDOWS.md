@@ -173,6 +173,10 @@ Then you can delete `C:\Program Files\Tor` and `C:\ProgramData\Tor` if you want 
 
 Noise/Ed25519 keys live in `%APPDATA%\witchat\witchat\data\identity.json` (Roaming, not Local), encrypted with DPAPI for the current Windows user (`"protection": "dpapi"`). Logs stay under `%LOCALAPPDATA%\witchat\witchat\data\logs` and the filename uses UTC (`witchat.yyyy-mm-dd.log`). Another account, or a copy of the file on another PC, cannot decrypt it; software running as you can. A plaintext file from an older witchat is encrypted on first start. Favorites, verification, contacts and joined channels sit beside it in `social.sealed`, encrypted the same way; settings stay readable in `social.json`. Panic wipe replaces all of them.
 
+## Headless public mesh
+
+`witchat.exe --headless-mesh` runs the same Bluetooth-only public mesh node described in [HEADLESS.md](HEADLESS.md) on Windows, with its own `headless` profile under `%APPDATA%\witchat\witchat\data\headless` and logs under `%LOCALAPPDATA%\witchat\witchat\data\headless\logs`. It speaks versioned NDJSON on stdin/stdout and never opens Nostr or Tor. Run it or the GUI/relay, not both; only one copy can hold the Bluetooth adapter. `--headless-public-files` enables bounded public file transfers.
+
 ## Headless relay
 
 `witchat.exe --relay` relays for the mesh in a console window with no GUI, for a PC left on. It is its own node: identity, settings and logs live in a `relay` folder (`%APPDATA%\witchat\witchat\data\relay`, logs under `%LOCALAPPDATA%\witchat\witchat\data\relay\logs`), so private messages to your own identity never land on a process nobody reads. While on mains power it keeps Windows from idle sleep (`powercfg /requests` in an admin prompt lists it); `--allow-sleep` turns that off. `--gateway` shares the PC's internet with phones in range that have none (location channels only). Every 15 minutes it logs what it did for the mesh, as counts. Ctrl-C stops it.

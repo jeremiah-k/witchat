@@ -23,6 +23,10 @@ witchat scans for and connects to phones, and also publishes the bitchat GATT se
 
 The public download is this portable binary in a `.tar.gz`, with `witchat.sha256` beside it, shipped in the same release as the Windows zip. Unzip and run it; there is no distro package. Copying the folder to a USB stick does not replace the checksum.
 
+## Headless public mesh
+
+`witchat --headless-mesh` runs a Bluetooth-only public mesh node driven over stdin/stdout with versioned newline-delimited JSON instead of a window or console UI. It has its own `headless` profile (`~/.local/share/witchat/headless`), claims the shared Bluetooth lock under mode `headless`, logs to stderr and `headless/logs`, and never builds Nostr, Tor, private groups, or courier state. It conflicts with `--relay`, `--scan`, and the GUI: stop the others first. On a locked keyring use `--passphrase-file`; there is no terminal prompt on the protocol pipe. The wire contract, bounds, and file opt-in (`--headless-public-files`) are in [HEADLESS.md](HEADLESS.md).
+
 ## Headless relay
 
 Keep the clock right (NTP, or a maintained fake hardware clock): a clock hours behind sends announces the phone treats as stale, so the station stays invisible and the failure looks like Bluetooth.

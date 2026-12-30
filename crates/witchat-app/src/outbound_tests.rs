@@ -32,8 +32,15 @@ async fn the_broadcast_subset_applies_only_to_one_frame_packets() {
     let (evt_tx, _evt_rx) = std::sync::mpsc::channel();
     let plan = Plan { skip: vec!["in:A".into()], skip_single: vec!["B".into()], spool: false };
     for len in [40, 2_000] {
-        let job = Job { packet: packet(MessageType::Message, len), plan: plan.clone(), report: false, progress: None };
-        send_all(&sink, &job, &evt_tx, &Mutex::default()).await;
+        let mut job = Job {
+            packet: packet(MessageType::Message, len),
+            plan: plan.clone(),
+            report: false,
+            progress: None,
+            receipt: None,
+            _permit: None,
+        };
+        send_all(&sink, &mut job, &evt_tx, &Mutex::default()).await;
     }
     let skips = sink.1.lock().unwrap().clone();
     assert!(skips.len() > 2, "the long one went out in fragments");
@@ -47,13 +54,24 @@ async fn control_packets_overtake_a_file_in_flight() {
     let (urgent_tx, urgent_rx) = unbounded_channel();
     let (bulk_tx, bulk_rx) = unbounded_channel();
     let (evt_tx, evt_rx) = std::sync::mpsc::channel();
-    let task = tokio::spawn(run(sink.clone(), urgent_rx, bulk_rx, evt_tx, Default::default()));
+    let task = tokio::spawn(run(sink.clone(), urgent_rx, bulk_rx, evt_tx, Default::default(), Arc::new(Notify::new())));
 
     let file = packet(MessageType::FileTransfer, 40_000);
-    bulk_tx.send(Job { packet: file, plan: Plan::default(), report: true, progress: Some("f".into()) }).unwrap();
+    bulk_tx
+        .send(Job {
+            packet: file,
+            plan: Plan::default(),
+            report: true,
+            progress: Some("f".into()),
+            receipt: None,
+            _permit: None,
+        })
+        .unwrap();
     tokio::time::sleep(Duration::from_millis(20)).await;
     let ack = packet(MessageType::NoiseEncrypted, 40);
-    urgent_tx.send(Job { packet: ack, plan: Plan::default(), report: false, progress: None }).unwrap();
+    urgent_tx
+        .send(Job { packet: ack, plan: Plan::default(), report: false, progress: None, receipt: None, _permit: None })
+        .unwrap();
     let task_done = async {
         loop {
             let sent = sink.0.lock().unwrap().clone();
@@ -139,6 +157,8 @@ async fn a_file_ends_with_how_much_of_it_reached_a_link() {
             plan: Plan::default(),
             report: true,
             progress: Some("f".into()),
+            receipt: None,
+            _permit: None,
         };
         let mut transfer = Transfer::new(job);
         transfer.frames = Some(vec![vec![1], vec![2]]);
@@ -160,8 +180,15 @@ async fn a_message_any_link_missed_part_of_is_reported() {
     {
         let (evt_tx, evt_rx) = std::sync::mpsc::channel();
         let stats = Mutex::default();
-        let job = Job { packet: long.clone(), plan: Plan::default(), report: true, progress: None };
-        send_all(&Scripted::new(&links), &job, &evt_tx, &stats).await;
+        let mut job = Job {
+            packet: long.clone(),
+            plan: Plan::default(),
+            report: true,
+            progress: None,
+            receipt: None,
+            _permit: None,
+        };
+        send_all(&Scripted::new(&links), &mut job, &evt_tx, &stats).await;
         assert_eq!(heard(&evt_rx), expected, "links {links:?}");
         assert_eq!(stats.lock().unwrap().no_link, no_link, "only a packet no link took counts as unlinked");
     }
@@ -177,7 +204,18 @@ fn queued_counts_frames_no_link_took() {
 }
 
 fn outbound(lanes: Option<(UnboundedSender<Job>, UnboundedSender<Job>)>, evt_tx: Sender<UiEvent>) -> Outbound {
-    Outbound { lanes, evt_tx, central: None, stats: Arc::default(), links: Arc::default(), spool: Arc::default() }
+    Outbound {
+        lanes,
+        evt_tx,
+        central: None,
+        stats: Arc::default(),
+        links: Arc::default(),
+        spool: Arc::default(),
+        limit: None,
+        closed: Arc::default(),
+        stop: Arc::new(Notify::new()),
+        task: Arc::default(),
+    }
 }
 
 #[test]
@@ -217,4 +255,65 @@ fn only_a_file_every_frame_of_which_was_queued_reads_as_sent() {
     assert_eq!(queued_label(Queued::All), "sent");
     assert!(queued_label(Queued::Partly).starts_with("partly sent"));
     assert!(queued_label(Queued::None).starts_with("not sent"));
+}
+
+#[test]
+fn a_bounded_queue_refuses_tracked_sends_and_counts_other_drops() {
+    let (urgent_tx, _urgent_rx) = unbounded_channel();
+    let (bulk_tx, _bulk_rx) = unbounded_channel();
+    let (evt_tx, _evt_rx) = std::sync::mpsc::channel();
+    let out: Outbound = Outbound {
+        lanes: Some((urgent_tx, bulk_tx)),
+        evt_tx,
+        central: None,
+        stats: Arc::default(),
+        links: Arc::default(),
+        spool: Arc::default(),
+        limit: Some(Arc::new(Semaphore::new(1))),
+        closed: Arc::default(),
+        stop: Arc::new(Notify::new()),
+        task: Arc::default(),
+    };
+    assert!(out.send_tracked(&packet(MessageType::Message, 40)).is_ok());
+    assert_eq!(out.send_tracked(&packet(MessageType::Message, 40)).err(), Some(QueueError::Full));
+    out.send(&packet(MessageType::Message, 40));
+    assert_eq!(out.stats().queue_dropped, 1);
+}
+
+#[test]
+fn tracked_sends_refuse_no_radio_and_closed_without_emitting_ui_events() {
+    let (evt_tx, evt_rx) = std::sync::mpsc::channel();
+    let no_radio = outbound(None, evt_tx);
+    assert_eq!(no_radio.send_tracked(&packet(MessageType::Message, 40)).err(), Some(QueueError::NoRadio));
+    assert!(evt_rx.try_iter().next().is_none());
+
+    let (urgent_tx, _urgent_rx) = unbounded_channel();
+    let (bulk_tx, _bulk_rx) = unbounded_channel();
+    let (evt_tx, _evt_rx) = std::sync::mpsc::channel();
+    let closed = Outbound { closed: Arc::new(AtomicBool::new(true)), ..outbound(Some((urgent_tx, bulk_tx)), evt_tx) };
+    assert_eq!(closed.send_tracked(&packet(MessageType::Message, 40)).err(), Some(QueueError::Closed));
+}
+
+#[tokio::test]
+async fn a_tracked_send_receives_its_terminal_frames_and_outcome() {
+    let (evt_tx, _evt_rx) = std::sync::mpsc::channel();
+    let packet = packet(MessageType::Message, 600);
+    let frames = frames_for_link(&packet, Some(LINK_LIMIT)).len();
+    assert!(frames > 1);
+    let out = Outbound::with_sink(Some(Arc::new(Scripted::new(&vec![1; frames]))), evt_tx, Some(8));
+    let rx = out.send_tracked(&packet).unwrap();
+    let outcome = tokio::time::timeout(Duration::from_secs(5), rx).await.unwrap().unwrap();
+    assert_eq!(outcome, TrackedOutcome { queued: Queued::All, frames, missed: 0 });
+    out.shutdown().await;
+}
+
+#[tokio::test]
+async fn shutdown_finishes_admitted_jobs_before_returning() {
+    let (evt_tx, _evt_rx) = std::sync::mpsc::channel();
+    let out = Outbound::with_sink(Some(Arc::new(Recorder::default())), evt_tx, Some(8));
+    let rx = out.send_tracked(&packet(MessageType::Message, 40)).unwrap();
+    out.shutdown().await;
+    let outcome = tokio::time::timeout(Duration::from_secs(1), rx).await.unwrap().unwrap();
+    assert_eq!(outcome.queued, Queued::All);
+    assert!(out.send_tracked(&packet(MessageType::Message, 40)).is_err(), "no admission after close");
 }

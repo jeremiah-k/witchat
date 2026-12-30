@@ -8,10 +8,12 @@ use tokio::sync::mpsc;
 #[derive(Default)]
 struct FakeRadio {
     released: Mutex<usize>,
+    sent: Mutex<Vec<Vec<u8>>>,
 }
 
 impl FrameSink for FakeRadio {
-    async fn broadcast(&self, _frame: &[u8], _skip: &[String]) -> usize {
+    async fn broadcast(&self, frame: &[u8], _skip: &[String]) -> usize {
+        self.sent.lock().unwrap().push(frame.to_vec());
         1
     }
 
@@ -267,4 +269,79 @@ async fn claim_radio_refuses_a_taken_lock_with_protocol_json() {
     assert_eq!(line["type"], "error");
     assert_eq!(line["request_id"], Value::Null);
     assert_eq!(line["reason"], "Bluetooth is in use by a headless relay (witchat --relay)");
+}
+
+#[tokio::test]
+async fn a_sent_public_file_is_kept_for_repair() {
+    let radio = Arc::new(FakeRadio::default());
+    let (events_tx, events_rx) = broadcast::channel(16);
+    let (cmd, mut rx, handle) = spawn_node(true, Some(radio.clone()), Some(events_rx));
+    next_type(&mut rx, "hello").await;
+    next_type(&mut rx, "radio_state").await;
+
+    let mut content = b"GIF89a".to_vec();
+    content.extend((0..700u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8));
+    let line = json!({
+        "v": 1,
+        "type": "send_public_file",
+        "request_id": "f1",
+        "filename": "cat.gif",
+        "mime_type": "image/gif",
+        "data_b64": B64.encode(&content),
+    })
+    .to_string();
+    cmd.send(CommandLine::Text(line)).await.unwrap();
+    assert_eq!(next_type(&mut rx, "send_result").await["state"], "queued");
+    assert_eq!(next_type(&mut rx, "send_result").await["state"], "sent");
+
+    let frames = |radio: &FakeRadio| -> Vec<witchat_protocol::Packet> {
+        radio.sent.lock().unwrap().iter().filter_map(|f| Packet::decode(f)).collect()
+    };
+    let live_fragment = |packet: &witchat_protocol::Packet| {
+        (!packet.is_rsr)
+            .then(|| witchat_protocol::Fragment::decode(&packet.payload))
+            .flatten()
+            .filter(|f| f.original_type == witchat_protocol::MessageType::FileTransfer as u8)
+    };
+    let stream = frames(&radio).iter().find_map(live_fragment).expect("the file went out as fragments").id;
+    let sent_pieces = frames(&radio).iter().filter_map(live_fragment).filter(|f| f.id == stream).count();
+    assert!(sent_pieces > 1, "the fixture needs more than one piece");
+
+    let alice = MeshRouter::new_public_with_files(Identity::generate("alice"));
+    events_tx
+        .send(BleEvent::Frame { from: "link-a".into(), data: alice.build_announce().unwrap().encode(true).unwrap() })
+        .unwrap();
+    let ask = witchat_protocol::RequestSync {
+        types: Some(
+            witchat_protocol::request_sync::PUBLIC_MESSAGES
+                | (1 << witchat_protocol::request_sync::sync_bit(witchat_protocol::MessageType::Fragment).unwrap()),
+        ),
+        fragment_ids: Some(vec![stream]),
+        ..witchat_protocol::RequestSync::empty_ask()
+    };
+    let mut request = witchat_protocol::Packet::new(
+        witchat_protocol::MessageType::RequestSync as u8,
+        alice.identity.sender_id(),
+        ask.encode(),
+    );
+    request.ttl = 0;
+    assert!(witchat_crypto::sign_packet(&mut request, alice.identity.signing_key()));
+    events_tx.send(BleEvent::Frame { from: "link-a".into(), data: request.encode(true).unwrap() }).unwrap();
+
+    let repaired = |radio: &FakeRadio| -> usize {
+        frames(radio)
+            .iter()
+            .filter(|p| p.is_rsr)
+            .filter_map(|p| witchat_protocol::Fragment::decode(&p.payload))
+            .filter(|f| f.id == stream)
+            .count()
+    };
+    let expected = sent_pieces.min(32);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while repaired(&radio) < expected {
+        assert!(tokio::time::Instant::now() < deadline, "a sent file is never offered for repair");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(repaired(&radio), expected, "every piece of the sent file is served back");
+    shutdown(&cmd, handle).await;
 }

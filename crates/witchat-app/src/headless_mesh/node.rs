@@ -1,5 +1,5 @@
 use super::*;
-use crate::outbound::{QueueError, Queued, TrackedOutcome};
+use crate::outbound::{QueueError, Queued, SentFrames, TrackedOutcome};
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use rand::Rng;
 use witchat_core::router::{PublicFileEvidence, PublicMessageEvidence};
@@ -552,7 +552,7 @@ impl<S: HeadlessRadio> Node<S> {
 
     fn queue_public(&mut self, request_id: String, packet: Packet, key: String) {
         let admission = self.evt_tx.admit(|| {
-            let queued = self.out.send_tracked(&packet);
+            let queued = self.out.send_tracked_recorded(&packet);
             let mut line = match &queued {
                 Ok(_) => json!({
                     "state": "queued",
@@ -576,13 +576,13 @@ impl<S: HeadlessRadio> Node<S> {
             (line.to_string(), queued)
         });
         let Some(admission) = admission else { return };
-        let Ok(rx) = admission else {
+        let Ok((rx, fragments)) = admission else {
             self.stats.sends_refused += 1;
             return;
         };
         self.public_clock.record(packet.timestamp);
         self.stats.sends_admitted += 1;
-        self.pending_sends.insert(request_id.clone(), PendingSend { key, packet });
+        self.pending_sends.insert(request_id.clone(), PendingSend { key, packet, fragments });
         let results = self.results_tx.clone();
         tokio::spawn(async move {
             let outcome = rx.await.ok();
@@ -595,7 +595,7 @@ impl<S: HeadlessRadio> Node<S> {
     }
 
     pub(super) fn on_send_result(&mut self, request_id: String, outcome: Option<TrackedOutcome>) {
-        let Some(PendingSend { key, packet }) = self.pending_sends.remove(&request_id) else { return };
+        let Some(PendingSend { key, packet, fragments }) = self.pending_sends.remove(&request_id) else { return };
         let Some(outcome) = outcome else {
             self.stats.sends_uncertain += 1;
             self.send_result(
@@ -611,7 +611,7 @@ impl<S: HeadlessRadio> Node<S> {
             Queued::All => {
                 // A failed or uncertain send remains the parent's decision. Do
                 // not publish it later in response to a sync request.
-                self.router.remember_public(&packet);
+                self.remember_sent(&packet, &fragments);
                 self.stats.sends_sent += 1;
                 self.send_result(&request_id, "sent", Some(&key), Some(&outcome), json!({}));
             }
@@ -635,6 +635,23 @@ impl<S: HeadlessRadio> Node<S> {
                     json!({"detail": "no link took any frame"}),
                 );
             }
+        }
+    }
+
+    /// Keep what a confirmed send put on the wire for sync repair: the exact
+    /// frames the outbound worker sent, decoded (a file lives only as its
+    /// fragment pieces), or the packet itself when nothing was recorded.
+    fn remember_sent(&mut self, packet: &Packet, fragments: &SentFrames) {
+        let recorded = {
+            let mut held = fragments.lock().unwrap_or_else(|p| p.into_inner());
+            std::mem::take(&mut *held)
+        };
+        if recorded.is_empty() {
+            self.router.remember_public(packet);
+            return;
+        }
+        for frame in &recorded {
+            self.router.remember_public(frame);
         }
     }
 

@@ -214,6 +214,8 @@ struct Node<S: HeadlessRadio> {
 struct PendingSend {
     key: String,
     packet: Packet,
+    /// Frames the outbound worker sent, kept for sync repair on a confirmed send.
+    fragments: crate::outbound::SentFrames,
 }
 
 /// One node run over any [`HeadlessRadio`]. Production passes the real

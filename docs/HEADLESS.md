@@ -18,9 +18,11 @@ other Witchat modes for that account before starting it. If the lock is held
 or unavailable, the node writes one startup `error` line and exits
 unsuccessfully before opening Bluetooth.
 
-On Linux the optional passphrase gate runs before the node starts. stdin is the
-protocol pipe, so use `--passphrase-file` (or a systemd credential) when the
-keyring cannot unlock the keys; there is no terminal prompt fallback.
+On Linux the optional passphrase gate runs before the node starts. An existing
+identity protected by Secret Service still needs its original keyring; a
+passphrase file cannot unlock it. For a passphrase-protected or new profile,
+stdin is the protocol pipe, so use `--passphrase-file` (or a systemd credential)
+rather than the terminal prompt; there is no prompt fallback in headless mode.
 
 Protocol version: `1`. Every line, in both directions, is one JSON object with a
 `"v"` field. Unknown `type`, missing or wrong `v`, malformed JSON, invalid
@@ -134,9 +136,12 @@ is literal, including a leading slash; the node does not interpret commands.
 | `no_radio` | no radio attached or the outbound worker stopped |
 | `overflow` | 16 sends in flight or the outbound queue is full |
 | `too_large` | text over 32 KiB or file over 96 KiB; not admitted |
-| `invalid` | empty text, malformed request, or invalid file; not admitted |
+| `invalid` | empty text or invalid file contents; not admitted |
 
-Every result carries `request_id`, `state`, `key` (from `queued` on; null for
+Malformed `send_public` commands (missing or non-string `request_id` or `text`)
+or a `send_public_file` without a string `request_id` produce an `error` event,
+not a `send_result`; other invalid file fields use `invalid`. Refusals that
+build no packet use the states above. Every result carries `request_id`, `state`, `key` (from `queued` on; null for
 refusals that never built a packet), `frames`, `missed_frames` (both null until
 a terminal outcome exists), and `detail` on states other than `queued`. Only a
 `sent` send is remembered for public sync; failed or uncertain sends stay out of
@@ -205,10 +210,10 @@ witchat --headless-mesh --no-advertise      # central-only
 witchat --headless-mesh --headless-public-files
 ```
 
-`--testnet`, `--low-power`, `--nick`, and the Linux passphrase flags are shared
-with other modes. `--headless-mesh` conflicts with `--relay`, `--scan`,
+`--testnet`, `--low-power`, `--nick`, and the Linux `--passphrase-file` flag are
+shared with other modes. `--headless-mesh` conflicts with `--relay`, `--scan`,
 `--geohash`, `--geo-lab`, `--qr-lab`, `--diag`, `--ble-links`, `--background`,
-`--gateway`, and `--allow-sleep`.
+`--gateway`, `--allow-sleep`, and the terminal `--passphrase` prompt.
 
 ## Tests
 

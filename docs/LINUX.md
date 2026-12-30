@@ -25,7 +25,7 @@ The public download is this portable binary in a `.tar.gz`, with `witchat.sha256
 
 ## Headless public mesh
 
-`witchat --headless-mesh` runs a Bluetooth-only public mesh node driven over stdin/stdout with versioned newline-delimited JSON instead of a window or console UI. It has its own `headless` profile (`~/.local/share/witchat/headless`), claims the shared Bluetooth lock under mode `headless`, logs to stderr and `headless/logs`, and never builds Nostr, Tor, private groups, or courier state. It conflicts with `--relay`, `--scan`, and the GUI: stop the others first. On a locked keyring use `--passphrase-file`; there is no terminal prompt on the protocol pipe. The wire contract, bounds, and file opt-in (`--headless-public-files`) are in [HEADLESS.md](HEADLESS.md).
+`witchat --headless-mesh` runs a Bluetooth-only public mesh node driven over stdin/stdout with versioned newline-delimited JSON instead of a window or console UI. It has its own `headless` profile (`~/.local/share/witchat/headless`), claims the shared Bluetooth lock under mode `headless`, logs to stderr and `headless/logs`, and never builds Nostr, Tor, private groups, or courier state. It conflicts with `--relay`, `--scan`, and the GUI: stop the others first. An existing Secret Service-protected identity still needs its original keyring unlocked; `--passphrase-file` works only for a passphrase-protected or new profile, and there is no terminal prompt on the protocol pipe. The wire contract, bounds, and file opt-in (`--headless-public-files`) are in [HEADLESS.md](HEADLESS.md).
 
 ## Headless relay
 

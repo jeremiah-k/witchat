@@ -110,13 +110,20 @@ impl MeshRouter {
         if !self.sync_request_is_genuine(sender, packet) {
             return;
         }
-        let Some(req) = RequestSync::decode(&packet.payload) else {
+        let Some(mut req) = RequestSync::decode(&packet.payload) else {
             self.drop_packet("sync request undecodable");
             return;
         };
-        if self.public_only && req.types.is_some_and(|types| types & !(PUBLIC_MESSAGES | fragment_types()) != 0) {
-            self.drop_packet("sync selector outside public mesh scope");
-            return;
+        if self.public_only {
+            if let Some(types) = req.types {
+                let supported = PUBLIC_MESSAGES | fragment_types();
+                let allowed = types & supported;
+                if allowed == 0 {
+                    self.drop_packet("sync selector outside public mesh scope");
+                    return;
+                }
+                req.types = Some(allowed);
+            }
         }
         if !self.gossip.may_answer(&sender.hex, Instant::now()) {
             self.stats.sync.rate_limited += 1;

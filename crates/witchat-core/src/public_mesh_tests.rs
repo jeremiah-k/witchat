@@ -60,6 +60,7 @@ fn public_only_rejects_every_private_or_unsupported_type_before_state() {
     let mut bob = MeshRouter::new_public(Identity::generate("bob"));
     bob.ingest_packet(alice.build_announce().unwrap());
     let before = (bob.sync_stats().held_messages, bob.sync_stats().held_bundles);
+    let seen_before = (bob.seen.clone(), bob.seen_order.clone());
     let rejected = [
         MessageType::NoiseHandshake,
         MessageType::NoiseEncrypted,
@@ -72,14 +73,10 @@ fn public_only_rejects_every_private_or_unsupported_type_before_state() {
         MessageType::Ping,
         MessageType::Pong,
         MessageType::AnnounceV2,
-        MessageType::RequestSync,
     ];
     for ty in rejected {
         let mut packet = Packet::new(ty as u8, alice.identity.sender_id(), vec![1; 16]);
         packet.ttl = DEFAULT_TTL;
-        if ty == MessageType::RequestSync {
-            packet.ttl = 1; // a real request with nonzero TTL is refused by the gate
-        }
         if ty == MessageType::NoiseEncrypted {
             packet.recipient_id = Some(bob.identity.peer_id().routing_bytes().unwrap());
         }
@@ -90,6 +87,12 @@ fn public_only_rejects_every_private_or_unsupported_type_before_state() {
     }
     assert_eq!(bob.sync_stats().held_messages, before.0);
     assert_eq!(bob.sync_stats().held_bundles, before.1);
+    assert_eq!((bob.seen.clone(), bob.seen_order.clone()), seen_before, "rejected packets leave dedup state unchanged");
+
+    let mut malformed_sync = Packet::new(MessageType::RequestSync as u8, alice.identity.sender_id(), vec![1; 16]);
+    malformed_sync.ttl = 1;
+    let ingest = bob.ingest_packet(malformed_sync);
+    assert!(ingest.events.is_empty() && ingest.outbox.is_empty(), "relayed sync request is refused");
 }
 
 #[test]
@@ -186,15 +189,26 @@ fn public_file_fragments_are_remembered_for_repair() {
 }
 
 #[test]
-fn a_public_sync_request_with_private_type_bits_is_refused() {
+fn a_public_sync_request_answers_the_public_portion_only() {
     let alice = MeshRouter::new(Identity::generate("alice"));
     let mut bob = MeshRouter::new_public(Identity::generate("bob"));
     bob.ingest_packet(alice.build_announce().unwrap());
-    let private_bits = 1 << witchat_protocol::request_sync::sync_bit(MessageType::GroupMessage).unwrap();
-    let request = signed_request(&alice, &bob, PUBLIC_MESSAGES | private_bits);
+    let group_bit = 1 << witchat_protocol::request_sync::sync_bit(MessageType::GroupMessage).unwrap();
+    let request = signed_request(&alice, &bob, PUBLIC_MESSAGES | group_bit);
     let ingest = bob.ingest_packet(request);
-    assert!(ingest.outbox.is_empty(), "outside public selector is dropped");
-    let public_request = signed_request(&alice, &bob, PUBLIC_MESSAGES);
-    let ingest = bob.ingest_packet(public_request);
-    assert!(ingest.outbox.iter().any(|p| p.type_id == MessageType::Announce as u8), "public request still answers");
+    assert!(
+        ingest.outbox.iter().any(|p| p.type_id == MessageType::Announce as u8),
+        "normal peers include GroupMessage in the default mask and still get the public reply"
+    );
+    assert!(
+        ingest
+            .outbox
+            .iter()
+            .filter(|p| p.type_id != MessageType::RequestSync as u8)
+            .all(|p| bob.allows_public_packet(p)),
+        "only public packets are answered"
+    );
+    let private_request = signed_request(&alice, &bob, group_bit);
+    let ingest = bob.ingest_packet(private_request);
+    assert!(ingest.outbox.is_empty(), "a selector with no public bits gets nothing");
 }

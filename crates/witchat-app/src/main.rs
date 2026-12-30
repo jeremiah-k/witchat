@@ -152,7 +152,7 @@ struct Args {
     /// newline-delimited JSON on stdin/stdout, Bluetooth only, no WAN.
     #[arg(
         long,
-        conflicts_with_all = ["relay", "scan", "geohash", "geo_lab", "qr_lab", "diag", "ble_links", "background", "gateway", "allow_sleep"]
+        conflicts_with_all = ["relay", "scan", "geohash", "geo_lab", "qr_lab", "diag", "ble_links", "background", "gateway", "allow_sleep", "passphrase"]
     )]
     headless_mesh: bool,
 

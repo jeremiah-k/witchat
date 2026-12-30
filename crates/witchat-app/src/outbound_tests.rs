@@ -38,6 +38,7 @@ async fn the_broadcast_subset_applies_only_to_one_frame_packets() {
             report: false,
             progress: None,
             receipt: None,
+            record: None,
             _permit: None,
         };
         send_all(&sink, &mut job, &evt_tx, &Mutex::default()).await;
@@ -64,13 +65,22 @@ async fn control_packets_overtake_a_file_in_flight() {
             report: true,
             progress: Some("f".into()),
             receipt: None,
+            record: None,
             _permit: None,
         })
         .unwrap();
     tokio::time::sleep(Duration::from_millis(20)).await;
     let ack = packet(MessageType::NoiseEncrypted, 40);
     urgent_tx
-        .send(Job { packet: ack, plan: Plan::default(), report: false, progress: None, receipt: None, _permit: None })
+        .send(Job {
+            packet: ack,
+            plan: Plan::default(),
+            report: false,
+            progress: None,
+            receipt: None,
+            record: None,
+            _permit: None,
+        })
         .unwrap();
     let task_done = async {
         loop {
@@ -158,6 +168,7 @@ async fn a_file_ends_with_how_much_of_it_reached_a_link() {
             report: true,
             progress: Some("f".into()),
             receipt: None,
+            record: None,
             _permit: None,
         };
         let mut transfer = Transfer::new(job);
@@ -186,6 +197,7 @@ async fn a_message_any_link_missed_part_of_is_reported() {
             report: true,
             progress: None,
             receipt: None,
+            record: None,
             _permit: None,
         };
         send_all(&Scripted::new(&links), &mut job, &evt_tx, &stats).await;
@@ -204,6 +216,7 @@ fn queued_counts_frames_no_link_took() {
 }
 
 fn outbound(lanes: Option<(UnboundedSender<Job>, UnboundedSender<Job>)>, evt_tx: Sender<UiEvent>) -> Outbound {
+    let done = lanes.is_none();
     Outbound {
         lanes,
         evt_tx,
@@ -212,9 +225,9 @@ fn outbound(lanes: Option<(UnboundedSender<Job>, UnboundedSender<Job>)>, evt_tx:
         links: Arc::default(),
         spool: Arc::default(),
         limit: None,
-        closed: Arc::default(),
+        admission: Arc::new(Mutex::new(true)),
         stop: Arc::new(Notify::new()),
-        task: Arc::default(),
+        done: Arc::new(watch::Sender::new(done)),
     }
 }
 
@@ -270,9 +283,9 @@ fn a_bounded_queue_refuses_tracked_sends_and_counts_other_drops() {
         links: Arc::default(),
         spool: Arc::default(),
         limit: Some(Arc::new(Semaphore::new(1))),
-        closed: Arc::default(),
+        admission: Arc::new(Mutex::new(true)),
         stop: Arc::new(Notify::new()),
-        task: Arc::default(),
+        done: Arc::new(watch::Sender::new(false)),
     };
     assert!(out.send_tracked(&packet(MessageType::Message, 40)).is_ok());
     assert_eq!(out.send_tracked(&packet(MessageType::Message, 40)).err(), Some(QueueError::Full));
@@ -290,7 +303,7 @@ fn tracked_sends_refuse_no_radio_and_closed_without_emitting_ui_events() {
     let (urgent_tx, _urgent_rx) = unbounded_channel();
     let (bulk_tx, _bulk_rx) = unbounded_channel();
     let (evt_tx, _evt_rx) = std::sync::mpsc::channel();
-    let closed = Outbound { closed: Arc::new(AtomicBool::new(true)), ..outbound(Some((urgent_tx, bulk_tx)), evt_tx) };
+    let closed = Outbound { admission: Arc::new(Mutex::new(false)), ..outbound(Some((urgent_tx, bulk_tx)), evt_tx) };
     assert_eq!(closed.send_tracked(&packet(MessageType::Message, 40)).err(), Some(QueueError::Closed));
 }
 
@@ -338,4 +351,46 @@ async fn shutdown_waits_for_a_slow_worker_beyond_the_old_two_second_cutoff() {
     let mut rx = out.send_tracked(&packet(MessageType::Message, 40)).unwrap();
     out.shutdown().await;
     assert!(rx.try_recv().is_ok(), "shutdown returned before the slow send delivered its outcome");
+}
+
+#[tokio::test]
+async fn a_repeated_shutdown_waits_for_the_worker_too() {
+    let (evt_tx, _evt_rx) = std::sync::mpsc::channel();
+    let out = Outbound::with_sink(Some(Arc::new(SlowSink)), evt_tx, Some(8));
+    let mut rx = out.send_tracked(&packet(MessageType::Message, 40)).unwrap();
+    {
+        let first = out.shutdown();
+        tokio::pin!(first);
+        // Let the first call start the drain, then abandon it mid-wait.
+        tokio::select! {
+            _ = &mut first => panic!("the slow send finished before the cutoff"),
+            _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+        }
+    }
+    out.shutdown().await;
+    assert!(rx.try_recv().is_ok(), "the repeated shutdown returned while the worker was still sending");
+}
+
+#[tokio::test]
+async fn shutdown_without_a_radio_returns_at_once() {
+    let (evt_tx, _evt_rx) = std::sync::mpsc::channel();
+    let out = outbound(None, evt_tx);
+    tokio::time::timeout(Duration::from_secs(1), out.shutdown()).await.expect("no worker to wait for");
+}
+
+#[tokio::test]
+async fn a_tracked_send_records_the_exact_frames_it_sent() {
+    let (evt_tx, _evt_rx) = std::sync::mpsc::channel();
+    let sink = Arc::new(Recorder::default());
+    let packet = packet(MessageType::Message, 600);
+    let out = Outbound::with_sink(Some(sink.clone()), evt_tx, Some(8));
+    let (rx, sent) = out.send_tracked_recorded(&packet).unwrap();
+    let outcome = tokio::time::timeout(Duration::from_secs(5), rx).await.unwrap().unwrap();
+    assert_eq!(outcome.queued, Queued::All);
+    let recorded = sent.lock().unwrap().clone();
+    assert_eq!(recorded.len(), outcome.frames, "one recorded packet per frame");
+    assert!(recorded.len() > 1, "the fixture is fragmented");
+    let recorded: Vec<Vec<u8>> = recorded.iter().filter_map(|p| p.encode(false)).collect();
+    assert_eq!(recorded, *sink.0.lock().unwrap(), "the recorded packets are the frames on the wire");
+    out.shutdown().await;
 }

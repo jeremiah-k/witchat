@@ -15,12 +15,11 @@ use crate::mesh_worker::UiEvent;
 use crate::relay_spool::RelaySpool;
 use std::collections::{BTreeMap, VecDeque};
 use std::future::Future;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
-use tokio::sync::{oneshot, Notify, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{oneshot, watch, Notify, OwnedSemaphorePermit, Semaphore};
 use witchat_ble::BleCentral;
 use witchat_core::frames_for_link;
 use witchat_protocol::{MessageType, Packet};
@@ -95,6 +94,10 @@ pub struct TrackedOutcome {
     pub missed: usize,
 }
 
+/// The frames one tracked send handed to the radio, decoded back into packets
+/// (the fragment pieces included), for the caller's sync repair store.
+pub(crate) type SentFrames = Arc<Mutex<Vec<Packet>>>;
+
 struct Job {
     packet: Packet,
     plan: Plan,
@@ -104,11 +107,20 @@ struct Job {
     progress: Option<String>,
     /// Headless send receipt, completed when the job reaches a terminal state.
     receipt: Option<oneshot::Sender<TrackedOutcome>>,
+    /// Exact frames the worker sends for this job, when the caller asked.
+    record: Option<SentFrames>,
     /// Keeps a bounded headless queue slot while the job is pending.
     _permit: Option<OwnedSemaphorePermit>,
 }
 
 impl Job {
+    /// Keep the frames about to go out, decoded, when a caller asked for them.
+    fn record_frames(&self, frames: &[Vec<u8>]) {
+        let Some(record) = &self.record else { return };
+        let mut held = record.lock().unwrap_or_else(|p| p.into_inner());
+        held.extend(frames.iter().filter_map(|frame| Packet::decode(frame)));
+    }
+
     fn skip(&self, frames: usize) -> Vec<String> {
         let mut skip = self.plan.skip.clone();
         if frames == 1 {
@@ -140,9 +152,13 @@ pub struct Outbound<S = BleCentral> {
     links: Arc<Mutex<LinkBindings>>,
     spool: Arc<Mutex<RelaySpool>>,
     limit: Option<Arc<Semaphore>>,
-    closed: Arc<AtomicBool>,
+    /// Open admission. A job is sent into a lane while this is held, or refused
+    /// with `Closed`; `shutdown` closes it before waking the worker, so the
+    /// worker's drain sees every admitted job.
+    admission: Arc<Mutex<bool>>,
     stop: Arc<Notify>,
-    task: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
+    /// True once the worker task has exited (or when there is no worker).
+    done: Arc<watch::Sender<bool>>,
 }
 
 impl<S> Clone for Outbound<S> {
@@ -155,9 +171,9 @@ impl<S> Clone for Outbound<S> {
             links: self.links.clone(),
             spool: self.spool.clone(),
             limit: self.limit.clone(),
-            closed: self.closed.clone(),
+            admission: self.admission.clone(),
             stop: self.stop.clone(),
-            task: self.task.clone(),
+            done: self.done.clone(),
         }
     }
 }
@@ -173,18 +189,32 @@ impl<S: FrameSink> Outbound<S> {
         let stats = Arc::new(Mutex::new(SendStats::default()));
         let (links, spool) = (Arc::default(), Arc::default());
         let limit = capacity.map(|n| Arc::new(Semaphore::new(n)));
-        let closed = Arc::new(AtomicBool::new(false));
+        let admission = Arc::new(Mutex::new(true));
         let stop = Arc::new(Notify::new());
-        let task = Arc::new(Mutex::new(None));
-        let task_slot = task.clone();
+        let done = Arc::new(watch::Sender::new(false));
         let lanes = central.clone().map(|radio| {
             let (urgent_tx, urgent_rx) = unbounded_channel();
             let (bulk_tx, bulk_rx) = unbounded_channel();
-            let handle = tokio::spawn(run(radio, urgent_rx, bulk_rx, evt_tx.clone(), stats.clone(), stop.clone()));
-            *task_slot.lock().unwrap_or_else(|p| p.into_inner()) = Some(handle);
+            let finished = done.clone();
+            let (task_evt, task_stats, task_stop) = (evt_tx.clone(), stats.clone(), stop.clone());
+            tokio::spawn(async move {
+                // Set on every exit, a panic included, so a waiting shutdown
+                // call always wakes.
+                struct Finish(Arc<watch::Sender<bool>>);
+                impl Drop for Finish {
+                    fn drop(&mut self) {
+                        self.0.send_replace(true);
+                    }
+                }
+                let _finish = Finish(finished);
+                run(radio, urgent_rx, bulk_rx, task_evt, task_stats, task_stop).await;
+            });
             (urgent_tx, bulk_tx)
         });
-        Self { lanes, evt_tx, central, stats, links, spool, limit, closed, stop, task }
+        if lanes.is_none() {
+            done.send_replace(true);
+        }
+        Self { lanes, evt_tx, central, stats, links, spool, limit, admission, stop, done }
     }
 
     pub fn central(&self) -> Option<&Arc<S>> {
@@ -225,20 +255,31 @@ impl<S: FrameSink> Outbound<S> {
     /// means the job never entered the queue.
     pub fn send_tracked(&self, packet: &Packet) -> Result<oneshot::Receiver<TrackedOutcome>, QueueError> {
         let (tx, rx) = oneshot::channel();
-        self.enqueue_inner(packet, None, false, None, Some(tx))?;
+        self.enqueue_inner(packet, None, false, None, Some(tx), None)?;
         Ok(rx)
     }
 
-    /// Stop admission, drain already admitted work, and join the outbound task.
-    /// Callers with a deadline should wrap this future in their own timeout; the
-    /// method does not report completion while the worker is still running.
+    /// Admit a public send and return both its terminal outcome receipt and the
+    /// frames put on the wire, so the caller can keep what it sent.
+    pub(crate) fn send_tracked_recorded(
+        &self,
+        packet: &Packet,
+    ) -> Result<(oneshot::Receiver<TrackedOutcome>, SentFrames), QueueError> {
+        let (tx, rx) = oneshot::channel();
+        let record = SentFrames::default();
+        self.enqueue_inner(packet, None, false, None, Some(tx), Some(record.clone()))?;
+        Ok((rx, record))
+    }
+
+    /// Stop admission, drain already admitted work, and return once the worker
+    /// has exited. Callers with a deadline should wrap this future in their own
+    /// timeout; every call, including a repeat, returns only after the worker
+    /// is done.
     pub async fn shutdown(&self) {
-        self.closed.store(true, Ordering::SeqCst);
+        *self.admission.lock().unwrap_or_else(|p| p.into_inner()) = false;
         self.stop.notify_one();
-        let handle = self.task.lock().ok().and_then(|mut slot| slot.take());
-        if let Some(handle) = handle {
-            let _ = handle.await;
-        }
+        let mut done = self.done.subscribe();
+        let _ = done.wait_for(|finished| *finished).await;
     }
 
     /// A link came up: send what was held for one, if still fresh.
@@ -263,7 +304,7 @@ impl<S: FrameSink> Outbound<S> {
 
     fn enqueue(&self, packet: &Packet, ingress: Option<&str>, report: bool, progress: Option<String>) {
         let type_name = MessageType::from_u8(packet.type_id).map_or("unknown", |t| t.as_str());
-        match self.enqueue_inner(packet, ingress, report, progress.clone(), None) {
+        match self.enqueue_inner(packet, ingress, report, progress.clone(), None, None) {
             Ok(()) => {}
             Err(QueueError::NoRadio) => {
                 if let Ok(mut stats) = self.stats.lock() {
@@ -287,8 +328,13 @@ impl<S: FrameSink> Outbound<S> {
         report: bool,
         progress: Option<String>,
         receipt: Option<oneshot::Sender<TrackedOutcome>>,
+        record: Option<SentFrames>,
     ) -> Result<(), QueueError> {
-        if self.closed.load(Ordering::SeqCst) {
+        // Held through the lane send: `shutdown` closes admission under the
+        // same lock before waking the worker, so a job is either in a lane when
+        // the drain starts or refused with `Closed`.
+        let open = self.admission.lock().unwrap_or_else(|p| p.into_inner());
+        if !*open {
             return Err(QueueError::Closed);
         }
         let plan = fanout::plan(packet, &self.links().views(), ingress);
@@ -308,7 +354,7 @@ impl<S: FrameSink> Outbound<S> {
         }
         let large = packet.encode(false).is_some_and(|b| b.len() > BULK_BYTES);
         let lane = if progress.is_some() || large { bulk } else { urgent };
-        lane.send(Job { packet: packet.clone(), plan, report, progress, receipt, _permit: permit })
+        lane.send(Job { packet: packet.clone(), plan, report, progress, receipt, record, _permit: permit })
             .map_err(|_| QueueError::Closed)
     }
 
@@ -396,6 +442,7 @@ async fn run<S: FrameSink>(
 
 async fn send_all<S: FrameSink>(sink: &S, job: &mut Job, evt_tx: &Sender<UiEvent>, stats: &Mutex<SendStats>) {
     let frames = frames_for_link(&job.packet, sink.write_limit().await);
+    job.record_frames(&frames);
     let skip = job.skip(frames.len());
     let mut missed = 0;
     for frame in &frames {
@@ -419,6 +466,7 @@ async fn step<S: FrameSink>(sink: &S, t: &mut Transfer, evt_tx: &Sender<UiEvent>
         let limit = sink.write_limit().await;
         let frames = frames_for_link(&t.job.packet, limit);
         tracing::info!(frames = frames.len(), link_limit = limit, "file: transfer started");
+        t.job.record_frames(&frames);
         t.frames = Some(frames);
     }
     let frames = t.frames.as_deref().unwrap_or_default();

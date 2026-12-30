@@ -317,3 +317,25 @@ async fn shutdown_finishes_admitted_jobs_before_returning() {
     assert_eq!(outcome.queued, Queued::All);
     assert!(out.send_tracked(&packet(MessageType::Message, 40)).is_err(), "no admission after close");
 }
+
+struct SlowSink;
+
+impl FrameSink for SlowSink {
+    async fn broadcast(&self, _frame: &[u8], _skip: &[String]) -> usize {
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        1
+    }
+
+    async fn write_limit(&self) -> Option<usize> {
+        Some(LINK_LIMIT)
+    }
+}
+
+#[tokio::test]
+async fn shutdown_waits_for_a_slow_worker_beyond_the_old_two_second_cutoff() {
+    let (evt_tx, _evt_rx) = std::sync::mpsc::channel();
+    let out = Outbound::with_sink(Some(Arc::new(SlowSink)), evt_tx, Some(8));
+    let mut rx = out.send_tracked(&packet(MessageType::Message, 40)).unwrap();
+    out.shutdown().await;
+    assert!(rx.try_recv().is_ok(), "shutdown returned before the slow send delivered its outcome");
+}

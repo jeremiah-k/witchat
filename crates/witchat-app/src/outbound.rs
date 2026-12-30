@@ -18,7 +18,7 @@ use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 use tokio::sync::{oneshot, Notify, OwnedSemaphorePermit, Semaphore};
 use witchat_ble::BleCentral;
@@ -230,12 +230,14 @@ impl<S: FrameSink> Outbound<S> {
     }
 
     /// Stop admission, drain already admitted work, and join the outbound task.
+    /// Callers with a deadline should wrap this future in their own timeout; the
+    /// method does not report completion while the worker is still running.
     pub async fn shutdown(&self) {
         self.closed.store(true, Ordering::SeqCst);
         self.stop.notify_one();
         let handle = self.task.lock().ok().and_then(|mut slot| slot.take());
         if let Some(handle) = handle {
-            let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+            let _ = handle.await;
         }
     }
 

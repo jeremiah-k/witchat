@@ -341,12 +341,21 @@ async fn run_node<S: HeadlessRadio>(
                 Ok(event) => {
                     // Retained state notifications can predate the recovery
                     // snapshot. Reconcile against live state, but keep frames.
-                    if matches!(&event, BleEvent::Report(_) | BleEvent::Connected { .. } | BleEvent::Disconnected(_)) {
-                        node.refresh_live_links().await;
-                    } else if reconciling && matches!(&event, BleEvent::Radio { .. }) {
-                        node.recover_lagged_state().await;
-                    } else {
-                        node.on_ble(event).await;
+                    match event {
+                        BleEvent::Connected { id, name } => {
+                            // BlueZ's per-phone inbound rows are not in the
+                            // writer snapshot; register the event link first,
+                            // then sync the authoritative links around it.
+                            node.on_ble(BleEvent::Connected { id, name }).await;
+                            node.refresh_live_links().await;
+                        }
+                        BleEvent::Report(_) | BleEvent::Disconnected(_) => {
+                            node.refresh_live_links().await;
+                        }
+                        other if reconciling && matches!(&other, BleEvent::Radio { .. }) => {
+                            node.recover_lagged_state().await;
+                        }
+                        other => node.on_ble(other).await,
                     }
                     if events.as_ref().is_some_and(|rx| rx.is_empty()) {
                         reconciling = false;

@@ -51,7 +51,11 @@ impl BleCentral {
                 .await
                 .map_err(|e| PeripheralError::Other(e.to_string()))??;
             let status = started.status();
-            *self.server.lock().unwrap_or_else(|p| p.into_inner()) = Some(started);
+            let mut slot = self.server.lock().unwrap_or_else(|p| p.into_inner());
+            if self.is_stopping() {
+                return Err(PeripheralError::Other("Bluetooth is shutting down".into()));
+            }
+            *slot = Some(started);
             Ok(status)
         }
         #[cfg(target_os = "linux")]
@@ -59,7 +63,11 @@ impl BleCentral {
             let ctx = crate::bluez_server::Ctx { links: self.links.clone(), events: self.events.clone() };
             let started = crate::bluez_server::start(service, ctx).await?;
             let status = started.status();
-            *self.server.lock().unwrap_or_else(|p| p.into_inner()) = Some(started);
+            let mut slot = self.server.lock().unwrap_or_else(|p| p.into_inner());
+            if self.is_stopping() {
+                return Err(PeripheralError::Other("Bluetooth is shutting down".into()));
+            }
+            *slot = Some(started);
             Ok(status)
         }
         #[cfg(not(any(windows, target_os = "linux")))]

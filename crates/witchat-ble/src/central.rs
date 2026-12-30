@@ -673,6 +673,10 @@ impl BleCentral {
         self.links.lock().await.values().filter_map(|l| l.limit.max_write()).min()
     }
 
+    pub(crate) fn is_stopping(&self) -> bool {
+        self.stopping.load(Ordering::SeqCst)
+    }
+
     pub async fn connected_count(&self) -> usize {
         self.links.lock().await.len()
     }

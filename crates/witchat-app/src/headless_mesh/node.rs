@@ -171,15 +171,15 @@ impl<S: HeadlessRadio> Node<S> {
 
     fn sync_links(&mut self, known: &[(String, Instant)]) -> bool {
         let before = self.out.links().views().len();
-        let added = self.out.links().reconcile(known);
+        let changed = self.out.links().reconcile(known);
         let after = self.out.links().views().len();
-        if !added.is_empty() {
+        if !changed.is_empty() {
             self.send_announce();
         }
-        if !added.is_empty() || before != after {
+        if !changed.is_empty() || before != after {
             self.out.flush_spool();
         }
-        !added.is_empty() || before != after
+        !changed.is_empty() || before != after
     }
 
     pub(super) async fn refresh_live_links(&mut self) {
@@ -189,6 +189,10 @@ impl<S: HeadlessRadio> Node<S> {
                 _ = self.evt_tx.stop.wait() => return,
                 snapshot = radio.snapshot() => snapshot,
             };
+            let has_inbound = snapshot.links.iter().any(|(id, _)| id.starts_with("in:"));
+            if has_inbound {
+                self.advertise.phone_subscribed();
+            }
             if self.sync_links(&snapshot.links) {
                 self.radio_state();
             }
@@ -208,6 +212,12 @@ impl<S: HeadlessRadio> Node<S> {
         let (ready, detail) = snapshot.scan_status.unwrap_or_else(|| (false, "BLE state unavailable".into()));
         self.ready = ready;
         self.reason = (!ready).then_some(detail);
+        if ready {
+            self.advertise.radio_back(Instant::now());
+        } else {
+            self.advertise.radio_off();
+        }
+        self.check_advertising();
         self.radio_state();
     }
 

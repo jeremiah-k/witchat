@@ -261,7 +261,9 @@ impl MeshRouter {
             (self.public_only && packet.type_id == MessageType::FileTransfer as u8).then(|| Self::dedup_key(&packet));
         if let Some(key) = &file_key {
             if self.seen.contains(key) {
-                out.duplicate = Some(key.clone());
+                if crate::relay_policy::cancels_on_duplicate(&packet) {
+                    out.duplicate = Some(key.clone());
+                }
                 self.drop_packet("duplicate");
                 return out;
             }

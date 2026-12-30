@@ -1,7 +1,7 @@
 use super::*;
 use witchat_crypto::{sign_packet, Identity};
 use witchat_protocol::request_sync::PUBLIC_MESSAGES;
-use witchat_protocol::{FilePacket, MessageType, RequestSync};
+use witchat_protocol::{FilePacket, Fragment, MessageType, RequestSync};
 
 fn signed_public(router: &MeshRouter, content: &str, timestamp_ms: u64) -> Packet {
     let mut packet = Packet::new(MessageType::Message as u8, router.identity.sender_id(), content.as_bytes().to_vec());
@@ -211,4 +211,33 @@ fn a_public_sync_request_answers_the_public_portion_only() {
     let private_request = signed_request(&alice, &bob, group_bit);
     let ingest = bob.ingest_packet(private_request);
     assert!(ingest.outbox.is_empty(), "a selector with no public bits gets nothing");
+}
+
+#[test]
+fn frames_a_confirmed_send_put_on_the_wire_are_served_for_repair() {
+    let mut sender = MeshRouter::new_public_with_files(Identity::generate("sender"));
+    let mut file = gif();
+    file.content.extend((0..600u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8));
+    let packet = sender.build_public_file_at(&file, witchat_protocol::packet::now_millis()).unwrap();
+    let frames = frames_for_link(&packet, Some(244));
+    assert!(frames.len() > 1, "the fixture is fragmented");
+    for frame in &frames {
+        let piece = Packet::decode(frame).expect("a frame that went to the radio decodes");
+        sender.remember_public(&piece);
+    }
+    assert_eq!(sender.sync_stats().held_fragments, frames.len(), "every sent piece is kept");
+
+    let stream = Fragment::decode(&Packet::decode(&frames[0]).unwrap().payload).unwrap().id;
+    let fragment_bit = 1 << witchat_protocol::request_sync::sync_bit(MessageType::Fragment).unwrap();
+    let ask = RequestSync {
+        types: Some(PUBLIC_MESSAGES | fragment_bit),
+        fragment_ids: Some(vec![stream]),
+        ..RequestSync::empty_ask()
+    };
+    let reply = sender.gossip.answer_for(Some("requester"), &ask, witchat_protocol::packet::now_millis());
+    assert_eq!(reply.len(), frames.len().min(32), "a repair request is answered from what was sent");
+    assert!(
+        reply.iter().all(|p| Fragment::decode(&p.payload).is_some_and(|f| f.id == stream)),
+        "only pieces of the requested stream are sent"
+    );
 }

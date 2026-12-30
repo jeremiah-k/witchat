@@ -396,7 +396,7 @@ mod server {
             let tx = spawn_notifier(id.clone(), characteristic.clone(), client, ctx.clone());
             let since = {
                 links.insert(id.clone(), Link::inbound(tx, limit));
-                links.get(&id).map(|l| l.since()).unwrap_or_else(Instant::now)
+                links.get(&id).map(|l| l.since()).unwrap_or_else(std::time::Instant::now)
             };
             info!(%id, "phone subscribed to our GATT server");
             let _ = ctx.events.send(BleEvent::Connected { name: id.clone(), id, since });

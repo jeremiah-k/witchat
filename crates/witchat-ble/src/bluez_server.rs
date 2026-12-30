@@ -18,21 +18,53 @@ const DEFAULT_PAYLOAD: usize = 20;
 /// Per-phone negotiated ATT MTU, as reported with each write.
 #[derive(Default)]
 pub(crate) struct MtuTable {
-    seen: HashMap<String, (u16, Instant)>,
+    seen: HashMap<String, PhoneMtu>,
+}
+
+struct PhoneMtu {
+    mtu: u16,
+    /// When this phone first wrote in the current session. Stable across its
+    /// writes, so link reconciliation sees one unchanged link.
+    first: Instant,
+    last: Instant,
 }
 
 impl MtuTable {
     /// Records a write; true when this phone was not known yet.
     pub(crate) fn record(&mut self, phone: &str, mtu: u16, now: Instant) -> bool {
-        self.seen.retain(|_, (_, at)| now.duration_since(*at) < MTU_STALE);
-        self.seen.insert(phone.to_string(), (mtu, now)).is_none()
+        self.seen.retain(|_, p| now.saturating_duration_since(p.last) < MTU_STALE);
+        match self.seen.get_mut(phone) {
+            Some(held) => {
+                held.mtu = mtu;
+                held.last = now;
+                false
+            }
+            None => {
+                self.seen.insert(phone.to_string(), PhoneMtu { mtu, first: now, last: now });
+                true
+            }
+        }
+    }
+
+    /// Phones that wrote recently, each with when it first wrote in this
+    /// session. BlueZ reports them only through `BleEvent::Connected` (no
+    /// writer of their own), so recovery needs this to restore their rows.
+    pub(crate) fn phones(&self, now: Instant) -> Vec<(String, Instant)> {
+        let mut phones: Vec<(String, Instant)> = self
+            .seen
+            .iter()
+            .filter(|(_, p)| now.saturating_duration_since(p.last) < MTU_STALE)
+            .map(|(phone, p)| (phone.clone(), p.first))
+            .collect();
+        phones.sort_by(|a, b| a.0.cmp(&b.0));
+        phones
     }
 
     /// Largest notification payload every recent phone can take.
     pub(crate) fn payload(&self) -> usize {
         self.seen
             .values()
-            .map(|(mtu, _)| usize::from(*mtu).saturating_sub(3))
+            .map(|p| usize::from(p.mtu).saturating_sub(3))
             .min()
             .unwrap_or(DEFAULT_PAYLOAD)
             .max(DEFAULT_PAYLOAD)
@@ -84,18 +116,27 @@ mod server {
         _advertisement: AdvertisementHandle,
         _application: ApplicationHandle,
         _session: Session,
+        /// The live table the write handler keeps, so a recovery snapshot can
+        /// report the per-phone inbound rows that never get a writer.
+        phones: Arc<StdMutex<MtuTable>>,
     }
 
     impl Server {
         pub(crate) fn status(&self) -> String {
             "advertising bitchat service via BlueZ: phones can connect to this PC".into()
         }
+
+        /// Per-phone inbound rows (`in:<ADDRESS>`, first write in this
+        /// session), separate from the shared `in:bluez` notification writer.
+        pub(crate) fn phone_links(&self, now: Instant) -> Vec<(String, Instant)> {
+            self.phones.lock().unwrap_or_else(|p| p.into_inner()).phones(now)
+        }
     }
 
     struct Shared {
         ctx: Ctx,
         assemblers: StdMutex<HashMap<String, NotificationStreamAssembler>>,
-        mtus: StdMutex<MtuTable>,
+        mtus: Arc<StdMutex<MtuTable>>,
         payload: Arc<AtomicUsize>,
     }
 
@@ -119,9 +160,10 @@ mod server {
         let shared = Arc::new(Shared {
             ctx,
             assemblers: StdMutex::new(HashMap::new()),
-            mtus: StdMutex::new(MtuTable::default()),
+            mtus: Arc::new(StdMutex::new(MtuTable::default())),
             payload: Arc::new(AtomicUsize::new(super::DEFAULT_PAYLOAD)),
         });
+        let phones = shared.mtus.clone();
         let application = Application {
             services: vec![Service {
                 uuid: service,
@@ -140,7 +182,7 @@ mod server {
         };
         let advertisement = adapter.advertise(advertisement).await.map_err(bluez("advertise"))?;
         info!(%service, adapter = adapter.name(), "BlueZ GATT server advertising");
-        Ok(Server { _advertisement: advertisement, _application: application, _session: session })
+        Ok(Server { _advertisement: advertisement, _application: application, _session: session, phones })
     }
 
     /// Read, write, write-without-response and notify, as iOS
@@ -271,5 +313,25 @@ mod tests {
         assert_eq!(table.payload(), 514, "a phone gone quiet stops limiting");
         table.record("in:C", 10, now + MTU_STALE);
         assert_eq!(table.payload(), DEFAULT_PAYLOAD, "never below the ATT default");
+    }
+
+    #[test]
+    fn phones_report_their_first_write_in_the_session_and_drop_when_quiet() {
+        let now = Instant::now();
+        let mut table = MtuTable::default();
+        assert!(table.record("in:B", 185, now));
+        assert!(table.record("in:A", 517, now + Duration::from_secs(1)));
+        assert!(!table.record("in:B", 185, now + Duration::from_secs(2)), "a second write is the same phone");
+        assert_eq!(
+            table.phones(now + Duration::from_secs(2)),
+            [("in:A".to_owned(), now + Duration::from_secs(1)), ("in:B".to_owned(), now)],
+            "first write is stable across writes so reconciliation sees one unchanged link"
+        );
+        let quiet = now + Duration::from_secs(2) + MTU_STALE;
+        assert_eq!(table.phones(quiet), Vec::new(), "a phone quiet past the stale window is gone");
+        assert!(table.record("in:B", 185, quiet), "a phone writing again after the window is new");
+        assert_eq!(table.phones(quiet), [("in:B".to_owned(), quiet)]);
+        table.clear();
+        assert_eq!(table.phones(quiet), Vec::new(), "a new shared session starts with no phones");
     }
 }

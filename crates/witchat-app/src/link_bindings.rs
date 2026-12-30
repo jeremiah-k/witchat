@@ -97,8 +97,9 @@ impl LinkBindings {
     /// event stream. Unchanged instances keep their peer bindings. A link
     /// that went away and came back with the same id has a new start time: its
     /// binding is cleared and it is returned as changed so the caller sends a
-    /// fresh announce. BlueZ per-phone rows are not part of the writer
-    /// snapshot and stay while the shared `in:bluez` session is live.
+    /// fresh announce. BlueZ per-phone rows are supplied by the snapshot's
+    /// write table while the shared `in:bluez` session is live, and stay
+    /// while it does.
     pub fn reconcile(&mut self, live: &[(String, std::time::Instant)]) -> Vec<String> {
         let live_ids: std::collections::HashSet<&str> = live.iter().map(|(id, _)| id.as_str()).collect();
         let shared_inbound = live_ids.contains("in:bluez");
@@ -241,6 +242,26 @@ mod tests {
         let changed = b.reconcile(&[("out".into(), t0)]);
         assert!(changed.is_empty());
         assert_eq!(b.degree(), 1, "shared session ended: per-phone rows drop");
+    }
+
+    #[test]
+    fn reconcile_restores_a_never_seen_per_phone_row_from_the_snapshot() {
+        let t0 = Instant::now();
+        let mut b = LinkBindings::default();
+        b.reconcile(&[("in:bluez".into(), t0), ("in:AA".into(), t0)]);
+        assert!(b.bind("in:AA", "p1").is_empty());
+        assert!(
+            b.reconcile(&[("in:bluez".into(), t0), ("in:AA".into(), t0)]).is_empty(),
+            "an unchanged phone row keeps its binding"
+        );
+        assert_eq!(b.peer_of("in:AA"), Some("p1"));
+
+        let mut missed = LinkBindings::default();
+        missed.reconcile(&[("in:bluez".into(), t0)]);
+        let changed = missed.reconcile(&[("in:bluez".into(), t0), ("in:AA".into(), t0)]);
+        assert_eq!(changed, ["in:AA"], "a phone whose Connected event was lost comes back");
+        assert!(missed.bind("in:AA", "p1").is_empty());
+        assert_eq!(missed.peer_of("in:AA"), Some("p1"), "the restored row can bind its announce");
     }
 
     #[test]

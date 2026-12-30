@@ -696,9 +696,28 @@ impl BleCentral {
 
     /// Current live links and when each came up, for reconciling a lagged
     /// event stream. Sorted by id.
+    ///
+    /// On Linux a phone that connected in has no writer of its own: BlueZ
+    /// notifies all subscribers through `in:bluez`, and each phone only shows
+    /// up as a `Connected { id: "in:<ADDRESS>" }` event. Its row is therefore
+    /// added here from the GATT server's write table while the shared
+    /// session is live, so recovery restores the same rows.
     pub async fn link_snapshot(&self) -> Vec<(String, Instant)> {
-        let mut links: Vec<(String, Instant)> =
-            self.links.lock().await.iter().map(|(id, link)| (id.clone(), link.since)).collect();
+        let (mut links, shared_inbound) = {
+            let links = self.links.lock().await;
+            let links: Vec<(String, Instant)> = links.iter().map(|(id, link)| (id.clone(), link.since)).collect();
+            let shared_inbound = links.iter().any(|(id, _)| id == "in:bluez");
+            (links, shared_inbound)
+        };
+        #[cfg(target_os = "linux")]
+        if shared_inbound {
+            let server = self.server.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(server) = server.as_ref() {
+                links.extend(server.phone_links(Instant::now()));
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = shared_inbound;
         links.sort_by(|a, b| a.0.cmp(&b.0));
         links
     }

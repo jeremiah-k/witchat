@@ -305,7 +305,11 @@ fn main() -> Result<()> {
 /// Before anything reads a key: the optional Linux passphrase.
 #[cfg(target_os = "linux")]
 fn unlock_keys(args: &Args) -> Result<()> {
-    let ask = passphrase_gate::Ask { file: args.passphrase_file.clone(), prompt: args.passphrase };
+    let ask = passphrase_gate::Ask {
+        file: args.passphrase_file.clone(),
+        prompt: args.passphrase,
+        allow_terminal: !args.headless_mesh,
+    };
     let result = passphrase_gate::start(ask, key_protect::linux_keyring_available());
     if let Err(err) = &result {
         let windowed =

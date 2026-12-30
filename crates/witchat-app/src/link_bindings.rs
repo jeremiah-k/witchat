@@ -102,8 +102,12 @@ impl LinkBindings {
     pub fn reconcile(&mut self, live: &[(String, std::time::Instant)]) -> Vec<String> {
         let live_ids: std::collections::HashSet<&str> = live.iter().map(|(id, _)| id.as_str()).collect();
         let shared_inbound = live_ids.contains("in:bluez");
+        let shared_replaced = live
+            .iter()
+            .any(|(id, up_at)| id == "in:bluez" && self.links.get(id).is_some_and(|link| link.up_at != *up_at));
         self.links.retain(|id, _| {
-            live_ids.contains(id.as_str()) || (shared_inbound && id.starts_with("in:") && id != "in:bluez")
+            live_ids.contains(id.as_str())
+                || (shared_inbound && !shared_replaced && id.starts_with("in:") && id != "in:bluez")
         });
         let mut changed = Vec::new();
         for (id, up_at) in live {
@@ -237,5 +241,18 @@ mod tests {
         let changed = b.reconcile(&[("out".into(), t0)]);
         assert!(changed.is_empty());
         assert_eq!(b.degree(), 1, "shared session ended: per-phone rows drop");
+    }
+
+    #[test]
+    fn reconcile_drops_per_phone_rows_when_the_shared_session_is_replaced() {
+        let t0 = Instant::now();
+        let mut b = LinkBindings::default();
+        b.up("in:bluez", t0);
+        b.up("in:AA", t0);
+        b.bind("in:AA", "p1");
+        let changed = b.reconcile(&[("in:bluez".into(), t0 + Duration::from_secs(5))]);
+        assert_eq!(changed, ["in:bluez"]);
+        assert!(!b.views().iter().any(|view| view.id == "in:AA"), "old phone rows go with the old session");
+        assert_eq!(b.degree(), 1);
     }
 }

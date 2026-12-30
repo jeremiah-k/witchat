@@ -35,6 +35,9 @@ pub struct Ask {
     pub file: Option<PathBuf>,
     /// `--passphrase`: set one up on the terminal if there is none yet.
     pub prompt: bool,
+    /// False for modes whose stdin is a protocol stream (headless): never
+    /// prompt on the terminal, even when stdin looks interactive.
+    pub allow_terminal: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -106,7 +109,7 @@ pub fn start(ask: Ask, keyring: bool) -> Result<()> {
     }
     let credential = std::env::var_os("CREDENTIALS_DIRECTORY").map(|dir| PathBuf::from(dir).join(CREDENTIAL));
     let credential = credential.filter(|p| p.exists());
-    let tty = std::io::stdin().is_terminal();
+    let tty = ask.allow_terminal && std::io::stdin().is_terminal();
     let file = path().context("no data directory for passphrase.json")?;
     let prompt = Prompt { ask: &mut ask_terminal, tell: &mut say };
     let unlocked = match plan(file.exists(), ask.file, credential, ask.prompt, tty) {

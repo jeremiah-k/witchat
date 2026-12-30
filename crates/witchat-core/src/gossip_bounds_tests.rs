@@ -382,3 +382,24 @@ fn capped_fragment_answers_rotate_past_a_saturated_filter() {
     assert!(first.union(&second).count() == 40, "successive capped replies cover every held piece");
     assert!(first.intersection(&second).count() < 32, "the second reply is not the first slice again");
 }
+
+#[test]
+fn capped_fragment_answers_track_each_requester_separately() {
+    let now = now_millis();
+    let mut gossip = Gossip::default();
+    for i in 0..64u8 {
+        let piece =
+            Fragment { id: [i; 8], index: 0, total: 1, original_type: MessageType::Message as u8, data: vec![i; 3] };
+        gossip.seen(&typed(MessageType::Fragment, piece.encode(), now), now);
+    }
+    let req = RequestSync { types: Some(fragment_types()), ..RequestSync::empty_ask() };
+    let ids = |packets: Vec<Packet>| -> std::collections::HashSet<Vec<u8>> {
+        packets.iter().map(|p| p.payload[..8].to_vec()).collect()
+    };
+    let a1 = ids(gossip.answer_for(Some("peer-a"), &req, now));
+    let b1 = ids(gossip.answer_for(Some("peer-b"), &req, now));
+    let a2 = ids(gossip.answer_for(Some("peer-a"), &req, now));
+    let b2 = ids(gossip.answer_for(Some("peer-b"), &req, now));
+    assert_eq!(a1.union(&a2).count(), 64, "peer-a advances across both halves");
+    assert_eq!(b1.union(&b2).count(), 64, "peer-b advances across both halves");
+}

@@ -131,7 +131,7 @@ impl MeshRouter {
             return;
         }
         let now_ms = witchat_protocol::packet::now_millis();
-        let mut reply = self.gossip.answer(&req, now_ms);
+        let mut reply = self.gossip.answer_for(Some(&sender.hex), &req, now_ms);
         if self.public_only {
             reply.retain(|p| self.allows_public_packet(p));
         }

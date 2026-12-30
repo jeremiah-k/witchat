@@ -73,9 +73,9 @@ pub(crate) struct Gossip {
     asked_fragments: HashMap<String, Instant>,
     pub(crate) asked_boards: HashMap<String, Instant>,
     answered: HashMap<String, VecDeque<Instant>>,
-    /// Rotates capped fragment replies so a saturated request filter still
-    /// advances through pieces the requester has not yet acknowledged.
-    fragment_cursor: usize,
+    /// Per-requester rotation for capped fragment replies so a saturated
+    /// request filter still advances through pieces the requester lacks.
+    fragment_cursors: HashMap<String, usize>,
 }
 
 /// Counters for the debug tab and the health log line.
@@ -286,7 +286,14 @@ impl Gossip {
 
     /// Packets the requester lacks, ready to send (TTL 0, marked as a sync
     /// reply). Packets are otherwise unchanged: the signature covers them.
+    #[cfg(test)]
     pub(crate) fn answer(&mut self, req: &RequestSync, now_ms: u64) -> Vec<Packet> {
+        self.answer_for(None, req, now_ms)
+    }
+
+    /// Like [`Self::answer`], tracking capped fragment reply progress per
+    /// requester so concurrent neighbours do not consume each other's turns.
+    pub(crate) fn answer_for(&mut self, requester: Option<&str>, req: &RequestSync, now_ms: u64) -> Vec<Packet> {
         self.prune(now_ms);
         let have = Membership::new(req.p, req.m, &req.data);
         let mut out = Vec::new();
@@ -323,10 +330,21 @@ impl Gossip {
             held.sort_by_key(|p| (std::cmp::Reverse(p.timestamp), gcs::packet_id(p)));
             let len = held.len();
             if len > 0 {
-                let start = self.fragment_cursor % len;
+                let cursor_key = requester.unwrap_or("").to_owned();
+                let cursor = self.fragment_cursors.get(&cursor_key).copied().unwrap_or(0);
+                let start = cursor % len;
                 let take = FRAGMENTS_PER_ANSWER.min(len);
-                out.extend((0..take).map(|offset| held[(start + offset) % len].clone()));
-                self.fragment_cursor = (start + take) % len;
+                let selected: Vec<Packet> = (0..take).map(|offset| held[(start + offset) % len].clone()).collect();
+                out.extend(selected);
+                let next = (start + take) % len;
+                if next == 0 {
+                    self.fragment_cursors.remove(&cursor_key);
+                } else {
+                    if self.fragment_cursors.len() >= 256 && !self.fragment_cursors.contains_key(&cursor_key) {
+                        self.fragment_cursors.clear();
+                    }
+                    self.fragment_cursors.insert(cursor_key, next);
+                }
             }
         }
         for packet in &mut out {

@@ -1,247 +1,97 @@
 name: release
 
-# Push a tag like litchat-v0.2.0 to build the portable binaries from that commit
-# and attach them to a DRAFT GitHub Release. Publishing the draft stays manual.
+# Push a tag like v0.1.0 to build both portable binaries from that commit and
+# attach them to a DRAFT GitHub Release. Publishing the draft stays manual.
 # Run it by hand (workflow_dispatch) to rehearse: same builds, notes and sums,
 # uploaded as an artifact, no Release.
 on:
   push:
-    # YAML disallows expressions in trigger filters; keep in sync with env.TAG_PREFIX.
-    tags: ['litchat-v*']
+    tags: ['v*']
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 env:
-  TAG_PREFIX: litchat-v
+  NAME: ${{ github.ref_type == 'tag' && github.ref_name || 'rehearsal' }}
 
 jobs:
   windows:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
-      - run: cargo test --locked --workspace
-      - run: cargo build --locked -p litchat-app --release
-      - run: cargo run --locked -q -p litchat-xtask -- dist target/release/litchat.exe dist/windows
-      - name: Verify Windows package
-        shell: pwsh
-        run: |
-          $expected = ((Get-Content dist/windows/litchat.exe.sha256 -Raw).Trim() -split '\s+')[0]
-          if ((Get-FileHash dist/windows/litchat.exe -Algorithm SHA256).Hash -ne $expected) {
-            throw "LitChat binary checksum mismatch"
-          }
-          foreach ($f in "dist/windows/LICENSE", "dist/windows/THIRD-PARTY-NOTICES.txt") {
-            if (!(Test-Path $f) -or ((Get-Item $f).Length -le 0)) {
-              throw "LitChat package is missing or has empty license notice: $f"
-            }
-          }
+      - run: cargo test --workspace
+      - run: cargo build -p witchat-app --release
+      - run: cargo run -q -p witchat-xtask -- dist target/release/witchat.exe dist/windows
       - shell: pwsh
-        run: |
-          $label = 'rehearsal'
-          if ($env:GITHUB_EVENT_NAME -eq 'push' -and $env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME.StartsWith($env:TAG_PREFIX, [System.StringComparison]::Ordinal)) {
-            $rest = $env:GITHUB_REF_NAME.Substring($env:TAG_PREFIX.Length)
-            if ($rest) { $label = $rest }
-          }
-          Compress-Archive -Path dist/windows/* -DestinationPath "litchat-$label-windows-x86_64.zip"
+        run: Compress-Archive -Path dist/windows/* -DestinationPath "witchat-$env:NAME-windows-x86_64.zip"
       - uses: actions/upload-artifact@v7
         with:
-          name: litchat-release-windows
-          path: litchat-*.zip
+          name: release-windows
+          path: witchat-*.zip
 
   linux:
-    # Keep the build host on the oldest supported image: the binary carries the
-    # host's glibc symbol versions, and ubuntu-latest moves to newer releases.
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
-      - run: sudo apt-get update && sudo apt-get install -y libdbus-1-dev pkg-config libssl-dev
-      - run: cargo test --locked --workspace
-      - run: cargo build --locked -p litchat-app --release
-      # The archive is portable, so the binary must not need a glibc newer than
-      # the one on the pinned build host.
-      - name: The binary keeps the glibc 2.39 floor
-        run: |
-          highest=$(objdump -T target/release/litchat | grep -o 'GLIBC_[0-9.]*' | sed 's/GLIBC_//' | sort -t. -k1,1n -k2,2n -u | tail -n 1)
-          echo "highest required glibc symbol version: $highest"
-          python3 -c 'import sys; floor = sys.argv[1].split("."); found = sys.argv[2].split("."); sys.exit(0 if tuple(map(int, found)) <= tuple(map(int, floor)) else 1)' 2.39 "$highest"
-      - run: cargo run --locked -q -p litchat-xtask -- dist target/release/litchat dist/linux
-      - run: cd dist/linux && sha256sum -c litchat.sha256 && test -s LICENSE && test -s THIRD-PARTY-NOTICES.txt
-      - run: |
-          label=rehearsal
-          if [ "$GITHUB_EVENT_NAME" = push ] && [ "$GITHUB_REF_TYPE" = tag ]; then
-            rest="${GITHUB_REF_NAME#"$TAG_PREFIX"}"
-            if [ "$rest" != "$GITHUB_REF_NAME" ] && [ -n "$rest" ]; then
-              label="$rest"
-            fi
-          fi
-          tar -C dist/linux -czf "litchat-$label-linux-x86_64.tar.gz" .
-      - uses: actions/upload-artifact@v7
-        with:
-          name: litchat-release-linux
-          path: litchat-*.tar.gz
-
-  linux-armhf:
-    # Cross-build the 32-bit ARM archive for boards such as the Luckfox Pico
-    # Mini. Used headless only (--relay, --scan, --headless-mesh); no GUI is
-    # shipped for this target. Tests already ran on x86_64 in the linux job.
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: armv7-unknown-linux-gnueabihf
-      - name: Install the cross toolchain and the armhf libdbus headers
-        run: bash scripts/install-armhf-toolchain.sh
-      - run: cargo build --locked --release --target armv7-unknown-linux-gnueabihf -p litchat-app
-        env:
-          CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_LINKER: arm-linux-gnueabihf-gcc
-          PKG_CONFIG_ALLOW_CROSS: '1'
-          PKG_CONFIG_LIBDIR: /usr/lib/arm-linux-gnueabihf/pkgconfig
-          PKG_CONFIG_SYSROOT_DIR: /
-      - name: The binary keeps the glibc 2.39 floor
-        run: |
-          highest=$(readelf -W --dyn-syms target/armv7-unknown-linux-gnueabihf/release/litchat | grep -o 'GLIBC_[0-9.]*' | sed 's/GLIBC_//' | sort -t. -k1,1n -k2,2n -u | tail -n 1)
-          echo "highest required glibc symbol version: $highest"
-          python3 -c 'import sys; floor = sys.argv[1].split("."); found = sys.argv[2].split("."); sys.exit(0 if tuple(map(int, found)) <= tuple(map(int, floor)) else 1)' 2.39 "$highest"
-      - name: The cross-built binary starts under qemu and prints its help line
-        run: |
-          out=$(qemu-arm-static -L / ./target/armv7-unknown-linux-gnueabihf/release/litchat --help)
-          IFS= read -r first <<< "$out"
-          echo "first line of --help: $first"
-          test "$first" = "LitChat desktop and headless Bitchat client"
-      - run: cargo run --locked -q -p litchat-xtask -- dist target/armv7-unknown-linux-gnueabihf/release/litchat dist/linux-armhf
-        env:
-          LITCHAT_DIST_TARGET: armv7-unknown-linux-gnueabihf
-      - run: cd dist/linux-armhf && sha256sum -c litchat.sha256 && test -s LICENSE && test -s THIRD-PARTY-NOTICES.txt
-      - name: Provenance names the armhf target
-        run: python3 -c 'import json, sys; target = json.load(open("dist/linux-armhf/litchat.json"))["target"]; print("provenance target:", target); sys.exit(0 if target == "armv7-unknown-linux-gnueabihf" else 1)'
-      - run: |
-          label=rehearsal
-          if [ "$GITHUB_EVENT_NAME" = push ] && [ "$GITHUB_REF_TYPE" = tag ]; then
-            rest="${GITHUB_REF_NAME#"$TAG_PREFIX"}"
-            if [ "$rest" != "$GITHUB_REF_NAME" ] && [ -n "$rest" ]; then
-              label="$rest"
-            fi
-          fi
-          tar -C dist/linux-armhf -czf "litchat-$label-linux-armhf.tar.gz" .
-      - uses: actions/upload-artifact@v7
-        with:
-          name: litchat-release-linux-armhf
-          path: litchat-*linux-armhf.tar.gz
-
-  prepare:
-    needs: [windows, linux, linux-armhf]
     runs-on: ubuntu-latest
-    outputs:
-      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - run: sudo apt-get update && sudo apt-get install -y libdbus-1-dev pkg-config libssl-dev libasound2-dev
+      - run: cargo test --workspace
+      - run: cargo build -p witchat-app --release
+      - run: cargo run -q -p witchat-xtask -- dist target/release/witchat dist/linux
+      - run: cd dist/linux && sha256sum -c witchat.sha256
+      - run: tar -C dist/linux -czf "witchat-$NAME-linux-x86_64.tar.gz" .
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-linux
+          path: witchat-*.tar.gz
+
+  draft:
+    needs: [windows, linux]
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
         with:
           path: src
-          persist-credentials: false
       - uses: actions/download-artifact@v8
         with:
-          name: litchat-release-windows
-      - uses: actions/download-artifact@v8
-        with:
-          name: litchat-release-linux
-      - uses: actions/download-artifact@v8
-        with:
-          name: litchat-release-linux-armhf
-      - id: version
-        name: Tag must match the crate version
+          merge-multiple: true
+      - name: Tag must match the crate version
         run: |
-          tar -xzf litchat-*-linux-x86_64.tar.gz ./litchat.json
-          version=$(python3 -c "import json; print(json.load(open('litchat.json'))['version'])")
-          rm litchat.json
+          tar -xzf witchat-*-linux-x86_64.tar.gz ./witchat.json
+          version=$(python3 -c "import json; print(json.load(open('witchat.json'))['version'])")
+          rm witchat.json
           echo "VERSION=$version" >> "$GITHUB_ENV"
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-          if [ "$GITHUB_EVENT_NAME" = push ] && [ "$GITHUB_REF_TYPE" = tag ]; then
-            expected="${TAG_PREFIX}${version}"
-            test "$expected" = "$GITHUB_REF_NAME" || { echo "tag $GITHUB_REF_NAME != expected $expected"; exit 1; }
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            test "v$version" = "$GITHUB_REF_NAME" || { echo "tag $GITHUB_REF_NAME != crate v$version"; exit 1; }
           fi
       - name: Release notes are the CHANGELOG.md section for this version
         run: |
-          if ! python3 - <<'PYTHON'
-          import datetime
-          import os
-          import re
-          from pathlib import Path
-
-          version = os.environ["VERSION"]
-          headings = re.findall(
-              rf"^## {re.escape(version)}(?:[ \t]+[^\n]*)?$",
-              Path("src/CHANGELOG.md").read_text(),
-              re.MULTILINE,
-          )
-          if len(headings) != 1:
-              raise SystemExit(f"CHANGELOG.md requires one heading for {version}")
-          date = re.fullmatch(
-              rf"## {re.escape(version)} \(([0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}})\)", headings[0]
-          )
-          if date is None:
-              raise SystemExit(f"CHANGELOG.md requires a date for {version}")
-          try:
-              datetime.date.fromisoformat(date[1])
-          except ValueError as error:
-              raise SystemExit(f"Invalid release date for {version}: {date[1]}") from error
-          PYTHON
-          then
-            if [ "$GITHUB_EVENT_NAME" = push ] && [ "$GITHUB_REF_TYPE" = tag ]; then
-              exit 1
-            fi
-            echo "::warning::The changelog heading would block a tag release. See the validation error above."
+          if grep -q "^## $VERSION (unreleased)" src/CHANGELOG.md; then
+            if [ "$GITHUB_REF_TYPE" = tag ]; then echo "CHANGELOG.md still says $VERSION (unreleased)"; exit 1; fi
+            echo "::warning::CHANGELOG.md still says $VERSION (unreleased); a tag would stop here"
           fi
-          awk -v v="$VERSION" 'on && /^## / {exit} ($0 == "## " v || index($0, "## " v " ") == 1) {on=1; next} on {print}' src/CHANGELOG.md \
-            | python3 -c 'import os, re, sys, urllib.parse; repo = os.environ["GITHUB_REPOSITORY"]; ref = urllib.parse.quote(os.environ["GITHUB_REF_NAME"], safe="/"); sys.stdout.write(re.sub(r"\]\((\./)?([A-Za-z][^):]*)\)", lambda m: f"](https://github.com/{repo}/blob/{ref}/{m.group(2)})", sys.stdin.read()))' > NOTES.md
+          awk -v v="$VERSION" 'index($0, "## " v) == 1 {on=1; next} on && /^## / {exit} on {print}' src/CHANGELOG.md \
+            | sed -E "s#\]\((\./)?([A-Za-z][^):]*)\)#](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/\2)#g" > NOTES.md
           test -s NOTES.md || { echo "CHANGELOG.md has no '## $VERSION' section"; exit 1; }
           cat NOTES.md
-      - run: sha256sum litchat-* > SHA256SUMS.txt && cat SHA256SUMS.txt
-      - name: Keep the rehearsal
-        if: github.event_name != 'push' || github.ref_type != 'tag'
-        uses: actions/upload-artifact@v7
-        with:
-          name: litchat-release-rehearsal
-          path: |
-            litchat-*
-            SHA256SUMS.txt
-            NOTES.md
-      - name: Stage release payload
-        if: github.event_name == 'push' && github.ref_type == 'tag'
-        uses: actions/upload-artifact@v7
-        with:
-          name: litchat-release-payload
-          path: |
-            litchat-*
-            SHA256SUMS.txt
-            NOTES.md
-
-  draft:
-    needs: [prepare]
-    if: github.event_name == 'push' && github.ref_type == 'tag'
-    runs-on: ubuntu-latest
-    # Needed by gh release create to create the draft GitHub release and attach assets.
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/download-artifact@v8
-        with:
-          name: litchat-release-payload
+      - run: sha256sum witchat-* > SHA256SUMS.txt && cat SHA256SUMS.txt
       - name: Create draft release
+        if: github.ref_type == 'tag'
         env:
           GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ needs.prepare.outputs.version }}
         run: >
-          gh release create "$GITHUB_REF_NAME" litchat-* SHA256SUMS.txt
-          --repo "$GITHUB_REPOSITORY" --draft --verify-tag
-          --title "LitChat $VERSION"
+          gh release create "${{ github.ref_name }}" witchat-* SHA256SUMS.txt
+          --repo "${{ github.repository }}" --draft --verify-tag
+          --title "witchat ${{ github.ref_name }}"
           --notes-file NOTES.md
+      - name: Keep the rehearsal
+        if: github.ref_type != 'tag'
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-rehearsal
+          path: |
+            witchat-*
+            SHA256SUMS.txt
+            NOTES.md

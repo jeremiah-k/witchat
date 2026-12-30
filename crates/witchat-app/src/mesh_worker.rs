@@ -395,13 +395,13 @@ impl Worker {
                 tracing::debug!(%name, "radio saw a bitchat advertiser");
                 send(evt_tx, UiEvent::Linking { id, name });
             }
-            BleEvent::Connected { id, name } => {
+            BleEvent::Connected { id, name, since } => {
                 tracing::info!(%name, "BLE link up");
                 if id.starts_with("in:") && self.advertise.phone_subscribed() {
                     tracing::info!(%name, "BLE role: a phone came back to our service; keeping it");
                     self.report_role(self.diag.role.clone());
                 }
-                self.out.links().up(&id, std::time::Instant::now());
+                self.out.links().up(&id, since);
                 send(&self.evt_tx, UiEvent::LinkUp { id: id.clone(), name });
                 // Phones list us as soon as they hear an announce; do not
                 // make a returning peer wait for the 15 s timer.

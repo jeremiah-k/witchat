@@ -191,7 +191,11 @@ mod server {
                 // while the shared notify session is up.
                 let shared_up = self.ctx.links.try_lock().ok().is_some_and(|links| links.contains_key(SHARED_LINK));
                 if shared_up {
-                    let _ = self.ctx.events.send(BleEvent::Connected { name: from.clone(), id: from.clone() });
+                    let _ = self.ctx.events.send(BleEvent::Connected {
+                        name: from.clone(),
+                        id: from.clone(),
+                        since: Instant::now(),
+                    });
                 }
             }
             let frames = {
@@ -209,9 +213,14 @@ mod server {
         async fn serve(&self, mut notifier: CharacteristicNotifier) {
             let (tx, mut rx) = mpsc::channel::<Vec<u8>>(LINK_QUEUE);
             let limit = Arc::new(LinkLimit::shared(self.payload.clone()));
-            self.ctx.links.lock().await.insert(SHARED_LINK.into(), Link::new(tx.clone(), limit));
+            let since = {
+                let mut links = self.ctx.links.lock().await;
+                links.insert(SHARED_LINK.into(), Link::new(tx.clone(), limit));
+                links.get(SHARED_LINK).map(|l| l.since()).unwrap_or_else(Instant::now)
+            };
             info!("phone subscribed to our GATT server");
-            let _ = self.ctx.events.send(BleEvent::Connected { name: SHARED_LINK.into(), id: SHARED_LINK.into() });
+            let _ =
+                self.ctx.events.send(BleEvent::Connected { name: SHARED_LINK.into(), id: SHARED_LINK.into(), since });
             let stopped = notifier.stopped();
             tokio::pin!(stopped);
             'session: loop {

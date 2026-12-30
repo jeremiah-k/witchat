@@ -214,6 +214,9 @@ impl<S: HeadlessRadio> Node<S> {
         self.reason = (!ready).then_some(detail);
         if ready {
             self.advertise.radio_back(Instant::now());
+            if snapshot.links.iter().any(|(id, _)| id.starts_with("in:")) {
+                self.advertise.phone_subscribed();
+            }
         } else {
             self.advertise.radio_off();
         }
@@ -245,12 +248,12 @@ impl<S: HeadlessRadio> Node<S> {
             }
             BleEvent::PeerFound { .. } => {}
             BleEvent::Report(_) => {} // handled by a fresh snapshot in run_node
-            BleEvent::Connected { id, name } => {
+            BleEvent::Connected { id, name, since } => {
                 tracing::info!(%name, "BLE link up");
                 if id.starts_with("in:") {
                     self.advertise.phone_subscribed();
                 }
-                self.out.links().up(&id, Instant::now());
+                self.out.links().up(&id, since);
                 self.send_announce();
                 self.out.flush_spool();
                 self.radio_state();

@@ -39,6 +39,10 @@ pub enum BleEvent {
     Connected {
         id: String,
         name: String,
+        /// When the link came up, from the radio that owns the link: the same
+        /// clock `BleCentral::link_snapshot` reports, so reconciliation can
+        /// tell an unchanged instance from one that was replaced.
+        since: Instant,
     },
     Disconnected(String),
     Error(String),
@@ -157,6 +161,11 @@ pub(crate) struct Link {
 impl Link {
     pub(crate) fn new(tx: tokio::sync::mpsc::Sender<Vec<u8>>, limit: Arc<LinkLimit>) -> Self {
         Self { tx, limit, since: Instant::now(), heard: None, peripheral: None, frames_out: 0, bytes_out: 0 }
+    }
+
+    /// When this link instance came up.
+    pub(crate) fn since(&self) -> Instant {
+        self.since
     }
 
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -627,12 +636,16 @@ impl BleCentral {
         }
         let ctx = WriterCtx { links: self.links.clone(), backoff: self.backoff.clone(), events: self.events.clone() };
         let tx = writer::spawn(id.clone(), peripheral.clone(), characteristic, limit.clone(), ctx);
-        self.links.lock().await.insert(id.clone(), Link::outbound(tx, limit, heard, peripheral));
+        let since = {
+            let mut links = self.links.lock().await;
+            links.insert(id.clone(), Link::outbound(tx, limit, heard, peripheral));
+            links.get(&id).map(|l| l.since).unwrap_or_else(Instant::now)
+        };
         self.backoff.lock().await.succeeded(&id);
         self.denials.lock().await.linked();
         self.stalls.lock().await.linked();
         self.jammed.lock().await.linked();
-        let _ = self.events.send(BleEvent::Connected { id, name });
+        let _ = self.events.send(BleEvent::Connected { id, name, since });
         Ok(())
     }
 

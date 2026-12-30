@@ -149,6 +149,43 @@ fn a_public_file_over_the_api_limit_is_refused_before_relay() {
 }
 
 #[test]
+fn mixed_live_and_replayed_fragments_report_gossip_provenance() {
+    let alice = MeshRouter::new_public(Identity::generate("alice"));
+    let mut bob = MeshRouter::new_public(Identity::generate("bob"));
+    bob.ingest_packet(alice.build_announce().unwrap());
+    let text = "a public message long enough to require more than one fragment for this test";
+    let packet = alice.build_public_message_at(text, witchat_protocol::packet::now_millis()).unwrap();
+    let pieces = witchat_protocol::split_packet(&packet, Some(64)).unwrap();
+    assert!(pieces.len() > 1, "the fixture needs fragments");
+    assert!(bob.build_request_sync(&alice.local_peer_id()).is_some());
+    let last = pieces.len() - 1;
+    let mut final_ingest = Ingest::default();
+    for (index, mut piece) in pieces.into_iter().enumerate() {
+        if index == 0 {
+            piece.is_rsr = true;
+        }
+        final_ingest = bob.ingest_packet(piece);
+        if index < last {
+            assert!(final_ingest.events.is_empty(), "the stream is still incomplete");
+        }
+    }
+    assert!(matches!(final_ingest.public_message, Some(PublicMessageEvidence { gossip: true, .. })));
+    assert!(final_ingest.events.iter().any(|e| matches!(e, MeshEvent::PublicMessage(line) if line.content == text)));
+}
+
+#[test]
+fn public_file_fragments_are_remembered_for_repair() {
+    let alice = MeshRouter::new_public_with_files(Identity::generate("alice"));
+    let mut bob = MeshRouter::new_public_with_files(Identity::generate("bob"));
+    bob.ingest_packet(alice.build_announce().unwrap());
+    let file = alice.build_public_file(&gif()).unwrap();
+    let pieces = witchat_protocol::split_packet(&file, Some(64)).unwrap();
+    assert!(pieces.len() > 1, "the fixture needs fragments");
+    bob.ingest_packet(pieces[0].clone());
+    assert_eq!(bob.sync_stats().held_fragments, 1, "received file fragments stay in the repair filter");
+}
+
+#[test]
 fn a_public_sync_request_with_private_type_bits_is_refused() {
     let alice = MeshRouter::new(Identity::generate("alice"));
     let mut bob = MeshRouter::new_public(Identity::generate("bob"));

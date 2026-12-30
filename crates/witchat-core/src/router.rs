@@ -218,7 +218,17 @@ impl MeshRouter {
     }
 
     fn ingest_packet_via(&mut self, packet: Packet, neighbor: Option<&PeerId>) -> Ingest {
+        self.ingest_packet_via_with_provenance(packet, neighbor, false)
+    }
+
+    fn ingest_packet_via_with_provenance(
+        &mut self,
+        packet: Packet,
+        neighbor: Option<&PeerId>,
+        any_fragment_rsr: bool,
+    ) -> Ingest {
         let mut out = Ingest::default();
+        let gossip = any_fragment_rsr || packet.is_rsr;
         if self.public_only && !self.allows_public_packet(&packet) {
             self.drop_packet("outside public mesh scope");
             return out;
@@ -280,7 +290,7 @@ impl MeshRouter {
                         self.drop_packet("fragment not allowed");
                         return out;
                     }
-                    if !request_sync && !(self.public_only && frag.original_type == MessageType::FileTransfer as u8) {
+                    if !request_sync {
                         self.remember_public(&packet);
                     }
                     // Sync hands our own pieces back; keep them for gossip,
@@ -295,8 +305,8 @@ impl MeshRouter {
                     };
                     // The whole packet is judged again, as iOS: a sync
                     // reply must be one sync serves, from the peer we asked.
-                    if let Some(reassembled) = self.assembler.ingest(envelope, frag) {
-                        return self.ingest_packet_via(reassembled, neighbor);
+                    if let Some((reassembled, any_rsr)) = self.assembler.ingest_with_provenance(envelope, frag) {
+                        return self.ingest_packet_via_with_provenance(reassembled, neighbor, any_rsr);
                     }
                 }
                 None => {
@@ -321,7 +331,7 @@ impl MeshRouter {
         }
         self.count_received(type_name);
         let sender_hex = sender.hex.clone();
-        self.dispatch(sender, packet, &mut out);
+        self.dispatch(sender, packet, &mut out, gossip);
         if out.public_file.is_some() {
             if let Some(key) = file_key {
                 self.mark_key_seen(key);
@@ -347,7 +357,7 @@ impl MeshRouter {
         self.drop_packet("announce unverified");
     }
 
-    fn dispatch(&mut self, sender: PeerId, packet: Packet, out: &mut Ingest) {
+    fn dispatch(&mut self, sender: PeerId, packet: Packet, out: &mut Ingest, gossip: bool) {
         match MessageType::from_u8(packet.type_id) {
             Some(MessageType::Announce) if packet.is_rsr => match Announcement::decode(&packet.payload) {
                 Some(ann) => {
@@ -426,11 +436,11 @@ impl MeshRouter {
                 out.relay = self.maybe_relay(&packet);
             }
             Some(MessageType::Leave) => self.handle_leave(sender, &packet, out),
-            Some(MessageType::Message) => self.handle_public_message(&sender, &packet, out),
+            Some(MessageType::Message) => self.handle_public_message(&sender, &packet, out, gossip),
             Some(MessageType::NoiseHandshake) => self.handle_handshake(&sender, &packet, out),
             Some(MessageType::NoiseEncrypted) => self.handle_encrypted(&sender, &packet, out),
             Some(MessageType::RequestSync) => self.handle_request_sync(&sender, &packet, out),
-            Some(MessageType::FileTransfer) => self.handle_file(&sender, &packet, out),
+            Some(MessageType::FileTransfer) => self.handle_file(&sender, &packet, out, gossip),
             Some(MessageType::VoiceFrame) => self.handle_public_voice(&sender, &packet, out),
             Some(MessageType::Ping) => self.on_ping(&sender, &packet, out),
             Some(MessageType::Pong) => self.on_pong(&sender, &packet, out),

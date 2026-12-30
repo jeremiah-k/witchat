@@ -73,6 +73,9 @@ pub(crate) struct Gossip {
     asked_fragments: HashMap<String, Instant>,
     pub(crate) asked_boards: HashMap<String, Instant>,
     answered: HashMap<String, VecDeque<Instant>>,
+    /// Rotates capped fragment replies so a saturated request filter still
+    /// advances through pieces the requester has not yet acknowledged.
+    fragment_cursor: usize,
 }
 
 /// Counters for the debug tab and the health log line.
@@ -318,7 +321,13 @@ impl Gossip {
                 .filter(|p| wanted(p) && Self::usable_fragment(p) && !have.might_contain(&gcs::packet_id(p)))
                 .collect();
             held.sort_by_key(|p| (std::cmp::Reverse(p.timestamp), gcs::packet_id(p)));
-            out.extend(held.into_iter().take(FRAGMENTS_PER_ANSWER).cloned());
+            let len = held.len();
+            if len > 0 {
+                let start = self.fragment_cursor % len;
+                let take = FRAGMENTS_PER_ANSWER.min(len);
+                out.extend((0..take).map(|offset| held[(start + offset) % len].clone()));
+                self.fragment_cursor = (start + take) % len;
+            }
         }
         for packet in &mut out {
             packet.ttl = 0;

@@ -44,14 +44,14 @@ fn freshness_edges() {
 fn stale_group_messages_bundles_and_fragments_are_not_kept() {
     let now = now_millis();
     let mut gossip = Gossip::default();
+    let fresh_piece =
+        Fragment { id: [2; 8], index: 0, total: 1, original_type: MessageType::Message as u8, data: vec![2; 3] };
     gossip.seen(&typed(MessageType::GroupMessage, vec![1], now - PUBLIC_MESSAGE_MAX_AGE_MS - 1), now);
     gossip.seen(&bundle(1, 1, now - BUNDLE_MAX_AGE_MS - 1), now);
-    gossip.seen(&typed(MessageType::Fragment, vec![2; 16], now - MAX_AGE_MS - 1), now);
+    gossip.seen(&typed(MessageType::Fragment, fresh_piece.encode(), now - MAX_AGE_MS - 1), now);
     assert_eq!((gossip.group_messages.len(), gossip.bundles.len(), gossip.fragments.len()), (0, 0, 0));
     gossip.seen(&typed(MessageType::GroupMessage, vec![1], now), now);
     gossip.seen(&bundle(1, 1, now), now);
-    let fresh_piece =
-        Fragment { id: [2; 8], index: 0, total: 1, original_type: MessageType::Message as u8, data: vec![2; 3] };
     gossip.seen(&typed(MessageType::Fragment, fresh_piece.encode(), now), now);
     assert_eq!((gossip.group_messages.len(), gossip.bundles.len(), gossip.fragments.len()), (1, 1, 1));
 }
@@ -357,4 +357,28 @@ fn board_replies_honour_since_and_the_filter() {
     assert!(holder.board_replies(&later, now).is_empty());
     let holds = RequestSync { types, ..request(&[&post], 0, false) };
     assert!(holder.board_replies(&holds, now).is_empty());
+}
+
+#[test]
+fn capped_fragment_answers_rotate_past_a_saturated_filter() {
+    let now = now_millis();
+    let mut gossip = Gossip::default();
+    for i in 0..40u8 {
+        let piece =
+            Fragment { id: [i; 8], index: 0, total: 1, original_type: MessageType::Message as u8, data: vec![i; 3] };
+        gossip.seen(&typed(MessageType::Fragment, piece.encode(), now), now);
+    }
+    assert_eq!(gossip.fragments.len(), 40);
+    let req = RequestSync { types: Some(fragment_types()), ..RequestSync::empty_ask() };
+    let first = gossip.answer(&req, now);
+    let second = gossip.answer(&req, now);
+    let ids = |packets: &[Packet]| -> std::collections::HashSet<Vec<u8>> {
+        packets.iter().map(|p| p.payload[..8].to_vec()).collect()
+    };
+    let first = ids(&first);
+    let second = ids(&second);
+    assert_eq!(first.len(), 32);
+    assert_eq!(second.len(), 32);
+    assert!(first.union(&second).count() == 40, "successive capped replies cover every held piece");
+    assert!(first.intersection(&second).count() < 32, "the second reply is not the first slice again");
 }

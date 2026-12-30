@@ -16,7 +16,7 @@ pub(crate) const PUBLIC_MESSAGE_MAX_AGE_MS: u64 = 6 * 60 * 60 * 1000;
 
 impl MeshRouter {
     /// A rejected message is neither shown, stored for sync, nor relayed.
-    pub(crate) fn handle_public_message(&mut self, sender: &PeerId, packet: &Packet, out: &mut Ingest) {
+    pub(crate) fn handle_public_message(&mut self, sender: &PeerId, packet: &Packet, out: &mut Ingest, gossip: bool) {
         let age_ms = now_millis().saturating_sub(packet.timestamp);
         if age_ms > PUBLIC_MESSAGE_MAX_AGE_MS {
             tracing::debug!(sender = %sender.hex, age_ms, "drop: stale public message");
@@ -41,7 +41,7 @@ impl MeshRouter {
         tracing::debug!(sender = %sender.hex, chars = content.len(), "public message");
         self.remember_public(packet);
         if self.public_only {
-            out.public_message = Some(crate::router::PublicMessageEvidence { gossip: packet.is_rsr, ttl: packet.ttl });
+            out.public_message = Some(crate::router::PublicMessageEvidence { gossip, ttl: packet.ttl });
         }
         out.events.push(MeshEvent::PublicMessage(ChatLine {
             id: format!("{}-{}", sender.hex, packet.timestamp),

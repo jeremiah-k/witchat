@@ -127,7 +127,7 @@ impl MeshRouter {
     /// file, so one carrying the RSR flag is forged; a broadcast file older
     /// than 15 min is stale. Both are refused before the signature check
     /// and not relayed. An all-`0xFF` recipient is a broadcast.
-    pub(crate) fn handle_file(&mut self, sender: &PeerId, packet: &Packet, out: &mut Ingest) {
+    pub(crate) fn handle_file(&mut self, sender: &PeerId, packet: &Packet, out: &mut Ingest, gossip: bool) {
         let broadcast = crate::gossip::Gossip::broadcast(packet);
         if !broadcast && packet.is_rsr {
             tracing::warn!(sender = %sender.hex, "file: directed file replayed by sync; dropped, not relayed");
@@ -170,7 +170,7 @@ impl MeshRouter {
                 out.relay = self.maybe_relay(packet);
                 out.public_file = Some(crate::router::PublicFileEvidence {
                     payload_digest: Sha256::digest(&packet.payload).into(),
-                    gossip: packet.is_rsr,
+                    gossip,
                     ttl: packet.ttl,
                 });
             }

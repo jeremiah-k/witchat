@@ -174,7 +174,9 @@ fn a_stream_is_a_replay_only_when_every_piece_was() {
     for p in mixed {
         assembler.ingest(replayed(ALICE), p);
     }
-    assert!(!assembler.ingest(live(ALICE), last).unwrap().is_rsr, "one live piece makes it live");
+    let (mixed, any_rsr) = assembler.ingest_with_provenance(live(ALICE), last).unwrap();
+    assert!(!mixed.is_rsr, "one live piece keeps the admission flag live");
+    assert!(any_rsr, "mixed live and replayed pieces still report gossip provenance");
 }
 
 #[test]

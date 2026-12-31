@@ -7,11 +7,14 @@ Nostr transport, a Tor proxy, or any other WAN link. `--relay` is not reused
 because it loads relay settings and dials relays.
 
 The node identity is dedicated: files live in the `headless` profile folder
-under the platform data directory (`~/.local/share/witchat/headless` on Linux,
+under the platform data directory (`$XDG_DATA_HOME/witchat/headless` when
+`XDG_DATA_HOME` is an absolute path, else
+`~/.local/share/witchat/headless`, on Linux;
 `%APPDATA%\witchat\witchat\data\headless` on Windows; see `hello.identity` for
 the actual path), never the user's chat identity. Console logs go to stderr and
-the daily rotating file log under `~/.local/share/witchat/headless/logs` on
-Linux and `%LOCALAPPDATA%\witchat\witchat\data\headless\logs` on Windows;
+the daily rotating file log under `$XDG_DATA_HOME/witchat/headless/logs` (or
+`~/.local/share/witchat/headless/logs`) on Linux and
+`%LOCALAPPDATA%\witchat\witchat\data\headless\logs` on Windows;
 **stdout carries protocol lines only**.
 
 The node claims the shared per-user Bluetooth lock under mode `headless`. Stop
@@ -91,7 +94,10 @@ SIGINT (`Ctrl-C`) takes the `interrupt` path; SIGTERM is not caught. Prefer
 stdin EOF or the `shutdown` command. The shutdown deadline starts on EOF, a
 shutdown command, interrupt, or pipe failure. A full command queue allows at
 most two seconds for admission. Adapter discovery has a five-second startup
-allowance. Once a stdout failure is recorded, no more sends are admitted.
+allowance. The key gate, verbose setting, logging and identity setup run inside
+the supervised worker, so EOF, a `shutdown` command or SIGINT still ends a
+startup that is blocked, for example on an unanswered keyring prompt. Once a
+stdout failure is recorded, no more sends are admitted.
 Interrupt and input failure also fence new send admission; EOF and requested
 shutdown drain already admitted commands. Keep draining stdout through
 `goodbye`. Wait for `hello` and radio state before sending work that needs a
@@ -148,7 +154,7 @@ not a `send_result`; other invalid file fields use `invalid`. Refusals that
 build no packet use the states above. Every result carries `request_id`, `state`, `key` (from `queued` on; null for
 refusals that never built a packet), `frames`, and `missed_frames` (both null
 until a terminal outcome exists). `detail` is present on every state except
-`sent`, which omits the key; `queued` carries `"detail": null`. Only a
+`sent`, which omits `detail`; `queued` carries `"detail": null`. Only a
 `sent` send is remembered for public sync; failed or uncertain sends stay out of
 the sync cache, leaving the next decision to the caller. Public broadcast has no
 reassembly acknowledgment. Do not automatically resubmit `partial` or
@@ -193,9 +199,10 @@ broadcast files within the frame ceiling. Private handshakes, directed text,
 voice, prekey bundles, courier envelopes, board posts, group messages, Nostr
 carriers, pings, pongs, and `AnnounceV2` are discarded before dispatch. Public
 sync requests and answers are limited to the public message, announce, and
-fragment bits; with `--headless-public-files` a file travels and is repaired
-only as fragment pieces, and leave, board, group, prekey, and file-transfer
-sync bits are refused or ignored.
+fragment bits; with `--headless-public-files` a file is repaired for sync as
+fragment pieces (a file small enough for one frame is sent whole and retained
+as a single piece), and leave, board, group, prekey, and file-transfer sync
+bits are refused or ignored.
 Announces in this mode advertise no private capabilities and trigger no prekey,
 vouch, group, board, or courier work.
 

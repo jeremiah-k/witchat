@@ -24,6 +24,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::io::{self, Write};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, mpsc};
@@ -439,13 +440,23 @@ pub(crate) fn claim_radio(
     Err(error)
 }
 
+/// Startup inputs the supervised worker owns: the key gate, the verbose
+/// setting and logging run inside it, so a blocked keyring prompt cannot
+/// outlive a stdin shutdown or an interrupt.
+pub struct NodeOptions {
+    pub nickname: Option<String>,
+    pub public_files: bool,
+    pub passphrase_file: Option<PathBuf>,
+    pub passphrase: bool,
+}
+
 /// The real process entry: stdin/stdout channels, SIGINT, and the real
 /// radio. The parent owns this process; closing stdin or sending
 /// `{"v":1,"type":"shutdown"}` stops it within [`STOP_WAIT`] plus slack.
-pub fn run(radio: RadioOptions, nickname: Option<String>, public_files: bool) -> Result<()> {
+pub fn run(radio: RadioOptions, options: NodeOptions) -> Result<()> {
     let result =
         process::run_with(std::io::BufReader::new(std::io::stdin()), std::io::stdout(), move |commands, output| {
-            node_process(radio, nickname, public_files, commands, output)
+            node_process(radio, options, commands, output)
         });
     if result.as_ref().is_err_and(|err| err.is::<process::ShutdownDeadline>()) {
         std::process::exit(3);
@@ -495,8 +506,7 @@ impl PublicClock {
 
 async fn node_process(
     radio: RadioOptions,
-    nickname: Option<String>,
-    public_files: bool,
+    options: NodeOptions,
     cmd_rx: mpsc::Receiver<CommandLine>,
     evt_tx: ProtocolOutput,
 ) -> Result<()> {
@@ -516,6 +526,25 @@ async fn node_process(
             }
         });
     }
+    // The key gate, verbose setting and logging run here, inside the
+    // supervised worker: EOF, a shutdown command or SIGINT can then end the
+    // node on its deadline even while a keyring prompt blocks.
+    crate::unlock_headless_keys(options.passphrase_file, options.passphrase)?;
+    let verbose = crate::social::Social::default_path()
+        .and_then(|path| crate::social::Social::load(&path).ok())
+        .is_some_and(|social| social.verbose_logs);
+    let log_dir = crate::logging::init_headless(verbose)?;
+    tracing::info!(
+        build = %crate::diag::report::build_line(),
+        log_dir = %log_dir.display(),
+        mode = "headless",
+        testnet = radio.testnet,
+        advertise = radio.advertise,
+        key_protection = crate::key_protect::Protection::current().describe(),
+        "witchat starting"
+    );
+    let nickname = options.nickname;
+    let public_files = options.public_files;
     let identity = match identity_store::load_or_create(nickname) {
         Ok(identity) => identity,
         Err(_) => {

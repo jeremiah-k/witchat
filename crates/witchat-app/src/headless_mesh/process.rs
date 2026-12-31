@@ -486,4 +486,27 @@ mod tests {
         assert!(outcome.expect("supervisor blocked on stdout").unwrap_err().is::<ShutdownDeadline>());
         supervisor.join().unwrap();
     }
+
+    #[test]
+    fn a_worker_blocked_before_start_still_meets_the_shutdown_deadline() {
+        let (release, blocked) = sync::channel::<()>();
+        let (finished, outcomes) = sync::channel();
+        let supervisor = thread::spawn(move || {
+            let outcome = run_with(
+                io::Cursor::new(b"{\"v\":1,\"type\":\"shutdown\"}\n".to_vec()),
+                io::sink(),
+                move |_commands, _output| async move {
+                    // A blocking startup step such as a keyring prompt: it never
+                    // yields, so only the supervisor deadline can end the node.
+                    let _ = blocked.recv();
+                    Ok(())
+                },
+            );
+            let _ = finished.send(outcome);
+        });
+        let outcome = outcomes.recv_timeout(STOP_WAIT + SHUTDOWN_SLACK + Duration::from_secs(2));
+        let _ = release.send(());
+        assert!(outcome.expect("supervisor waited for a stuck worker").unwrap_err().is::<ShutdownDeadline>());
+        supervisor.join().unwrap();
+    }
 }

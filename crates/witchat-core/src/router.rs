@@ -251,7 +251,17 @@ impl MeshRouter {
             ttl = packet.ttl,
             "ingest packet"
         );
-        if !self.sync_reply_accepted(&packet, neighbor) || !self.clock_accepted(&packet) {
+        if !self.sync_reply_accepted(&packet, neighbor) {
+            return out;
+        }
+        // A mixed live and repair stream keeps `is_rsr = false` for the sync gate,
+        // but its repair pieces can complete it after the live skew window.
+        let clock_ok = if any_fragment_rsr && !packet.is_rsr {
+            self.clock_accepted_repaired(&packet)
+        } else {
+            self.clock_accepted(&packet)
+        };
+        if !clock_ok {
             return out;
         }
         // A public file is not a dedup fact until its sender and contents are

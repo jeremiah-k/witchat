@@ -241,3 +241,59 @@ fn frames_a_confirmed_send_put_on_the_wire_are_served_for_repair() {
         "only pieces of the requested stream are sent"
     );
 }
+
+#[test]
+fn a_large_live_broadcast_is_admitted_when_repaired_past_the_skew_window() {
+    let alice = MeshRouter::new_public_with_files(Identity::generate("alice"));
+    let mut bob = MeshRouter::new_public_with_files(Identity::generate("bob"));
+    bob.ingest_packet(alice.build_announce().unwrap());
+    let now = witchat_protocol::packet::now_millis();
+    let mut file = gif();
+    file.content.extend((0..40_000u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8));
+    let content_len = file.content.len();
+    // Older than the 120 s live skew window, fresher than the 15 min file age cap.
+    let packet = alice.build_public_file_at(&file, now - 200_000).unwrap();
+    let pieces = witchat_protocol::split_packet(&packet, Some(64)).unwrap();
+    assert!(pieces.len() >= 600, "more pieces than 19 capped 32-piece replies can repair");
+    let mut live = pieces[0].clone();
+    live.timestamp = now;
+    assert!(bob.ingest_packet(live).events.is_empty(), "one live piece does not complete the file");
+    assert!(bob.build_request_sync(&alice.local_peer_id()).is_some(), "the repair ask admits alice's replies");
+    let mut final_ingest = Ingest::default();
+    for mut piece in pieces.into_iter().skip(1) {
+        piece.is_rsr = true; // as a sync reply serves a held piece
+        final_ingest = bob.ingest_packet(piece);
+    }
+    assert!(
+        final_ingest.public_file.is_some_and(|evidence| evidence.gossip),
+        "the repaired file keeps gossip provenance"
+    );
+    assert!(
+        final_ingest
+            .events
+            .iter()
+            .any(|e| matches!(e, MeshEvent::FileReceived(file) if file.content.len() == content_len)),
+        "the repaired live broadcast is delivered"
+    );
+}
+
+#[test]
+fn an_all_live_broadcast_older_than_the_skew_window_is_still_refused() {
+    let alice = MeshRouter::new_public_with_files(Identity::generate("alice"));
+    let mut bob = MeshRouter::new_public_with_files(Identity::generate("bob"));
+    bob.ingest_packet(alice.build_announce().unwrap());
+    let now = witchat_protocol::packet::now_millis();
+    let mut file = gif();
+    file.content.extend((0..400u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8));
+    let packet = alice.build_public_file_at(&file, now - 200_000).unwrap();
+    let pieces = witchat_protocol::split_packet(&packet, Some(64)).unwrap();
+    assert!(pieces.len() > 1);
+    let mut final_ingest = Ingest::default();
+    for mut piece in pieces {
+        // Fresh envelopes, as each piece arriving live: no repair piece is involved.
+        piece.timestamp = now;
+        final_ingest = bob.ingest_packet(piece);
+    }
+    assert!(final_ingest.events.is_empty(), "a stale live assembly is still refused");
+    assert!(final_ingest.public_file.is_none());
+}

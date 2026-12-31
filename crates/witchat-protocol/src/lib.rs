@@ -40,7 +40,7 @@ pub use capabilities::PeerCapabilities;
 pub use constants::*;
 pub use courier::CourierEnvelope;
 pub use file_packet::{FilePacket, MediaKind};
-pub use fragment::{split_packet, Fragment, FragmentAssembler};
+pub use fragment::{fragment_single, split_packet, Fragment, FragmentAssembler};
 pub use message::ChatMessage;
 pub use message_type::{MessageType, NoisePayloadType};
 pub use nostr_carrier::{CarrierDirection, NostrCarrier};

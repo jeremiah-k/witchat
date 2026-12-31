@@ -100,6 +100,22 @@ pub fn split_packet(packet: &Packet, chunk_size: Option<usize>) -> Option<Vec<Pa
     )
 }
 
+/// Wrap `packet` whole as a single-piece fragment stream (`total = 1`,
+/// `index = 0`). A small packet sent in one frame still travels and is kept
+/// for sync as a fragment piece, like every larger fragmented packet.
+pub fn fragment_single(packet: &Packet) -> Option<Packet> {
+    let full = packet.encode(false)?;
+    let mut id = [0u8; 8];
+    id.copy_from_slice(&uuid::Uuid::new_v4().as_bytes()[..8]);
+    let frag = Fragment { id, index: 0, total: 1, original_type: packet.type_id, data: full };
+    let mut out = Packet::new(MessageType::Fragment as u8, packet.sender_id, frag.encode());
+    out.recipient_id = packet.recipient_id;
+    out.timestamp = packet.timestamp;
+    out.ttl = packet.ttl;
+    out.is_rsr = packet.is_rsr;
+    Some(out)
+}
+
 /// Where a fragment came from, read off its outer packet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FragmentEnvelope {

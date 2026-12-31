@@ -345,3 +345,181 @@ async fn a_sent_public_file_is_kept_for_repair() {
     assert_eq!(repaired(&radio), expected, "every piece of the sent file is served back");
     shutdown(&cmd, handle).await;
 }
+
+fn sync_request(router: &MeshRouter, types: u64, fragment_ids: Option<Vec<[u8; 8]>>) -> Vec<u8> {
+    let ask = witchat_protocol::RequestSync {
+        types: Some(types),
+        fragment_ids,
+        ..witchat_protocol::RequestSync::empty_ask()
+    };
+    let mut request = witchat_protocol::Packet::new(
+        witchat_protocol::MessageType::RequestSync as u8,
+        router.identity.sender_id(),
+        ask.encode(),
+    );
+    request.ttl = 0;
+    assert!(witchat_crypto::sign_packet(&mut request, router.identity.signing_key()));
+    request.encode(true).unwrap()
+}
+
+#[tokio::test]
+async fn a_small_sent_public_file_is_kept_as_a_single_fragment_for_repair() {
+    let radio = Arc::new(FakeRadio::default());
+    let (events_tx, events_rx) = broadcast::channel(16);
+    let (cmd, mut rx, handle) = spawn_node(true, Some(radio.clone()), Some(events_rx));
+    next_type(&mut rx, "hello").await;
+    next_type(&mut rx, "radio_state").await;
+
+    let content = b"GIF89a-small";
+    let line = json!({
+        "v": 1,
+        "type": "send_public_file",
+        "request_id": "f1",
+        "filename": "tiny.gif",
+        "mime_type": "image/gif",
+        "data_b64": B64.encode(content),
+    })
+    .to_string();
+    cmd.send(CommandLine::Text(line)).await.unwrap();
+    assert_eq!(next_type(&mut rx, "send_result").await["state"], "queued");
+    assert_eq!(next_type(&mut rx, "send_result").await["state"], "sent");
+
+    let frames = |radio: &FakeRadio| -> Vec<Packet> {
+        radio.sent.lock().unwrap().iter().filter_map(|f| Packet::decode(f)).collect()
+    };
+    let wire = frames(&radio);
+    assert!(
+        wire.iter().any(|p| !p.is_rsr && p.type_id == witchat_protocol::MessageType::FileTransfer as u8),
+        "the small file went out whole, in one frame"
+    );
+    assert!(
+        !wire.iter().any(|p| !p.is_rsr && p.type_id == witchat_protocol::MessageType::Fragment as u8),
+        "no live fragment was sent for the small file"
+    );
+
+    let alice = MeshRouter::new_public_with_files(Identity::generate("alice"));
+    events_tx
+        .send(BleEvent::Frame { from: "link-a".into(), data: alice.build_announce().unwrap().encode(true).unwrap() })
+        .unwrap();
+    let types = witchat_protocol::request_sync::PUBLIC_MESSAGES
+        | (1 << witchat_protocol::request_sync::sync_bit(witchat_protocol::MessageType::Fragment).unwrap());
+    events_tx.send(BleEvent::Frame { from: "link-a".into(), data: sync_request(&alice, types, None) }).unwrap();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let piece = loop {
+        let piece = frames(&radio)
+            .into_iter()
+            .filter(|p| p.is_rsr)
+            .filter_map(|p| witchat_protocol::Fragment::decode(&p.payload))
+            .find(|f| f.original_type == witchat_protocol::MessageType::FileTransfer as u8);
+        if let Some(piece) = piece {
+            break piece;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "a small sent file is never offered for repair");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert_eq!((piece.index, piece.total), (0, 1), "the whole file is retained as one fragment piece");
+    let original = Packet::decode(&piece.data).expect("the piece carries the whole file packet");
+    assert_eq!(original.type_id, witchat_protocol::MessageType::FileTransfer as u8);
+    let file = witchat_protocol::FilePacket::decode(&original.payload).expect("file payload");
+    assert_eq!(file.content, content);
+    shutdown(&cmd, handle).await;
+}
+
+#[tokio::test]
+async fn a_fragmented_sent_public_message_is_kept_as_text_and_pieces() {
+    let radio = Arc::new(FakeRadio::default());
+    let (events_tx, events_rx) = broadcast::channel(16);
+    let (cmd, mut rx, handle) = spawn_node(false, Some(radio.clone()), Some(events_rx));
+    next_type(&mut rx, "hello").await;
+    next_type(&mut rx, "radio_state").await;
+
+    let mut state = 0x1234_5678u32;
+    let text: String = (0..700)
+        .map(|_| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            char::from(b'a' + (state >> 24) as u8 % 26)
+        })
+        .collect();
+    let line = json!({"v":1,"type":"send_public","request_id":"m1","text":text});
+    cmd.send(CommandLine::Text(line.to_string())).await.unwrap();
+    assert_eq!(next_type(&mut rx, "send_result").await["state"], "queued");
+    assert_eq!(next_type(&mut rx, "send_result").await["state"], "sent");
+
+    let frames = |radio: &FakeRadio| -> Vec<Packet> {
+        radio.sent.lock().unwrap().iter().filter_map(|f| Packet::decode(f)).collect()
+    };
+    let pieces: Vec<witchat_protocol::Fragment> = frames(&radio)
+        .into_iter()
+        .filter(|p| !p.is_rsr)
+        .filter_map(|p| witchat_protocol::Fragment::decode(&p.payload))
+        .filter(|f| f.original_type == witchat_protocol::MessageType::Message as u8)
+        .collect();
+    assert!(pieces.len() > 1, "the fixture is fragmented");
+
+    let alice = MeshRouter::new_public_with_files(Identity::generate("alice"));
+    events_tx
+        .send(BleEvent::Frame { from: "link-a".into(), data: alice.build_announce().unwrap().encode(true).unwrap() })
+        .unwrap();
+    events_tx
+        .send(BleEvent::Frame {
+            from: "link-a".into(),
+            data: sync_request(&alice, witchat_protocol::request_sync::PUBLIC_MESSAGES, None),
+        })
+        .unwrap();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let wire = frames(&radio);
+        let mut reply: Option<Vec<u8>> = wire
+            .iter()
+            .find(|p| p.is_rsr && p.type_id == witchat_protocol::MessageType::Message as u8)
+            .map(|p| p.payload.clone());
+        if reply.is_none() {
+            let mut assembler = witchat_protocol::FragmentAssembler::new();
+            for packet in wire.iter().filter(|p| p.is_rsr) {
+                let Some(fragment) = witchat_protocol::Fragment::decode(&packet.payload) else {
+                    continue;
+                };
+                let envelope = witchat_protocol::fragment::FragmentEnvelope {
+                    sender: packet.sender_id,
+                    broadcast: true,
+                    rsr: true,
+                };
+                if let Some(done) = assembler.ingest(envelope, fragment) {
+                    if done.type_id == witchat_protocol::MessageType::Message as u8 {
+                        reply = Some(done.payload);
+                        break;
+                    }
+                }
+            }
+        }
+        if reply.as_deref() == Some(text.as_bytes()) {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "the sent text is never offered for sync");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let stream = pieces[0].id;
+    let types = witchat_protocol::request_sync::PUBLIC_MESSAGES
+        | (1 << witchat_protocol::request_sync::sync_bit(witchat_protocol::MessageType::Fragment).unwrap());
+    events_tx
+        .send(BleEvent::Frame { from: "link-a".into(), data: sync_request(&alice, types, Some(vec![stream])) })
+        .unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let repaired = frames(&radio)
+            .into_iter()
+            .filter(|p| p.is_rsr)
+            .filter_map(|p| witchat_protocol::Fragment::decode(&p.payload))
+            .filter(|f| f.id == stream)
+            .count();
+        if repaired >= pieces.len() {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "the sent pieces are never offered for repair");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    shutdown(&cmd, handle).await;
+}

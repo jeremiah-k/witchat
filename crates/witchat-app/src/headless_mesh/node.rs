@@ -7,7 +7,7 @@ use witchat_core::{
     relay_policy, safe_public_filename, ChatLine, IncomingFile, MeshEvent, PUBLIC_FILE_MAX_BYTES,
     PUBLIC_FILE_MIME_BYTES,
 };
-use witchat_protocol::{FilePacket, MediaKind, PeerId};
+use witchat_protocol::{FilePacket, MediaKind, MessageType, PeerId};
 
 impl<S: HeadlessRadio> Node<S> {
     pub(super) fn emit(&self, mut value: Value) {
@@ -641,17 +641,25 @@ impl<S: HeadlessRadio> Node<S> {
     /// Keep what a confirmed send put on the wire for sync repair: the exact
     /// frames the outbound worker sent, decoded (a file lives only as its
     /// fragment pieces), or the packet itself when nothing was recorded.
+    /// The original packet is kept too: fragments expire after 15 minutes,
+    /// while text stays servable for six hours.
     fn remember_sent(&mut self, packet: &Packet, fragments: &SentFrames) {
         let recorded = {
             let mut held = fragments.lock().unwrap_or_else(|p| p.into_inner());
             std::mem::take(&mut *held)
         };
-        if recorded.is_empty() {
-            self.router.remember_public(packet);
-            return;
-        }
+        self.router.remember_public(packet);
         for frame in &recorded {
             self.router.remember_public(frame);
+        }
+        // A small public file can fit one frame and go out whole; keep it as
+        // a single-piece fragment so sync can still carry and repair it.
+        if packet.type_id == MessageType::FileTransfer as u8
+            && !recorded.iter().any(|frame| frame.type_id == MessageType::Fragment as u8)
+        {
+            if let Some(piece) = witchat_protocol::fragment_single(packet) {
+                self.router.remember_public(&piece);
+            }
         }
     }
 

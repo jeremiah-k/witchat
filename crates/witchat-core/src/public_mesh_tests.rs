@@ -297,3 +297,24 @@ fn an_all_live_broadcast_older_than_the_skew_window_is_still_refused() {
     assert!(final_ingest.events.is_empty(), "a stale live assembly is still refused");
     assert!(final_ingest.public_file.is_none());
 }
+
+#[test]
+fn a_fully_replayed_public_file_reassembles_after_a_fragment_ask() {
+    let alice = MeshRouter::new_public_with_files(Identity::generate("alice"));
+    let mut bob = MeshRouter::new_public_with_files(Identity::generate("bob"));
+    bob.ingest_packet(alice.build_announce().unwrap());
+    assert!(bob.build_request_sync(&alice.local_peer_id()).is_some(), "the ask admits replies from alice");
+    let packet = alice.build_public_file(&gif()).unwrap();
+    let pieces = witchat_protocol::split_packet(&packet, Some(64)).unwrap();
+    assert!(pieces.len() > 1);
+    let mut final_ingest = Ingest::default();
+    for mut piece in pieces {
+        piece.is_rsr = true;
+        final_ingest = bob.ingest_packet(piece);
+    }
+    assert!(final_ingest.public_file.is_some(), "replayed file evidence");
+    assert!(
+        final_ingest.events.iter().any(|e| matches!(e, MeshEvent::FileReceived(_))),
+        "a fully replayed public file is delivered"
+    );
+}

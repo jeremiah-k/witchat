@@ -394,3 +394,37 @@ async fn a_tracked_send_records_the_exact_frames_it_sent() {
     assert_eq!(recorded, *sink.0.lock().unwrap(), "the recorded packets are the frames on the wire");
     out.shutdown().await;
 }
+
+#[tokio::test]
+async fn a_tracked_bulk_send_receives_its_receipt_and_frames_and_frees_its_slot() {
+    let (evt_tx, _evt_rx) = std::sync::mpsc::channel();
+    let big = packet(MessageType::Message, BULK_BYTES + 1);
+    assert!(big.encode(false).unwrap().len() > BULK_BYTES, "the fixture rides the bulk lane");
+    let frames = frames_for_link(&big, Some(LINK_LIMIT)).len();
+    assert!(frames > 1);
+    let sink = Arc::new(Recorder::default());
+    let out = Outbound::with_sink(Some(sink.clone()), evt_tx, Some(1));
+    let (rx, sent) = out.send_tracked_recorded(&big).unwrap();
+    let outcome = tokio::time::timeout(Duration::from_secs(5), rx).await.unwrap().unwrap();
+    assert_eq!(outcome, TrackedOutcome { queued: Queued::All, frames, missed: 0 });
+    let recorded = sent.lock().unwrap().clone();
+    assert_eq!(recorded.len(), frames, "every bulk frame is recorded");
+    let recorded: Vec<Vec<u8>> = recorded.iter().filter_map(|p| p.encode(false)).collect();
+    assert_eq!(recorded, *sink.0.lock().unwrap(), "the recorded packets are the frames on the wire");
+
+    // The capacity-1 queue admits another bulk send once the first releases its permit.
+    let next_packet = packet(MessageType::Message, BULK_BYTES + 1);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let next = loop {
+        match out.send_tracked(&next_packet) {
+            Ok(rx) => break rx,
+            Err(QueueError::Full) if tokio::time::Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            Err(error) => panic!("the bulk slot was never released: {error:?}"),
+        }
+    };
+    let outcome = tokio::time::timeout(Duration::from_secs(5), next).await.unwrap().unwrap();
+    assert_eq!(outcome.queued, Queued::All);
+    out.shutdown().await;
+}

@@ -44,13 +44,15 @@ fn freshness_edges() {
 fn stale_group_messages_bundles_and_fragments_are_not_kept() {
     let now = now_millis();
     let mut gossip = Gossip::default();
+    let fresh_piece =
+        Fragment { id: [2; 8], index: 0, total: 1, original_type: MessageType::Message as u8, data: vec![2; 3] };
     gossip.seen(&typed(MessageType::GroupMessage, vec![1], now - PUBLIC_MESSAGE_MAX_AGE_MS - 1), now);
     gossip.seen(&bundle(1, 1, now - BUNDLE_MAX_AGE_MS - 1), now);
-    gossip.seen(&typed(MessageType::Fragment, vec![2; 16], now - MAX_AGE_MS - 1), now);
+    gossip.seen(&typed(MessageType::Fragment, fresh_piece.encode(), now - MAX_AGE_MS - 1), now);
     assert_eq!((gossip.group_messages.len(), gossip.bundles.len(), gossip.fragments.len()), (0, 0, 0));
     gossip.seen(&typed(MessageType::GroupMessage, vec![1], now), now);
     gossip.seen(&bundle(1, 1, now), now);
-    gossip.seen(&typed(MessageType::Fragment, vec![2; 16], now), now);
+    gossip.seen(&typed(MessageType::Fragment, fresh_piece.encode(), now), now);
     assert_eq!((gossip.group_messages.len(), gossip.bundles.len(), gossip.fragments.len()), (1, 1, 1));
 }
 
@@ -60,9 +62,8 @@ fn stale_group_messages_bundles_and_fragments_are_not_kept() {
 fn only_fragments_of_gossip_served_types_are_kept() {
     let now = now_millis();
     let piece = |carried: u8| {
-        let mut payload = vec![7; 16];
-        payload[12] = carried;
-        typed(MessageType::Fragment, payload, now)
+        let fragment = Fragment { id: [7; 8], index: 0, total: 1, original_type: carried, data: vec![1] };
+        typed(MessageType::Fragment, fragment.encode(), now)
     };
     let mut gossip = Gossip::default();
     for carried in [0x03, 0x11, 0x21, 0x29, 0x2C, 0xEE] {
@@ -356,4 +357,96 @@ fn board_replies_honour_since_and_the_filter() {
     assert!(holder.board_replies(&later, now).is_empty());
     let holds = RequestSync { types, ..request(&[&post], 0, false) };
     assert!(holder.board_replies(&holds, now).is_empty());
+}
+
+#[test]
+fn capped_fragment_answers_rotate_past_a_saturated_filter() {
+    let now = now_millis();
+    let mut gossip = Gossip::default();
+    for i in 0..40u8 {
+        let piece =
+            Fragment { id: [i; 8], index: 0, total: 1, original_type: MessageType::Message as u8, data: vec![i; 3] };
+        gossip.seen(&typed(MessageType::Fragment, piece.encode(), now), now);
+    }
+    assert_eq!(gossip.fragments.len(), 40);
+    let req = RequestSync { types: Some(fragment_types()), ..RequestSync::empty_ask() };
+    let first = gossip.answer(&req, now);
+    let second = gossip.answer(&req, now);
+    let ids = |packets: &[Packet]| -> std::collections::HashSet<Vec<u8>> {
+        packets.iter().map(|p| p.payload[..8].to_vec()).collect()
+    };
+    let first = ids(&first);
+    let second = ids(&second);
+    assert_eq!(first.len(), 32);
+    assert_eq!(second.len(), 32);
+    assert!(first.union(&second).count() == 40, "successive capped replies cover every held piece");
+    assert!(first.intersection(&second).count() < 32, "the second reply is not the first slice again");
+}
+
+#[test]
+fn capped_fragment_answers_track_each_requester_separately() {
+    let now = now_millis();
+    let mut gossip = Gossip::default();
+    for i in 0..64u8 {
+        let piece =
+            Fragment { id: [i; 8], index: 0, total: 1, original_type: MessageType::Message as u8, data: vec![i; 3] };
+        gossip.seen(&typed(MessageType::Fragment, piece.encode(), now), now);
+    }
+    let req = RequestSync { types: Some(fragment_types()), ..RequestSync::empty_ask() };
+    let ids = |packets: Vec<Packet>| -> std::collections::HashSet<Vec<u8>> {
+        packets.iter().map(|p| p.payload[..8].to_vec()).collect()
+    };
+    let a1 = ids(gossip.answer_for(Some("peer-a"), &req, now));
+    let b1 = ids(gossip.answer_for(Some("peer-b"), &req, now));
+    let a2 = ids(gossip.answer_for(Some("peer-a"), &req, now));
+    let b2 = ids(gossip.answer_for(Some("peer-b"), &req, now));
+    assert_eq!(a1.union(&a2).count(), 64, "peer-a advances across both halves");
+    assert_eq!(b1.union(&b2).count(), 64, "peer-b advances across both halves");
+}
+
+#[test]
+fn alternating_fragment_selections_keep_their_own_cursor() {
+    let now = now_millis();
+    let mut gossip = Gossip::default();
+    for stream in [0xAA, 0xBB] {
+        for index in 0..64u16 {
+            let piece = Fragment {
+                id: [stream; 8],
+                index,
+                total: 64,
+                original_type: MessageType::Message as u8,
+                data: vec![index as u8; 3],
+            };
+            gossip.seen(&typed(MessageType::Fragment, piece.encode(), now), now);
+        }
+    }
+    assert_eq!(gossip.fragments.len(), 128);
+    let ask = |stream: u8| RequestSync {
+        types: Some(fragment_types()),
+        fragment_ids: Some(vec![[stream; 8]]),
+        ..RequestSync::empty_ask()
+    };
+    let received = |packets: Vec<Packet>| -> Vec<(u8, u16)> {
+        packets
+            .iter()
+            .map(|p| {
+                let fragment = Fragment::decode(&p.payload).expect("an answered fragment decodes");
+                (fragment.id[0], fragment.index)
+            })
+            .collect()
+    };
+    let mut a = Vec::new();
+    let mut b = Vec::new();
+    for _ in 0..2 {
+        a.extend(received(gossip.answer_for(Some("peer"), &ask(0xAA), now)));
+        b.extend(received(gossip.answer_for(Some("peer"), &ask(0xBB), now)));
+    }
+    for (stream, got) in [(0xAA, a), (0xBB, b)] {
+        assert_eq!(got.len(), 64, "stream {stream:#x} was answered twice at 32 pieces");
+        assert!(got.iter().all(|(id, _)| *id == stream));
+        let mut indices: Vec<u16> = got.iter().map(|(_, index)| *index).collect();
+        indices.sort_unstable();
+        indices.dedup();
+        assert_eq!(indices.len(), 64, "stream {stream:#x} completes across the alternating requests");
+    }
 }

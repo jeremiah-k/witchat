@@ -21,6 +21,7 @@ mod geo_link;
 mod gossip_archive;
 mod group_file;
 mod gui_console;
+mod headless_mesh;
 mod history;
 mod identity_store;
 mod inbox;
@@ -147,6 +148,18 @@ struct Args {
     #[arg(long)]
     relay: bool,
 
+    /// Headless public-mesh node for another process to own: versioned
+    /// newline-delimited JSON on stdin/stdout, Bluetooth only, no WAN.
+    #[arg(
+        long,
+        conflicts_with_all = ["relay", "scan", "geohash", "geo_lab", "qr_lab", "diag", "ble_links", "background", "gateway", "allow_sleep", "passphrase"]
+    )]
+    headless_mesh: bool,
+
+    /// Enable bounded public BLE file transfers in headless mode.
+    #[arg(long, requires = "headless_mesh")]
+    headless_public_files: bool,
+
     /// With --relay: let the PC sleep as usual. By default a relay holds
     /// off idle sleep while on mains power.
     #[arg(long, requires = "relay")]
@@ -163,7 +176,7 @@ struct Args {
     passphrase: bool,
 
     /// Linux with no session keyring: read the passphrase from the first
-    /// line of this file (for a relay; keep it off the same disk).
+    /// line of this file (for a relay or headless node; keep it off the same disk).
     #[arg(long, value_name = "PATH")]
     passphrase_file: Option<std::path::PathBuf>,
 }
@@ -193,8 +206,26 @@ impl Startup {
 
 fn main() -> Result<()> {
     let args = Args::parse();
-    if args.relay {
-        app_dirs::use_profile(relay_mode::PROFILE);
+    let _headless_instance = if args.headless_mesh {
+        let instance = headless_mesh::claim_radio(instance::claim("headless"), std::io::stdout().lock())?;
+        app_dirs::use_profile(headless_mesh::PROFILE);
+        Some(instance)
+    } else {
+        if args.relay {
+            app_dirs::use_profile(relay_mode::PROFILE);
+        }
+        None
+    };
+    if args.headless_mesh {
+        let radio =
+            mesh_worker::Radio { testnet: args.testnet, advertise: !args.no_advertise, low_power: args.low_power };
+        let options = headless_mesh::NodeOptions {
+            nickname: args.nick,
+            public_files: args.headless_public_files,
+            passphrase_file: args.passphrase_file,
+            passphrase: args.passphrase,
+        };
+        return headless_mesh::run(radio, options);
     }
     if args.diag {
         return cli::run_diag();
@@ -266,10 +297,15 @@ fn main() -> Result<()> {
 /// Before anything reads a key: the optional Linux passphrase.
 #[cfg(target_os = "linux")]
 fn unlock_keys(args: &Args) -> Result<()> {
-    let ask = passphrase_gate::Ask { file: args.passphrase_file.clone(), prompt: args.passphrase };
+    let ask = passphrase_gate::Ask {
+        file: args.passphrase_file.clone(),
+        prompt: args.passphrase,
+        allow_terminal: !args.headless_mesh,
+    };
     let result = passphrase_gate::start(ask, key_protect::linux_keyring_available());
     if let Err(err) = &result {
-        let windowed = !(args.relay || args.scan || std::io::IsTerminal::is_terminal(&std::io::stdin()));
+        let windowed =
+            !(args.relay || args.scan || args.headless_mesh || std::io::IsTerminal::is_terminal(&std::io::stdin()));
         if windowed {
             notice_window::show(notice_window::Level::Error, &format!("{err:#}"));
         }
@@ -280,6 +316,26 @@ fn unlock_keys(args: &Args) -> Result<()> {
 #[cfg(not(target_os = "linux"))]
 fn unlock_keys(args: &Args) -> Result<()> {
     if args.passphrase || args.passphrase_file.is_some() {
+        anyhow::bail!("--passphrase is for Linux with no session keyring; Windows protects the keys with DPAPI");
+    }
+    Ok(())
+}
+
+/// The passphrase gate for the supervised headless worker. It runs inside the
+/// worker so EOF, a shutdown command or SIGINT can end the node on its
+/// deadline while a keyring prompt blocks; there is never a terminal prompt.
+#[cfg(target_os = "linux")]
+pub(crate) fn unlock_headless_keys(file: Option<std::path::PathBuf>, prompt: bool) -> Result<()> {
+    passphrase_gate::start(
+        passphrase_gate::Ask { file, prompt, allow_terminal: false },
+        key_protect::linux_keyring_available(),
+    )
+}
+
+/// No keyring gate exists off Linux; the passphrase flags are refused.
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn unlock_headless_keys(file: Option<std::path::PathBuf>, prompt: bool) -> Result<()> {
+    if prompt || file.is_some() {
         anyhow::bail!("--passphrase is for Linux with no session keyring; Windows protects the keys with DPAPI");
     }
     Ok(())

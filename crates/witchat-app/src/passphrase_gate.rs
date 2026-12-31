@@ -35,6 +35,9 @@ pub struct Ask {
     pub file: Option<PathBuf>,
     /// `--passphrase`: set one up on the terminal if there is none yet.
     pub prompt: bool,
+    /// False for modes whose stdin is a protocol stream (headless): never
+    /// prompt on the terminal, even when stdin looks interactive.
+    pub allow_terminal: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -54,14 +57,26 @@ enum Plan {
 
 const LOCKED_NO_TTY: &str = "the keys on this PC are locked with a passphrase. Start witchat from a terminal, or give \
      --passphrase-file PATH, or a systemd credential named witchat-passphrase";
+/// Same refusal for a mode whose stdin is a protocol stream: no terminal is
+/// available to it, so don't tell the operator to start it in one.
+const LOCKED_NO_TERMINAL: &str = "the keys on this PC are locked with a passphrase. Give \
+     --passphrase-file PATH, or a systemd credential named witchat-passphrase";
 const SETUP_NO_TTY: &str = "--passphrase sets one up on the terminal; with no terminal, use --passphrase-file PATH";
 
-fn plan(configured: bool, file: Option<PathBuf>, credential: Option<PathBuf>, prompt: bool, tty: bool) -> Plan {
+fn plan(
+    configured: bool,
+    file: Option<PathBuf>,
+    credential: Option<PathBuf>,
+    prompt: bool,
+    tty: bool,
+    allow_terminal: bool,
+) -> Plan {
     let given = file.or(credential).map(Source::File);
     match (configured, given) {
         (true, Some(source)) => Plan::Unlock(source),
         (true, None) if tty => Plan::Unlock(Source::Terminal),
-        (true, None) => Plan::Refuse(LOCKED_NO_TTY),
+        (true, None) if allow_terminal => Plan::Refuse(LOCKED_NO_TTY),
+        (true, None) => Plan::Refuse(LOCKED_NO_TERMINAL),
         (false, Some(source)) => Plan::Create(source),
         (false, None) if prompt && tty => Plan::Create(Source::Terminal),
         (false, None) if prompt => Plan::Refuse(SETUP_NO_TTY),
@@ -106,10 +121,10 @@ pub fn start(ask: Ask, keyring: bool) -> Result<()> {
     }
     let credential = std::env::var_os("CREDENTIALS_DIRECTORY").map(|dir| PathBuf::from(dir).join(CREDENTIAL));
     let credential = credential.filter(|p| p.exists());
-    let tty = std::io::stdin().is_terminal();
+    let tty = ask.allow_terminal && std::io::stdin().is_terminal();
     let file = path().context("no data directory for passphrase.json")?;
     let prompt = Prompt { ask: &mut ask_terminal, tell: &mut say };
-    let unlocked = match plan(file.exists(), ask.file, credential, ask.prompt, tty) {
+    let unlocked = match plan(file.exists(), ask.file, credential, ask.prompt, tty, ask.allow_terminal) {
         Plan::Nothing => return Ok(()),
         Plan::Refuse(why) => bail!(why),
         Plan::Unlock(source) => unlock(&file, source, prompt)?,
@@ -205,24 +220,33 @@ mod tests {
 
     #[test]
     fn no_passphrase_and_no_flag_keeps_the_old_file() {
-        assert_eq!(plan(false, None, None, false, true), Plan::Nothing);
-        assert_eq!(plan(false, None, None, false, false), Plan::Nothing);
+        assert_eq!(plan(false, None, None, false, true, true), Plan::Nothing);
+        assert_eq!(plan(false, None, None, false, false, true), Plan::Nothing);
+        assert_eq!(plan(false, None, None, false, false, false), Plan::Nothing);
     }
 
     #[test]
     fn a_locked_box_unlocks_from_a_file_then_a_credential_then_the_terminal() {
-        assert_eq!(plan(true, p("/f"), p("/c"), false, true), Plan::Unlock(Source::File("/f".into())));
-        assert_eq!(plan(true, None, p("/c"), false, true), Plan::Unlock(Source::File("/c".into())));
-        assert_eq!(plan(true, None, None, false, true), Plan::Unlock(Source::Terminal));
-        assert_eq!(plan(true, None, None, true, false), Plan::Refuse(LOCKED_NO_TTY));
+        assert_eq!(plan(true, p("/f"), p("/c"), false, true, true), Plan::Unlock(Source::File("/f".into())));
+        assert_eq!(plan(true, None, p("/c"), false, true, true), Plan::Unlock(Source::File("/c".into())));
+        assert_eq!(plan(true, None, None, false, true, true), Plan::Unlock(Source::Terminal));
+        assert_eq!(plan(true, None, None, true, false, true), Plan::Refuse(LOCKED_NO_TTY));
+        assert_eq!(
+            plan(true, None, None, false, false, false),
+            Plan::Refuse(LOCKED_NO_TERMINAL),
+            "a headless mode cannot use a terminal"
+        );
+        assert!(!LOCKED_NO_TERMINAL.contains("terminal"), "headless advice must not offer a terminal");
+        assert!(LOCKED_NO_TERMINAL.contains("--passphrase-file") && LOCKED_NO_TERMINAL.contains("credential"));
     }
 
     #[test]
     fn a_passphrase_is_set_up_only_when_asked() {
-        assert_eq!(plan(false, p("/f"), None, false, false), Plan::Create(Source::File("/f".into())));
-        assert_eq!(plan(false, None, p("/c"), false, false), Plan::Create(Source::File("/c".into())));
-        assert_eq!(plan(false, None, None, true, true), Plan::Create(Source::Terminal));
-        assert_eq!(plan(false, None, None, true, false), Plan::Refuse(SETUP_NO_TTY));
+        assert_eq!(plan(false, p("/f"), None, false, false, true), Plan::Create(Source::File("/f".into())));
+        assert_eq!(plan(false, None, p("/c"), false, false, true), Plan::Create(Source::File("/c".into())));
+        assert_eq!(plan(false, None, None, true, true, true), Plan::Create(Source::Terminal));
+        assert_eq!(plan(false, None, None, true, false, true), Plan::Refuse(SETUP_NO_TTY));
+        assert_eq!(plan(false, None, None, true, false, false), Plan::Refuse(SETUP_NO_TTY));
     }
 
     const QUICK: Cost = Cost { m_kib: 64, t: 1, p: 1 };

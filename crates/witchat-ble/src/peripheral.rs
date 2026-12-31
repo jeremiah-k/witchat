@@ -51,7 +51,11 @@ impl BleCentral {
                 .await
                 .map_err(|e| PeripheralError::Other(e.to_string()))??;
             let status = started.status();
-            *self.server.lock().unwrap_or_else(|p| p.into_inner()) = Some(started);
+            let mut slot = self.server.lock().unwrap_or_else(|p| p.into_inner());
+            if self.is_stopping() {
+                return Err(PeripheralError::Other("Bluetooth is shutting down".into()));
+            }
+            *slot = Some(started);
             Ok(status)
         }
         #[cfg(target_os = "linux")]
@@ -59,7 +63,11 @@ impl BleCentral {
             let ctx = crate::bluez_server::Ctx { links: self.links.clone(), events: self.events.clone() };
             let started = crate::bluez_server::start(service, ctx).await?;
             let status = started.status();
-            *self.server.lock().unwrap_or_else(|p| p.into_inner()) = Some(started);
+            let mut slot = self.server.lock().unwrap_or_else(|p| p.into_inner());
+            if self.is_stopping() {
+                return Err(PeripheralError::Other("Bluetooth is shutting down".into()));
+            }
+            *slot = Some(started);
             Ok(status)
         }
         #[cfg(not(any(windows, target_os = "linux")))]
@@ -386,9 +394,12 @@ mod server {
             }
             let limit = Arc::new(LinkLimit::for_client(client.clone()));
             let tx = spawn_notifier(id.clone(), characteristic.clone(), client, ctx.clone());
-            links.insert(id.clone(), Link::inbound(tx, limit));
+            let since = {
+                links.insert(id.clone(), Link::inbound(tx, limit));
+                links.get(&id).map(|l| l.since()).unwrap_or_else(std::time::Instant::now)
+            };
             info!(%id, "phone subscribed to our GATT server");
-            let _ = ctx.events.send(BleEvent::Connected { name: id.clone(), id });
+            let _ = ctx.events.send(BleEvent::Connected { name: id.clone(), id, since });
         }
         Ok(())
     }

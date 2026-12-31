@@ -39,6 +39,10 @@ pub enum BleEvent {
     Connected {
         id: String,
         name: String,
+        /// When the link came up, from the radio that owns the link: the same
+        /// clock `BleCentral::link_snapshot` reports, so reconciliation can
+        /// tell an unchanged instance from one that was replaced.
+        since: Instant,
     },
     Disconnected(String),
     Error(String),
@@ -159,6 +163,11 @@ impl Link {
         Self { tx, limit, since: Instant::now(), heard: None, peripheral: None, frames_out: 0, bytes_out: 0 }
     }
 
+    /// When this link instance came up.
+    pub(crate) fn since(&self) -> Instant {
+        self.since
+    }
+
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) fn same_sender(&self, tx: &tokio::sync::mpsc::Sender<Vec<u8>>) -> bool {
         self.tx.same_channel(tx)
@@ -236,6 +245,9 @@ pub struct BleCentral {
     leftovers: Mutex<LeftoverWatch>,
     scan_alive: AtomicBool,
     low_power: AtomicBool,
+    /// Last scan status announced on [`BleEvent::Radio`], for late subscribers
+    /// and recovery after a lagged event stream.
+    last_radio: std::sync::Mutex<Option<(bool, String)>>,
     /// Set by [`Self::shutdown`]: no more scanning or attaching.
     stopping: AtomicBool,
     pub(crate) events: broadcast::Sender<BleEvent>,
@@ -276,6 +288,7 @@ impl BleCentral {
             leftovers: Mutex::new(LeftoverWatch::default()),
             scan_alive: AtomicBool::new(false),
             low_power: AtomicBool::new(false),
+            last_radio: std::sync::Mutex::new(None),
             stopping: AtomicBool::new(false),
             events,
             include_testnet: false,
@@ -286,6 +299,16 @@ impl BleCentral {
 
     pub fn subscribe(&self) -> broadcast::Receiver<BleEvent> {
         self.events.subscribe()
+    }
+
+    /// Last scan status: `Some((ready, detail))`, or None before the first scan state.
+    pub fn scan_status(&self) -> Option<(bool, String)> {
+        self.last_radio.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    fn send_radio(&self, ready: bool, detail: String) {
+        *self.last_radio.lock().unwrap_or_else(|p| p.into_inner()) = Some((ready, detail.clone()));
+        let _ = self.events.send(BleEvent::Radio { ready, detail });
     }
 
     pub fn include_testnet(&mut self, yes: bool) {
@@ -374,7 +397,7 @@ impl BleCentral {
                 self.drop_all_links().await;
                 if last_ready != Some(false) {
                     last_ready = Some(false);
-                    let _ = self.events.send(BleEvent::Radio { ready: false, detail: radio_off_hint().into() });
+                    self.send_radio(false, radio_off_hint().into());
                 }
                 tokio::time::sleep(Duration::from_secs(2)).await;
                 delay = Duration::from_millis(400);
@@ -404,10 +427,7 @@ impl BleCentral {
                         last_ready = Some(true);
                         let radio = self.radio_state().await;
                         info!(?radio, "scanning for official bitchat service UUID");
-                        let _ = self.events.send(BleEvent::Radio {
-                            ready: true,
-                            detail: "BLE scan started for official service UUID".into(),
-                        });
+                        self.send_radio(true, "BLE scan started for official service UUID".into());
                     }
                 }
                 Err(err) => {
@@ -416,7 +436,7 @@ impl BleCentral {
                     self.drop_all_links().await;
                     if last_ready != Some(false) {
                         last_ready = Some(false);
-                        let _ = self.events.send(BleEvent::Radio { ready: false, detail: explain_scan_error(&err) });
+                        self.send_radio(false, explain_scan_error(&err));
                     }
                     if !is_retryable_scan_error(&err) {
                         tokio::time::sleep(Duration::from_secs(5)).await;
@@ -616,12 +636,16 @@ impl BleCentral {
         }
         let ctx = WriterCtx { links: self.links.clone(), backoff: self.backoff.clone(), events: self.events.clone() };
         let tx = writer::spawn(id.clone(), peripheral.clone(), characteristic, limit.clone(), ctx);
-        self.links.lock().await.insert(id.clone(), Link::outbound(tx, limit, heard, peripheral));
+        let since = {
+            let mut links = self.links.lock().await;
+            links.insert(id.clone(), Link::outbound(tx, limit, heard, peripheral));
+            links.get(&id).map(|l| l.since).unwrap_or_else(Instant::now)
+        };
         self.backoff.lock().await.succeeded(&id);
         self.denials.lock().await.linked();
         self.stalls.lock().await.linked();
         self.jammed.lock().await.linked();
-        let _ = self.events.send(BleEvent::Connected { id, name });
+        let _ = self.events.send(BleEvent::Connected { id, name, since });
         Ok(())
     }
 
@@ -662,8 +686,40 @@ impl BleCentral {
         self.links.lock().await.values().filter_map(|l| l.limit.max_write()).min()
     }
 
+    pub(crate) fn is_stopping(&self) -> bool {
+        self.stopping.load(Ordering::SeqCst)
+    }
+
     pub async fn connected_count(&self) -> usize {
         self.links.lock().await.len()
+    }
+
+    /// Current live links and when each came up, for reconciling a lagged
+    /// event stream. Sorted by id.
+    ///
+    /// On Linux a phone that connected in has no writer of its own: BlueZ
+    /// notifies all subscribers through `in:bluez`, and each phone only shows
+    /// up as a `Connected { id: "in:<ADDRESS>" }` event. Its row is therefore
+    /// added here from the GATT server's write table while the shared
+    /// session is live, so recovery restores the same rows.
+    pub async fn link_snapshot(&self) -> Vec<(String, Instant)> {
+        let (mut links, shared_inbound) = {
+            let links = self.links.lock().await;
+            let links: Vec<(String, Instant)> = links.iter().map(|(id, link)| (id.clone(), link.since)).collect();
+            let shared_inbound = links.iter().any(|(id, _)| id == "in:bluez");
+            (links, shared_inbound)
+        };
+        #[cfg(target_os = "linux")]
+        if shared_inbound {
+            let server = self.server.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(server) = server.as_ref() {
+                links.extend(server.phone_links(Instant::now()));
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = shared_inbound;
+        links.sort_by(|a, b| a.0.cmp(&b.0));
+        links
     }
 
     /// Drop an outbound link; the scan loop may reattach after the usual

@@ -48,6 +48,11 @@ impl AdvertiseRetry {
         self.up
     }
 
+    /// Whether advertising was requested at all (`--no-advertise` turns it off).
+    pub(crate) fn wanted(&self) -> bool {
+        self.wanted
+    }
+
     /// A retry is scheduled: the footer says so.
     pub(crate) fn pending(&self) -> bool {
         self.wanted && !self.up && self.due.is_some()

@@ -119,6 +119,7 @@ Click a line to open it.
 - **Keeps running in the tray:** closing the window leaves witchat relaying and receiving; the tray icon reopens it, mutes notifications, or quits. Settings > NOTIFICATIONS turns this off. Linux needs a notification-area host (GNOME/KDE panel). **Start at login** (off by default) starts it hidden in the tray. **Stay awake while relaying** (off by default) holds off idle sleep on mains power.
 - **Share internet with the mesh** (settings, off by default): phones nearby with no connection of their own post and read location channels through this PC. It carries only public location chat the phone has already signed, and cannot change it. The same switch bridges `#mesh` with other Bluetooth groups in your neighborhood: your `#mesh` lines also go to that neighborhood's relays under a separate identity for the area, and lines from the other groups show marked `↔`. `/nearby` keeps your lines in radio range. A relay node turns it on with `--relay --gateway`.
 - **Headless relay:** `witchat --relay` runs a separate relay node with no window, for a PC or Linux box left on ([Linux](docs/LINUX.md#headless-relay), [Windows](docs/WINDOWS.md#headless-relay)). **witchat/ → debug → what this PC does for the mesh** shows what any instance relays, as counts only.
+- **Headless public mesh:** `witchat --headless-mesh` runs a Bluetooth-only public node driven by versioned newline-delimited JSON on stdin/stdout ([docs/HEADLESS.md](docs/HEADLESS.md)); `--headless-public-files` adds bounded public file transfer.
 - **Notifications:** a toast for private messages and @mentions while witchat is in the background; clicking it opens the chat, and the taskbar flashes for the same messages unless notifications are muted. Toasts name who wrote and where, never the message, because they can show on the lock screen. The panic wipe clears them from the notification history.
 - **Appearance:** settings > APPEARANCE picks the theme (dark by default, light, or system to follow the computer) and the style: the matrix stream, or bubbles with your messages on the right.
 - BitChat-style UI: `witchat/ @nick` header with inline nickname editor, IRC-style `<@nick> text [HH:MM:SS]` rows with per-peer colors, unread envelope, "seen recently" peers, `#geohash` tags and links you can click. Right-click a message to copy it.
@@ -199,6 +200,7 @@ Command-line flags:
 cargo run -p witchat-app -- --scan            # terminal mesh client instead of the GUI
 cargo run -p witchat-app -- --relay           # headless relay node, own identity (docs/LINUX.md, docs/WINDOWS.md)
 cargo run -p witchat-app -- --relay --gateway # headless relay that also shares this PC's internet with the mesh
+cargo run -p witchat-app -- --headless-mesh   # public mesh over NDJSON stdin/stdout, own identity (docs/HEADLESS.md)
 cargo run -p witchat-app -- --testnet         # official Debug phone builds (UUID …4B5A)
 cargo run -p witchat-app -- --no-advertise    # connect out to phones only; do not publish the GATT service
 cargo run -p witchat-app -- --low-power       # scan in windows as on battery, even when plugged in

@@ -100,6 +100,22 @@ pub fn split_packet(packet: &Packet, chunk_size: Option<usize>) -> Option<Vec<Pa
     )
 }
 
+/// Wrap `packet` whole as a single-piece fragment stream (`total = 1`,
+/// `index = 0`). A small packet sent in one frame still travels and is kept
+/// for sync as a fragment piece, like every larger fragmented packet.
+pub fn fragment_single(packet: &Packet) -> Option<Packet> {
+    let full = packet.encode(false)?;
+    let mut id = [0u8; 8];
+    id.copy_from_slice(&uuid::Uuid::new_v4().as_bytes()[..8]);
+    let frag = Fragment { id, index: 0, total: 1, original_type: packet.type_id, data: full };
+    let mut out = Packet::new(MessageType::Fragment as u8, packet.sender_id, frag.encode());
+    out.recipient_id = packet.recipient_id;
+    out.timestamp = packet.timestamp;
+    out.ttl = packet.ttl;
+    out.is_rsr = packet.is_rsr;
+    Some(out)
+}
+
 /// Where a fragment came from, read off its outer packet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FragmentEnvelope {
@@ -155,26 +171,28 @@ impl Assembly {
         }
     }
 
-    /// The reassembled packet. It counts as a sync replay only when every
-    /// piece arrived as one, as iOS requires before marking it `isRSR`; a
-    /// live stream whose inner packet claims the flag is dropped (iOS
-    /// `BLEFragmentHandler`), since the flag is not signed. So is a packet
-    /// whose type is not the one the pieces claimed: the size budget and
-    /// the sync gate judged the stream by that claim.
-    fn into_packet(self) -> Option<Packet> {
+    /// The reassembled packet, plus whether any piece arrived as a sync
+    /// replay. It counts as a sync replay (`is_rsr`) only when every piece
+    /// did, as iOS requires; a live stream whose inner packet claims the flag
+    /// is dropped (iOS `BLEFragmentHandler`), since the flag is not signed. So
+    /// is a packet whose type is not the one the pieces claimed: the size
+    /// budget and the sync gate judged the stream by that claim.
+    fn into_packet(self) -> Option<(Packet, bool)> {
         let mut full = Vec::with_capacity(self.bytes);
         let mut all_rsr = true;
+        let mut any_rsr = false;
         for index in 0..self.total {
             let chunk = self.chunks.get(&index)?;
             full.extend_from_slice(&chunk.data);
             all_rsr &= chunk.rsr;
+            any_rsr |= chunk.rsr;
         }
         let mut packet = Packet::decode(&full)?;
         if packet.type_id != self.original_type || (packet.is_rsr && !all_rsr) {
             return None;
         }
         packet.is_rsr = all_rsr;
-        Some(packet)
+        Some((packet, any_rsr))
     }
 }
 
@@ -185,8 +203,15 @@ impl FragmentAssembler {
 
     /// Add one piece; the reassembled packet once the stream is complete.
     pub fn ingest(&mut self, envelope: FragmentEnvelope, fragment: Fragment) -> Option<Packet> {
-        // An empty piece would let a sparse stream bypass the byte budget;
-        // a nested fragment would recurse (upstream #2105).
+        self.ingest_with_provenance(envelope, fragment).map(|(packet, _)| packet)
+    }
+
+    /// Like [`Self::ingest`], also reporting whether any piece arrived as a
+    /// sync replay. The packet's `is_rsr` stays the admission rule (all
+    /// pieces); mixed live/sync reassembly still reports gossip provenance.
+    pub fn ingest_with_provenance(&mut self, envelope: FragmentEnvelope, fragment: Fragment) -> Option<(Packet, bool)> {
+        // An empty piece would let a sparse stream bypass the byte budget; a
+        // nested fragment would recurse (upstream #2105).
         if fragment.data.is_empty()
             || fragment.total == 0
             || usize::from(fragment.total) > MAX_RECEIVED_FRAGMENTS

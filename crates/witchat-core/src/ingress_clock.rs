@@ -22,10 +22,23 @@ impl MeshRouter {
     /// False for a packet stamped too far from our clock. Checked before
     /// dedup, as the sync gate, so a refused copy does not block a good one.
     pub(crate) fn clock_accepted(&mut self, packet: &Packet) -> bool {
-        let Some(off) = skew(packet.timestamp, packet.is_rsr, now_millis()) else {
+        self.clock_accepted_with(packet, packet.is_rsr)
+    }
+
+    /// A packet reassembled from mixed live and repair pieces keeps
+    /// `is_rsr = false` so the sync-reply admission rule still applies to it,
+    /// but its original timestamp can be older than the live skew window:
+    /// repair takes longer than a live send. Its repair pieces already passed
+    /// the sync gate, so, as for a sync reply, only a future stamp is refused.
+    pub(crate) fn clock_accepted_repaired(&mut self, packet: &Packet) -> bool {
+        self.clock_accepted_with(packet, true)
+    }
+
+    fn clock_accepted_with(&mut self, packet: &Packet, allow_past: bool) -> bool {
+        let Some(off) = skew(packet.timestamp, allow_past, now_millis()) else {
             return true;
         };
-        tracing::debug!(type_id = packet.type_id, skew_ms = off, rsr = packet.is_rsr, "drop: timestamp skewed");
+        tracing::debug!(type_id = packet.type_id, skew_ms = off, rsr = allow_past, "drop: timestamp skewed");
         self.drop_packet("timestamp skewed");
         false
     }

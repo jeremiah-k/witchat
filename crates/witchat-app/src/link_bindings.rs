@@ -93,6 +93,41 @@ impl LinkBindings {
         self.links.iter().filter_map(|(id, l)| Some((id.clone(), l.peer.clone()?))).collect()
     }
 
+    /// Reconcile the live links with an authoritative snapshot after a lagged
+    /// event stream. Unchanged instances keep their peer bindings. A link
+    /// that went away and came back with the same id has a new start time: its
+    /// binding is cleared and it is returned as changed so the caller sends a
+    /// fresh announce. BlueZ per-phone rows are supplied by the snapshot's
+    /// write table while the shared `in:bluez` session is live, and stay
+    /// while it does.
+    pub fn reconcile(&mut self, live: &[(String, std::time::Instant)]) -> Vec<String> {
+        let live_ids: std::collections::HashSet<&str> = live.iter().map(|(id, _)| id.as_str()).collect();
+        let shared_inbound = live_ids.contains("in:bluez");
+        let shared_replaced = live
+            .iter()
+            .any(|(id, up_at)| id == "in:bluez" && self.links.get(id).is_some_and(|link| link.up_at != *up_at));
+        self.links.retain(|id, _| {
+            live_ids.contains(id.as_str())
+                || (shared_inbound && !shared_replaced && id.starts_with("in:") && id != "in:bluez")
+        });
+        let mut changed = Vec::new();
+        for (id, up_at) in live {
+            match self.links.get_mut(id) {
+                Some(link) if link.up_at == *up_at => {}
+                Some(link) => {
+                    link.up_at = *up_at;
+                    link.peer = None;
+                    changed.push(id.clone());
+                }
+                None => {
+                    self.links.insert(id.clone(), Link { up_at: *up_at, peer: None });
+                    changed.push(id.clone());
+                }
+            }
+        }
+        changed
+    }
+
     /// Distinct neighbors: each bound peer once, each unbound link as one.
     pub fn degree(&self) -> usize {
         let bound: std::collections::HashSet<&str> = self.links.values().filter_map(|l| l.peer.as_deref()).collect();
@@ -177,5 +212,68 @@ mod tests {
         assert!(b.bind("in:EE", "p1").is_empty());
         assert_eq!(b.peer_of("in:EE"), None);
         assert!(b.snapshot().is_empty(), "nothing would ever unbind it");
+    }
+
+    #[test]
+    fn reconcile_treats_a_new_start_time_as_a_replacement_link() {
+        let t0 = Instant::now();
+        let mut b = LinkBindings::default();
+        b.up("AA", t0);
+        b.bind("AA", "p1");
+        let changed =
+            b.reconcile(&[("AA".into(), t0 + Duration::from_secs(3)), ("BB".into(), t0 + Duration::from_secs(2))]);
+        assert_eq!(changed, ["AA", "BB"]);
+        assert_eq!(b.peer_of("AA"), None, "replacement starts unbound");
+        assert!(b.bind("BB", "p1").is_empty(), "the old link is not picked for retirement");
+    }
+
+    #[test]
+    fn reconcile_keeps_bluez_per_phone_rows_while_the_shared_session_lives() {
+        let t0 = Instant::now();
+        let mut b = LinkBindings::default();
+        b.up("in:bluez", t0);
+        b.up("in:AA", t0);
+        b.bind("in:AA", "p1");
+        let changed = b.reconcile(&[("in:bluez".into(), t0), ("out".into(), t0)]);
+        assert_eq!(changed, ["out"]);
+        assert_eq!(b.peer_of("in:AA"), Some("p1"));
+        assert_eq!(b.peer_of("in:bluez"), None, "unbound row unchanged");
+
+        let changed = b.reconcile(&[("out".into(), t0)]);
+        assert!(changed.is_empty());
+        assert_eq!(b.degree(), 1, "shared session ended: per-phone rows drop");
+    }
+
+    #[test]
+    fn reconcile_restores_a_never_seen_per_phone_row_from_the_snapshot() {
+        let t0 = Instant::now();
+        let mut b = LinkBindings::default();
+        b.reconcile(&[("in:bluez".into(), t0), ("in:AA".into(), t0)]);
+        assert!(b.bind("in:AA", "p1").is_empty());
+        assert!(
+            b.reconcile(&[("in:bluez".into(), t0), ("in:AA".into(), t0)]).is_empty(),
+            "an unchanged phone row keeps its binding"
+        );
+        assert_eq!(b.peer_of("in:AA"), Some("p1"));
+
+        let mut missed = LinkBindings::default();
+        missed.reconcile(&[("in:bluez".into(), t0)]);
+        let changed = missed.reconcile(&[("in:bluez".into(), t0), ("in:AA".into(), t0)]);
+        assert_eq!(changed, ["in:AA"], "a phone whose Connected event was lost comes back");
+        assert!(missed.bind("in:AA", "p1").is_empty());
+        assert_eq!(missed.peer_of("in:AA"), Some("p1"), "the restored row can bind its announce");
+    }
+
+    #[test]
+    fn reconcile_drops_per_phone_rows_when_the_shared_session_is_replaced() {
+        let t0 = Instant::now();
+        let mut b = LinkBindings::default();
+        b.up("in:bluez", t0);
+        b.up("in:AA", t0);
+        b.bind("in:AA", "p1");
+        let changed = b.reconcile(&[("in:bluez".into(), t0 + Duration::from_secs(5))]);
+        assert_eq!(changed, ["in:bluez"]);
+        assert!(!b.views().iter().any(|view| view.id == "in:AA"), "old phone rows go with the old session");
+        assert_eq!(b.degree(), 1);
     }
 }

@@ -174,7 +174,9 @@ fn a_stream_is_a_replay_only_when_every_piece_was() {
     for p in mixed {
         assembler.ingest(replayed(ALICE), p);
     }
-    assert!(!assembler.ingest(live(ALICE), last).unwrap().is_rsr, "one live piece makes it live");
+    let (mixed, any_rsr) = assembler.ingest_with_provenance(live(ALICE), last).unwrap();
+    assert!(!mixed.is_rsr, "one live piece keeps the admission flag live");
+    assert!(any_rsr, "mixed live and replayed pieces still report gossip provenance");
 }
 
 #[test]
@@ -340,4 +342,17 @@ fn a_repeated_piece_near_the_type_limit_keeps_its_stream_in_repair() {
     };
     assert_eq!(stream(false), [[4; 8]]);
     assert_eq!(stream(true), [[4; 8]], "a repeat leaves the stream as it was");
+}
+
+#[test]
+fn a_single_piece_fragment_carries_the_whole_packet() {
+    let packet = message("small public file stand-in");
+    let piece = fragment_single(&packet).expect("wraps the packet");
+    let decoded = Fragment::decode(&piece.payload).expect("fragment payload");
+    assert_eq!((decoded.index, decoded.total), (0, 1));
+    assert_eq!(decoded.original_type, packet.type_id);
+    let mut assembler = FragmentAssembler::new();
+    let envelope = FragmentEnvelope { sender: piece.sender_id, broadcast: true, rsr: piece.is_rsr };
+    let out = assembler.ingest(envelope, decoded).expect("one piece completes the stream");
+    assert_eq!((out.type_id, out.payload), (packet.type_id, packet.payload));
 }

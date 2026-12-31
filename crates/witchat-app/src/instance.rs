@@ -74,6 +74,7 @@ pub fn describe(owner: &str) -> &'static str {
     match owner {
         "gui" => "the witchat window (it may be hidden in the notification area)",
         "relay" => "a headless relay (witchat --relay)",
+        "headless" => "a supervised mesh node (witchat --headless-mesh)",
         "scan" => "witchat --scan in a terminal",
         _ => "another copy of witchat",
     }

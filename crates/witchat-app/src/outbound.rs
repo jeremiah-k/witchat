@@ -19,6 +19,7 @@ use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
+use tokio::sync::{oneshot, watch, Notify, OwnedSemaphorePermit, Semaphore};
 use witchat_ble::BleCentral;
 use witchat_core::frames_for_link;
 use witchat_protocol::{MessageType, Packet};
@@ -78,6 +79,25 @@ impl FrameSink for BleCentral {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QueueError {
+    NoRadio,
+    Full,
+    Closed,
+}
+
+/// Terminal facts for one tracked public send.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TrackedOutcome {
+    pub queued: Queued,
+    pub frames: usize,
+    pub missed: usize,
+}
+
+/// The frames one tracked send handed to the radio, decoded back into packets
+/// (the fragment pieces included), for the caller's sync repair store.
+pub(crate) type SentFrames = Arc<Mutex<Vec<Packet>>>;
+
 struct Job {
     packet: Packet,
     plan: Plan,
@@ -85,9 +105,22 @@ struct Job {
     report: bool,
     /// Chat line whose send progress the UI shows.
     progress: Option<String>,
+    /// Headless send receipt, completed when the job reaches a terminal state.
+    receipt: Option<oneshot::Sender<TrackedOutcome>>,
+    /// Exact frames the worker sends for this job, when the caller asked.
+    record: Option<SentFrames>,
+    /// Keeps a bounded headless queue slot while the job is pending.
+    _permit: Option<OwnedSemaphorePermit>,
 }
 
 impl Job {
+    /// Keep the frames about to go out, decoded, when a caller asked for them.
+    fn record_frames(&self, frames: &[Vec<u8>]) {
+        let Some(record) = &self.record else { return };
+        let mut held = record.lock().unwrap_or_else(|p| p.into_inner());
+        held.extend(frames.iter().filter_map(|frame| Packet::decode(frame)));
+    }
+
     fn skip(&self, frames: usize) -> Vec<String> {
         let mut skip = self.plan.skip.clone();
         if frames == 1 {
@@ -107,32 +140,84 @@ pub struct SendStats {
     pub spooled: u64,
     /// Held packets sent once a link came up.
     pub spool_sent: u64,
+    /// Non-user jobs refused because the bounded headless queue was full.
+    pub queue_dropped: u64,
 }
 
-#[derive(Clone)]
-pub struct Outbound {
+pub struct Outbound<S = BleCentral> {
     lanes: Option<(UnboundedSender<Job>, UnboundedSender<Job>)>,
     evt_tx: Sender<UiEvent>,
-    central: Option<Arc<BleCentral>>,
+    central: Option<Arc<S>>,
     stats: Arc<Mutex<SendStats>>,
     links: Arc<Mutex<LinkBindings>>,
     spool: Arc<Mutex<RelaySpool>>,
+    limit: Option<Arc<Semaphore>>,
+    /// Open admission. A job is sent into a lane while this is held, or refused
+    /// with `Closed`; `shutdown` closes it before waking the worker, so the
+    /// worker's drain sees every admitted job.
+    admission: Arc<Mutex<bool>>,
+    stop: Arc<Notify>,
+    /// True once the worker task has exited (or when there is no worker).
+    done: Arc<watch::Sender<bool>>,
 }
 
-impl Outbound {
+impl<S> Clone for Outbound<S> {
+    fn clone(&self) -> Self {
+        Self {
+            lanes: self.lanes.clone(),
+            evt_tx: self.evt_tx.clone(),
+            central: self.central.clone(),
+            stats: self.stats.clone(),
+            links: self.links.clone(),
+            spool: self.spool.clone(),
+            limit: self.limit.clone(),
+            admission: self.admission.clone(),
+            stop: self.stop.clone(),
+            done: self.done.clone(),
+        }
+    }
+}
+
+impl Outbound<BleCentral> {
     pub fn spawn(central: Option<Arc<BleCentral>>, evt_tx: Sender<UiEvent>) -> Self {
+        Self::with_sink(central, evt_tx, None)
+    }
+}
+
+impl<S: FrameSink> Outbound<S> {
+    pub fn with_sink(central: Option<Arc<S>>, evt_tx: Sender<UiEvent>, capacity: Option<usize>) -> Self {
         let stats = Arc::new(Mutex::new(SendStats::default()));
         let (links, spool) = (Arc::default(), Arc::default());
-        let Some(radio) = central.clone() else {
-            return Self { lanes: None, evt_tx, central, stats, links, spool };
-        };
-        let (urgent_tx, urgent_rx) = unbounded_channel();
-        let (bulk_tx, bulk_rx) = unbounded_channel();
-        tokio::spawn(run(radio, urgent_rx, bulk_rx, evt_tx.clone(), stats.clone()));
-        Self { lanes: Some((urgent_tx, bulk_tx)), evt_tx, central, stats, links, spool }
+        let limit = capacity.map(|n| Arc::new(Semaphore::new(n)));
+        let admission = Arc::new(Mutex::new(true));
+        let stop = Arc::new(Notify::new());
+        let done = Arc::new(watch::Sender::new(false));
+        let lanes = central.clone().map(|radio| {
+            let (urgent_tx, urgent_rx) = unbounded_channel();
+            let (bulk_tx, bulk_rx) = unbounded_channel();
+            let finished = done.clone();
+            let (task_evt, task_stats, task_stop) = (evt_tx.clone(), stats.clone(), stop.clone());
+            tokio::spawn(async move {
+                // Set on every exit, a panic included, so a waiting shutdown
+                // call always wakes.
+                struct Finish(Arc<watch::Sender<bool>>);
+                impl Drop for Finish {
+                    fn drop(&mut self) {
+                        self.0.send_replace(true);
+                    }
+                }
+                let _finish = Finish(finished);
+                run(radio, urgent_rx, bulk_rx, task_evt, task_stats, task_stop).await;
+            });
+            (urgent_tx, bulk_tx)
+        });
+        if lanes.is_none() {
+            done.send_replace(true);
+        }
+        Self { lanes, evt_tx, central, stats, links, spool, limit, admission, stop, done }
     }
 
-    pub fn central(&self) -> Option<&Arc<BleCentral>> {
+    pub fn central(&self) -> Option<&Arc<S>> {
         self.central.as_ref()
     }
 
@@ -166,6 +251,37 @@ impl Outbound {
         self.enqueue(packet, None, true, Some(line_id.to_string()));
     }
 
+    /// Admit a public send and return its terminal outcome receipt. An error
+    /// means the job never entered the queue.
+    pub fn send_tracked(&self, packet: &Packet) -> Result<oneshot::Receiver<TrackedOutcome>, QueueError> {
+        let (tx, rx) = oneshot::channel();
+        self.enqueue_inner(packet, None, false, None, Some(tx), None)?;
+        Ok(rx)
+    }
+
+    /// Admit a public send and return both its terminal outcome receipt and the
+    /// frames put on the wire, so the caller can keep what it sent.
+    pub(crate) fn send_tracked_recorded(
+        &self,
+        packet: &Packet,
+    ) -> Result<(oneshot::Receiver<TrackedOutcome>, SentFrames), QueueError> {
+        let (tx, rx) = oneshot::channel();
+        let record = SentFrames::default();
+        self.enqueue_inner(packet, None, false, None, Some(tx), Some(record.clone()))?;
+        Ok((rx, record))
+    }
+
+    /// Stop admission, drain already admitted work, and return once the worker
+    /// has exited. Callers with a deadline should wrap this future in their own
+    /// timeout; every call, including a repeat, returns only after the worker
+    /// is done.
+    pub async fn shutdown(&self) {
+        *self.admission.lock().unwrap_or_else(|p| p.into_inner()) = false;
+        self.stop.notify_one();
+        let mut done = self.done.subscribe();
+        let _ = done.wait_for(|finished| *finished).await;
+    }
+
     /// A link came up: send what was held for one, if still fresh.
     pub fn flush_spool(&self) {
         let held = self.spool.lock().map(|mut s| s.drain(Instant::now())).unwrap_or_default();
@@ -188,23 +304,58 @@ impl Outbound {
 
     fn enqueue(&self, packet: &Packet, ingress: Option<&str>, report: bool, progress: Option<String>) {
         let type_name = MessageType::from_u8(packet.type_id).map_or("unknown", |t| t.as_str());
+        match self.enqueue_inner(packet, ingress, report, progress.clone(), None, None) {
+            Ok(()) => {}
+            Err(QueueError::NoRadio) => {
+                if let Ok(mut stats) = self.stats.lock() {
+                    *stats.queued.entry(type_name).or_default() += 1;
+                    stats.no_link += 1;
+                }
+                outcome(&self.evt_tx, progress.as_ref(), report, Queued::None);
+            }
+            Err(QueueError::Full | QueueError::Closed) => {
+                if let Ok(mut stats) = self.stats.lock() {
+                    stats.queue_dropped += 1;
+                }
+            }
+        }
+    }
+
+    fn enqueue_inner(
+        &self,
+        packet: &Packet,
+        ingress: Option<&str>,
+        report: bool,
+        progress: Option<String>,
+        receipt: Option<oneshot::Sender<TrackedOutcome>>,
+        record: Option<SentFrames>,
+    ) -> Result<(), QueueError> {
+        // Held through the lane send: `shutdown` closes admission under the
+        // same lock before waking the worker, so a job is either in a lane when
+        // the drain starts or refused with `Closed`.
+        let open = self.admission.lock().unwrap_or_else(|p| p.into_inner());
+        if !*open {
+            return Err(QueueError::Closed);
+        }
         let plan = fanout::plan(packet, &self.links().views(), ingress);
         if plan.spool {
             self.hold(packet);
         }
+        let Some((urgent, bulk)) = &self.lanes else {
+            return Err(QueueError::NoRadio);
+        };
+        let permit = match &self.limit {
+            Some(limit) => Some(limit.clone().try_acquire_owned().map_err(|_| QueueError::Full)?),
+            None => None,
+        };
+        let type_name = MessageType::from_u8(packet.type_id).map_or("unknown", |t| t.as_str());
         if let Ok(mut stats) = self.stats.lock() {
             *stats.queued.entry(type_name).or_default() += 1;
-            if self.lanes.is_none() {
-                stats.no_link += 1;
-            }
         }
-        let Some((urgent, bulk)) = &self.lanes else {
-            outcome(&self.evt_tx, progress.as_ref(), report, Queued::None);
-            return;
-        };
         let large = packet.encode(false).is_some_and(|b| b.len() > BULK_BYTES);
         let lane = if progress.is_some() || large { bulk } else { urgent };
-        let _ = lane.send(Job { packet: packet.clone(), plan, report, progress });
+        lane.send(Job { packet: packet.clone(), plan, report, progress, receipt, record, _permit: permit })
+            .map_err(|_| QueueError::Closed)
     }
 
     fn hold(&self, packet: &Packet) {
@@ -247,11 +398,12 @@ async fn run<S: FrameSink>(
     mut bulk_rx: UnboundedReceiver<Job>,
     evt_tx: Sender<UiEvent>,
     stats: Arc<Mutex<SendStats>>,
+    stop: Arc<Notify>,
 ) {
     let mut bulk: VecDeque<Transfer> = VecDeque::new();
     loop {
-        while let Ok(job) = urgent.try_recv() {
-            send_all(&*sink, &job, &evt_tx, &stats).await;
+        while let Ok(mut job) = urgent.try_recv() {
+            send_all(&*sink, &mut job, &evt_tx, &stats).await;
         }
         while let Ok(job) = bulk_rx.try_recv() {
             bulk.push_back(Transfer::new(job));
@@ -264,8 +416,20 @@ async fn run<S: FrameSink>(
         }
         tokio::select! {
             biased;
+            _ = stop.notified() => {
+                while let Ok(mut job) = urgent.try_recv() {
+                    send_all(&*sink, &mut job, &evt_tx, &stats).await;
+                }
+                while let Ok(job) = bulk_rx.try_recv() {
+                    bulk.push_back(Transfer::new(job));
+                }
+                while let Some(mut transfer) = bulk.pop_front() {
+                    while !step(&*sink, &mut transfer, &evt_tx).await {}
+                }
+                break;
+            }
             job = urgent.recv() => match job {
-                Some(job) => send_all(&*sink, &job, &evt_tx, &stats).await,
+                Some(mut job) => send_all(&*sink, &mut job, &evt_tx, &stats).await,
                 None => break,
             },
             job = bulk_rx.recv() => match job {
@@ -276,8 +440,9 @@ async fn run<S: FrameSink>(
     }
 }
 
-async fn send_all<S: FrameSink>(sink: &S, job: &Job, evt_tx: &Sender<UiEvent>, stats: &Mutex<SendStats>) {
+async fn send_all<S: FrameSink>(sink: &S, job: &mut Job, evt_tx: &Sender<UiEvent>, stats: &Mutex<SendStats>) {
     let frames = frames_for_link(&job.packet, sink.write_limit().await);
+    job.record_frames(&frames);
     let skip = job.skip(frames.len());
     let mut missed = 0;
     for frame in &frames {
@@ -285,13 +450,14 @@ async fn send_all<S: FrameSink>(sink: &S, job: &Job, evt_tx: &Sender<UiEvent>, s
             missed += 1;
         }
     }
-    let queued = Queued::of(frames.len(), missed);
+    let total = frames.len();
+    let queued = Queued::of(total, missed);
     if queued == Queued::None {
         if let Ok(mut stats) = stats.lock() {
             stats.no_link += 1;
         }
     }
-    outcome(evt_tx, job.progress.as_ref(), job.report, queued);
+    finish(job, evt_tx, queued, total, missed);
 }
 
 /// Send one fragment of a transfer. Returns true when it is finished.
@@ -300,6 +466,7 @@ async fn step<S: FrameSink>(sink: &S, t: &mut Transfer, evt_tx: &Sender<UiEvent>
         let limit = sink.write_limit().await;
         let frames = frames_for_link(&t.job.packet, limit);
         tracing::info!(frames = frames.len(), link_limit = limit, "file: transfer started");
+        t.job.record_frames(&frames);
         t.frames = Some(frames);
     }
     let frames = t.frames.as_deref().unwrap_or_default();
@@ -324,7 +491,7 @@ async fn step<S: FrameSink>(sink: &S, t: &mut Transfer, evt_tx: &Sender<UiEvent>
         );
         // The outcome replaces the last percent, so a file a link missed
         // never shows as sent, even for a moment (issue #11).
-        outcome(evt_tx, t.job.progress.as_ref(), t.job.report, queued);
+        finish(&mut t.job, evt_tx, queued, total, t.missed);
         return true;
     }
     let step_now = t.next * PROGRESS_STEPS / total;
@@ -342,6 +509,13 @@ pub(crate) const PARTLY_SENT: &str =
     "only partly sent over BLE - a link dropped part-way. Keep the phone in range and send it again.";
 pub(crate) const NOT_SENT: &str =
     "not delivered over BLE - no live GATT link. Keep the phone in range; witchat will reconnect.";
+
+fn finish(job: &mut Job, tx: &Sender<UiEvent>, queued: Queued, frames: usize, missed: usize) {
+    if let Some(receipt) = job.receipt.take() {
+        let _ = receipt.send(TrackedOutcome { queued, frames, missed });
+    }
+    outcome(tx, job.progress.as_ref(), job.report, queued);
+}
 
 /// A file's outcome goes on its chat line; another packet the user sent
 /// that did not fully reach the radio raises an error.

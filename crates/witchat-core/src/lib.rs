@@ -23,12 +23,12 @@ pub mod vouch;
 
 pub use carrier::CarrierGate;
 pub use events::{ChatLine, MeshEvent};
-pub use files::IncomingFile;
+pub use files::{safe_public_filename, IncomingFile, PUBLIC_FILE_MAX_BYTES, PUBLIC_FILE_MIME_BYTES};
 pub use peers::{Peer, PeerTable};
 pub use private_chat::control::{favorite_notice_text, parse_favorite_notice, FavoriteNotice};
 pub use private_chat::verify_qr::{check_qr, resign_with_fresh_key, QrError};
 pub use private_chat::PrivateSend;
-pub use router::{frames_for_link, MeshRouter};
+pub use router::{frames_for_link, MeshRouter, PublicFileEvidence, PublicMessageEvidence};
 pub use session::SessionTable;
 pub use stats::MeshStats;
 pub use vouch::VouchBook;

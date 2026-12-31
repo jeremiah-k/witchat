@@ -20,6 +20,22 @@ const PUBLIC_VOICE_MAX_AGE_MS: u64 = 30_000;
 /// iOS `syncMaxMessageAgeSeconds`: an older broadcast file is refused, as
 /// sync serves files only within this window (upstream #2440).
 const BROADCAST_FILE_MAX_AGE_MS: u64 = 900_000;
+/// Headless API ceiling for a public file body. The JSON line bound and
+/// base64 expansion stay well under the 256 KiB stdin/stdout line cap.
+pub const PUBLIC_FILE_MAX_BYTES: usize = 96 * 1024;
+const PUBLIC_FILE_NAME_BYTES: usize = 255;
+pub const PUBLIC_FILE_MIME_BYTES: usize = 127;
+/// Budget for TLV headers, the size field, and the signed v2 envelope.
+pub(crate) const PUBLIC_FILE_MAX_FRAME_BYTES: usize =
+    PUBLIC_FILE_MAX_BYTES + PUBLIC_FILE_NAME_BYTES + PUBLIC_FILE_MIME_BYTES + 256;
+
+pub fn safe_public_filename(name: &str) -> bool {
+    !name.trim().is_empty()
+        && name.len() <= PUBLIC_FILE_NAME_BYTES
+        && !matches!(name, "." | "..")
+        && !name.contains(['/', '\\'])
+        && !name.chars().any(char::is_control)
+}
 
 #[derive(Debug, Clone)]
 pub struct IncomingFile {
@@ -30,6 +46,7 @@ pub struct IncomingFile {
     pub kind: MediaKind,
     /// Canonical extension for the validated MIME type.
     pub ext: &'static str,
+    pub mime: String,
     pub content: Vec<u8>,
     pub is_private: bool,
     /// iOS stable private-media id, when the filename carries one; delivered
@@ -49,9 +66,14 @@ pub struct PrivateFileSend {
 impl MeshRouter {
     /// Signed public file for everyone in range (iOS `sendFileBroadcast`).
     pub fn build_public_file(&self, file: &FilePacket) -> Option<Packet> {
+        self.build_public_file_at(file, now_millis())
+    }
+
+    pub fn build_public_file_at(&self, file: &FilePacket, timestamp_ms: u64) -> Option<Packet> {
         let mut packet = Packet::new(MessageType::FileTransfer as u8, self.identity.sender_id(), file.encode()?);
         packet.ttl = DEFAULT_TTL;
         packet.version = 2;
+        packet.timestamp = timestamp_ms;
         sign_packet(&mut packet, self.identity.signing_key()).then_some(packet)
     }
 
@@ -105,7 +127,7 @@ impl MeshRouter {
     /// file, so one carrying the RSR flag is forged; a broadcast file older
     /// than 15 min is stale. Both are refused before the signature check
     /// and not relayed. An all-`0xFF` recipient is a broadcast.
-    pub(crate) fn handle_file(&mut self, sender: &PeerId, packet: &Packet, out: &mut Ingest) {
+    pub(crate) fn handle_file(&mut self, sender: &PeerId, packet: &Packet, out: &mut Ingest, gossip: bool) {
         let broadcast = crate::gossip::Gossip::broadcast(packet);
         if !broadcast && packet.is_rsr {
             tracing::warn!(sender = %sender.hex, "file: directed file replayed by sync; dropped, not relayed");
@@ -122,13 +144,39 @@ impl MeshRouter {
             tracing::warn!(sender = %sender.hex, bytes = packet.payload.len(), "file: unsigned or unknown sender; dropped, not relayed");
             return;
         }
-        out.relay = self.maybe_relay(packet);
         let private = !broadcast;
-        if private && !self.is_for_us(packet) {
-            return;
+        if self.public_only {
+            if private || !self.public_files {
+                self.drop_packet("file outside public mesh scope");
+                return;
+            }
+            if packet.payload.len() > PUBLIC_FILE_MAX_FRAME_BYTES {
+                self.drop_packet("public file over frame limit");
+                return;
+            }
+        } else {
+            out.relay = self.maybe_relay(packet);
+            if private && !self.is_for_us(packet) {
+                return;
+            }
         }
-        if let Some(file) = self.accept_file(sender, &packet.payload, private, None, packet.timestamp) {
+        if let Some(mut file) = self.accept_file(sender, &packet.payload, private, None, packet.timestamp) {
+            if self.public_only {
+                if file.content.len() > PUBLIC_FILE_MAX_BYTES || file.mime.len() > PUBLIC_FILE_MIME_BYTES {
+                    self.drop_packet("public file over limit");
+                    return;
+                }
+                file.name = file.name.filter(|name| safe_public_filename(name));
+                out.relay = self.maybe_relay(packet);
+                out.public_file = Some(crate::router::PublicFileEvidence {
+                    payload_digest: Sha256::digest(&packet.payload).into(),
+                    gossip,
+                    ttl: packet.ttl,
+                });
+            }
             out.events.push(MeshEvent::FileReceived(file));
+        } else if self.public_only {
+            self.drop_packet("public file invalid");
         }
     }
 
@@ -239,6 +287,7 @@ impl MeshRouter {
             name: file.name,
             kind,
             ext,
+            mime: file.mime?,
             content: file.content,
             is_private,
             message_id,

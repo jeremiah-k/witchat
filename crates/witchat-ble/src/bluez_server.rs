@@ -221,9 +221,10 @@ mod server {
     impl Shared {
         fn on_write(&self, value: Vec<u8>, request: &CharacteristicWriteRequest) {
             let from = format!("in:{}", request.device_address.to_string().to_ascii_uppercase());
+            let now = Instant::now();
             let new_phone = {
                 let mut mtus = self.mtus.lock().unwrap_or_else(|p| p.into_inner());
-                let new_phone = mtus.record(&from, request.mtu, Instant::now());
+                let new_phone = mtus.record(&from, request.mtu, now);
                 self.payload.store(mtus.payload(), Ordering::Relaxed);
                 new_phone
             };
@@ -233,11 +234,8 @@ mod server {
                 // while the shared notify session is up.
                 let shared_up = self.ctx.links.try_lock().ok().is_some_and(|links| links.contains_key(SHARED_LINK));
                 if shared_up {
-                    let _ = self.ctx.events.send(BleEvent::Connected {
-                        name: from.clone(),
-                        id: from.clone(),
-                        since: Instant::now(),
-                    });
+                    let _ =
+                        self.ctx.events.send(BleEvent::Connected { name: from.clone(), id: from.clone(), since: now });
                 }
             }
             let frames = {
